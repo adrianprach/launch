@@ -1,0 +1,280 @@
+use std::time::{Duration, Instant};
+
+use launch_core::{AnswerCard, AnswerKind};
+
+const EVAL_BUDGET: Duration = Duration::from_millis(5);
+const MAX_OUTPUT_LEN: usize = 120;
+
+struct DeadlineInterrupt {
+    deadline: Instant,
+}
+
+impl fend_core::Interrupt for DeadlineInterrupt {
+    fn should_interrupt(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+pub fn evaluate(query: &str) -> Option<AnswerCard> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let normalized = normalize_expression(trimmed);
+    if !should_evaluate(trimmed, &normalized) {
+        return None;
+    }
+
+    let mut ctx = fend_core::Context::new();
+    ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
+    let interrupt = DeadlineInterrupt {
+        deadline: Instant::now() + EVAL_BUDGET,
+    };
+
+    let result = fend_core::evaluate_with_interrupt(&normalized, &mut ctx, &interrupt).ok()?;
+    if result.output_is_empty() {
+        return None;
+    }
+
+    let raw = result.get_main_result().trim();
+    if raw.is_empty()
+        || raw.len() > MAX_OUTPUT_LEN
+        || raw.contains('\n')
+        || raw.contains(|c: char| c.is_control())
+        || raw.eq_ignore_ascii_case(trimmed)
+        || raw.eq_ignore_ascii_case(&normalized)
+    {
+        return None;
+    }
+
+    let kind = classify_kind(&normalized);
+    let badge = match kind {
+        AnswerKind::Base => "BASE",
+        AnswerKind::Unit => "UNIT",
+        _ => "MATH",
+    };
+
+    let copy_value = raw
+        .strip_prefix("approx. ")
+        .unwrap_or(raw)
+        .trim()
+        .to_owned();
+    let alt_copy_value = if copy_value != raw {
+        Some(raw.to_owned())
+    } else {
+        None
+    };
+
+    let secondary = match kind {
+        AnswerKind::Base => "Base conversion · Enter copies result".to_owned(),
+        AnswerKind::Unit => "Unit conversion · Enter copies value".to_owned(),
+        _ => "Calculator · Enter copies result".to_owned(),
+    };
+
+    Some(AnswerCard {
+        kind,
+        badge,
+        input_echo: trimmed.to_owned(),
+        primary: raw.to_owned(),
+        secondary,
+        copy_value,
+        alt_copy_value,
+        calendar: None,
+    })
+}
+
+fn normalize_expression(input: &str) -> String {
+    let replaced: String = input
+        .chars()
+        .map(|ch| match ch {
+            '×' => '*',
+            '÷' => '/',
+            '−' => '-',
+            _ => ch,
+        })
+        .collect();
+    let replaced = replaced.replace('π', "pi").replace('τ', "tau");
+
+    let lower = replaced.to_ascii_lowercase();
+    if let Some(idx) = lower.find("% off ") {
+        let pct = replaced[..idx].trim();
+        let base = replaced[idx + 6..].trim();
+        if !pct.is_empty() && !base.is_empty() {
+            return format!("({base}) - ({pct}% of ({base}))");
+        }
+    }
+    if let Some(idx) = lower.find("% tip on ") {
+        let pct = replaced[..idx].trim();
+        let base = replaced[idx + 9..].trim();
+        if !pct.is_empty() && !base.is_empty() {
+            return format!("({pct}% of ({base}))");
+        }
+    }
+
+    if let Some(expanded) = expand_trailing_percent_op(&replaced) {
+        return expanded;
+    }
+
+    replaced.trim().to_owned()
+}
+
+fn expand_trailing_percent_op(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    let without_pct = trimmed.strip_suffix('%')?.trim_end();
+    let pct_start = without_pct
+        .char_indices()
+        .rfind(|&(_, c)| !c.is_ascii_digit() && c != '.')
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    let pct = &without_pct[pct_start..];
+    if pct.is_empty() || !is_plain_number(pct) {
+        return None;
+    }
+
+    let before_num = without_pct[..pct_start].trim_end();
+    let op = before_num.chars().next_back()?;
+    if op != '+' && op != '-' {
+        return None;
+    }
+
+    let lhs = before_num[..before_num.len() - op.len_utf8()].trim();
+    if lhs.is_empty()
+        || lhs.ends_with('%')
+        || lhs.ends_with(['+', '-', '*', '/', '^', '('])
+        || !balanced_parens(lhs)
+    {
+        return None;
+    }
+
+    Some(format!("({lhs}) {op} ({pct}% of ({lhs}))"))
+}
+
+fn balanced_parens(s: &str) -> bool {
+    let mut depth: i32 = 0;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn should_evaluate(original: &str, normalized: &str) -> bool {
+    if original.is_empty() || normalized.is_empty() {
+        return false;
+    }
+
+    // Reject plain integers or plain decimals (likely queries or port/year lookups).
+    if is_plain_number(original) {
+        return false;
+    }
+
+    let lower = normalized.to_ascii_lowercase();
+
+    // Single bare alphabetic word: allow only mathematical constants.
+    if original.chars().all(|c| c.is_ascii_alphabetic()) {
+        return matches!(lower.as_str(), "pi" | "tau" | "phi");
+    }
+
+    // Reject code/version tokens like `2fa`, `v2`, `h264`, `mp3`, `gpt4`, `i18n`, `utf8`
+    // unless they start with an explicit radix literal (`0x`, `0b`, `0o`).
+    if is_alnum_code_token(original, &lower) {
+        return false;
+    }
+
+    // Require a clear mathematical operator, conversion keyword, radix prefix, or constant.
+    let has_math_op = normalized
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '(' | ')' | '!' | '√'));
+    if has_math_op {
+        // Avoid interpreting hyphenated words like `e-commerce` as `e - commerce`.
+        if normalized.contains('-')
+            && !normalized
+                .chars()
+                .any(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '/' | '^' | '('))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    let has_conversion = lower.contains(" in ") || lower.contains(" to ") || lower.contains(" as ");
+    if has_conversion {
+        return true;
+    }
+
+    lower.starts_with("0x")
+        || lower.starts_with("0b")
+        || lower.starts_with("0o")
+        || matches!(lower.as_str(), "pi" | "tau" | "phi")
+}
+
+fn is_plain_number(s: &str) -> bool {
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    seen_digit
+}
+
+fn is_alnum_code_token(original: &str, lower: &str) -> bool {
+    if lower.starts_with("0x") || lower.starts_with("0b") || lower.starts_with("0o") {
+        return false;
+    }
+    let single_token = original
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !single_token {
+        return false;
+    }
+    let has_alpha = original.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = original.chars().any(|c| c.is_ascii_digit());
+    has_alpha && has_digit
+}
+
+fn classify_kind(normalized: &str) -> AnswerKind {
+    let lower = normalized.to_ascii_lowercase();
+    let base_marker = lower.starts_with("0x")
+        || lower.starts_with("0b")
+        || lower.starts_with("0o")
+        || [
+            " to bin",
+            " in bin",
+            " to binary",
+            " in binary",
+            " to hex",
+            " in hex",
+            " to oct",
+            " in oct",
+            " to octal",
+            " to dec",
+            " in dec",
+            " to decimal",
+            " in decimal",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if base_marker {
+        return AnswerKind::Base;
+    }
+
+    if lower.contains(" in ") || lower.contains(" to ") || lower.contains(" as ") {
+        return AnswerKind::Unit;
+    }
+
+    AnswerKind::Math
+}

@@ -1,0 +1,22 @@
+[package]
+name = "launch-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "launch"
+path = "src/main.rs"
+
+[features]
+tooling = ["rune/tooling"]
+
+[dependencies]
+launch-core = { workspace = true }
+launch-search = { workspace = true }
+jiff = { workspace = true }
+nucleo-matcher = { workspace = true }
+rune = { workspace = true }
+
+[lints]
+workspace = true

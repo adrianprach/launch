@@ -1,0 +1,467 @@
+pub mod apps;
+pub mod calculator;
+pub mod calendar;
+
+pub use apps::AppCatalog;
+use jiff::ZonedDateTime;
+use launch_core::AnswerCard;
+
+#[derive(Clone, Debug)]
+pub struct SearchOutput {
+    pub query: String,
+    pub answer: Option<AnswerCard>,
+    pub indices: Vec<usize>,
+}
+
+/// Evaluates natural-language calendar/date queries first (so `2026-12-25` and
+/// `dec 25 - today` resolve as dates), then falls back to the gated `fend-core` calculator.
+pub fn evaluate_answer(query: &str) -> Option<AnswerCard> {
+    calendar::evaluate(query).or_else(|| calculator::evaluate(query))
+}
+
+pub fn evaluate_answer_at(query: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
+    calendar::evaluate_at(query, now).or_else(|| calculator::evaluate(query))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::civil::date;
+    use launch_core::AnswerKind;
+    use nucleo_matcher::{Config, Matcher};
+    use std::time::Instant;
+
+    fn fixed_now() -> ZonedDateTime {
+        date(2026, 11, 27)
+            .at(14, 30, 0, 0)
+            .in_tz("Australia/Adelaide")
+            .expect("valid test timezone")
+    }
+
+    #[test]
+    fn calculator_evaluates_math_units_and_bases() {
+        let math = calculator::evaluate("(12*7)+15%").expect("percent math");
+        assert_eq!(math.kind, AnswerKind::Math);
+        assert_eq!(math.copy_value, "96.6");
+
+        let sub_pct = calculator::evaluate("100 - 15%").expect("percent subtract");
+        assert_eq!(sub_pct.copy_value, "85");
+
+        let pct_add_pct = calculator::evaluate("20% + 30%").expect("literal percent add");
+        assert_eq!(pct_add_pct.copy_value, "50%");
+
+        let pct_of = calculator::evaluate("20% of 150").expect("percent of");
+        assert_eq!(pct_of.copy_value, "30");
+
+        let pct_off = calculator::evaluate("15% off 80").expect("percent off");
+        assert_eq!(pct_off.copy_value, "68");
+
+        let unit = calculator::evaluate("10 km in miles").expect("unit conversion");
+        assert_eq!(unit.kind, AnswerKind::Unit);
+        assert!(unit.primary.contains("6.2137"));
+        assert!(!unit.copy_value.starts_with("approx. "));
+
+        let temp = calculator::evaluate("72 F to C").expect("temp conversion");
+        assert_eq!(temp.kind, AnswerKind::Unit);
+        assert!(temp.primary.contains("22.22"));
+
+        let base = calculator::evaluate("0xff to bin").expect("base conversion");
+        assert_eq!(base.kind, AnswerKind::Base);
+        assert_eq!(base.copy_value, "11111111");
+
+        let sqrt = calculator::evaluate("sqrt(144)").expect("sqrt");
+        assert_eq!(sqrt.copy_value, "12");
+
+        let pi = calculator::evaluate("pi").expect("pi");
+        assert!(pi.copy_value.starts_with("3.14159"));
+    }
+
+    #[test]
+    fn calculator_gating_rejects_non_math_queries() {
+        for q in [
+            "", "2fa", "safari", "2026", "123", "3.14", "mp3", "v2", "mon", "act", "h264",
+        ] {
+            assert!(
+                evaluate_answer_at(q, &fixed_now()).is_none(),
+                "expected no answer card for '{q}'"
+            );
+        }
+    }
+
+    #[test]
+    fn calculator_timeout_guard_aborts_runaway_input() {
+        let started = Instant::now();
+        let res = calculator::evaluate("9^9^9");
+        let elapsed = started.elapsed();
+        assert!(res.is_none(), "expected runaway power to abort");
+        assert!(
+            elapsed.as_millis() < 25,
+            "expected runaway expression to abort quickly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn calendar_handles_relative_dates_weeks_months_and_boundaries() {
+        let now = fixed_now(); // Fri Nov 27, 2026
+
+        let today = calendar::evaluate_at("today", &now).unwrap();
+        assert_eq!(today.primary, "Friday, November 27, 2026");
+        assert_eq!(today.alt_copy_value.as_deref(), Some("2026-11-27"));
+
+        let tmr = calendar::evaluate_at("tomorrow", &now).unwrap();
+        assert_eq!(tmr.alt_copy_value.as_deref(), Some("2026-11-28"));
+
+        let yest = calendar::evaluate_at("yesterday", &now).unwrap();
+        assert_eq!(yest.alt_copy_value.as_deref(), Some("2026-11-26"));
+
+        let next_week = calendar::evaluate_at("next week", &now).unwrap();
+        assert_eq!(next_week.primary, "Nov 30, 2026 – Dec 6, 2026");
+        assert_eq!(next_week.alt_copy_value.as_deref(), Some("2026-11-30"));
+        let cal = next_week.calendar.as_ref().expect("mini calendar");
+        assert_eq!(cal.year, 2026);
+        assert_eq!(cal.month, 12);
+        assert_eq!(cal.highlight_start, Some(1));
+        assert_eq!(cal.highlight_end, Some(6));
+
+        let last_week = calendar::evaluate_at("last week", &now).unwrap();
+        assert_eq!(last_week.primary, "Nov 16, 2026 – Nov 22, 2026");
+
+        let this_week = calendar::evaluate_at("this week", &now).unwrap();
+        assert_eq!(this_week.primary, "Nov 23, 2026 – Nov 29, 2026");
+        assert_eq!(this_week.calendar.as_ref().unwrap().today_day, Some(27));
+
+        let next_month = calendar::evaluate_at("next month", &now).unwrap();
+        assert_eq!(next_month.kind, AnswerKind::CalendarMonth);
+        assert_eq!(next_month.primary, "December 2026");
+        assert_eq!(next_month.alt_copy_value.as_deref(), Some("2026-12-01"));
+
+        let last_month = calendar::evaluate_at("last month", &now).unwrap();
+        assert_eq!(last_month.primary, "October 2026");
+
+        let next_year = calendar::evaluate_at("next year", &now).unwrap();
+        assert_eq!(next_year.primary, "2027");
+
+        let weekend = calendar::evaluate_at("this weekend", &now).unwrap();
+        assert_eq!(weekend.primary, "Nov 28, 2026 – Nov 29, 2026");
+
+        let eom = calendar::evaluate_at("end of month", &now).unwrap();
+        assert_eq!(eom.alt_copy_value.as_deref(), Some("2026-11-30"));
+
+        let eoy = calendar::evaluate_at("end of year", &now).unwrap();
+        assert_eq!(eoy.alt_copy_value.as_deref(), Some("2026-12-31"));
+    }
+
+    #[test]
+    fn calendar_handles_weekdays_and_offsets() {
+        let now = fixed_now(); // Fri Nov 27, 2026
+
+        let next_mon = calendar::evaluate_at("next monday", &now).unwrap();
+        assert_eq!(next_mon.alt_copy_value.as_deref(), Some("2026-11-30"));
+
+        let next_fri = calendar::evaluate_at("next friday", &now).unwrap();
+        assert_eq!(next_fri.alt_copy_value.as_deref(), Some("2026-12-04"));
+
+        let last_wed = calendar::evaluate_at("last wednesday", &now).unwrap();
+        assert_eq!(last_wed.alt_copy_value.as_deref(), Some("2026-11-25"));
+
+        let bare_fri = calendar::evaluate_at("friday", &now).unwrap();
+        assert_eq!(bare_fri.alt_copy_value.as_deref(), Some("2026-11-27"));
+
+        assert_eq!(
+            calendar::evaluate_at("in 3 days", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-11-30")
+        );
+        assert_eq!(
+            calendar::evaluate_at("in 2 weeks", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-11")
+        );
+        assert_eq!(
+            calendar::evaluate_at("in 6 months", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2027-05-27")
+        );
+        assert_eq!(
+            calendar::evaluate_at("3 days ago", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-11-24")
+        );
+        assert_eq!(
+            calendar::evaluate_at("10 business days from now", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-11")
+        );
+        assert!(
+            calendar::evaluate_at("in 2h 30m", &now)
+                .unwrap()
+                .primary
+                .starts_with("5:00 PM")
+        );
+
+        assert_eq!(
+            calendar::evaluate_at("today + 2 weeks", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-11")
+        );
+        assert_eq!(
+            calendar::evaluate_at("next week + 3 days", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-03")
+        );
+        assert_eq!(
+            calendar::evaluate_at("2026-12-01 + 30 days", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-31")
+        );
+        assert_eq!(
+            calendar::evaluate_at("dec 25 - 2 weeks", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-11")
+        );
+    }
+
+    #[test]
+    fn calendar_handles_countdowns_views_epochs_and_world_clock() {
+        let now = fixed_now();
+
+        let xmas = calendar::evaluate_at("days until dec 25", &now).unwrap();
+        assert_eq!(xmas.kind, AnswerKind::Duration);
+        assert_eq!(xmas.primary, "28 days");
+
+        let ny_weeks = calendar::evaluate_at("weeks until 2027-01-01", &now).unwrap();
+        assert_eq!(ny_weeks.primary, "5 weeks");
+
+        let biz = calendar::evaluate_at("business days until dec 4", &now).unwrap();
+        assert_eq!(biz.primary, "5 business days");
+
+        let between =
+            calendar::evaluate_at("days between 2026-01-01 and 2026-12-31", &now).unwrap();
+        assert_eq!(between.primary, "364 days");
+
+        let diff = evaluate_answer_at("dec 25 - today", &now).unwrap();
+        assert_eq!(diff.kind, AnswerKind::Duration);
+        assert_eq!(diff.primary, "28 days");
+
+        let cal = calendar::evaluate_at("calendar", &now).unwrap();
+        let grid = cal.calendar.as_ref().unwrap();
+        assert_eq!(grid.month_label, "November 2026");
+        assert_eq!(grid.first_weekday_mon0, 6); // Nov 1, 2026 is Sunday -> Mon0 offset 6
+        assert_eq!(grid.days_in_month, 30);
+        assert_eq!(grid.today_day, Some(27));
+        assert_eq!(grid.week_numbers, vec![44, 45, 46, 47, 48, 49]);
+
+        let jan27 = calendar::evaluate_at("jan 2027", &now).unwrap();
+        assert_eq!(jan27.primary, "January 2027");
+
+        let wk = calendar::evaluate_at("week number", &now).unwrap();
+        assert_eq!(wk.primary, "Week 48 (2026)");
+
+        let doy = calendar::evaluate_at("day of year", &now).unwrap();
+        assert_eq!(doy.primary, "Day 331 of 365");
+
+        let unix = calendar::evaluate_at("unix", &now).unwrap();
+        assert_eq!(unix.badge, "EPOCH");
+
+        let decoded = calendar::evaluate_at("epoch 1700000000", &now).unwrap();
+        assert!(decoded.secondary.contains("2023-11-14T22:13:20Z"));
+
+        let tokyo = calendar::evaluate_at("time in tokyo", &now).unwrap();
+        assert_eq!(tokyo.kind, AnswerKind::TimeZone);
+        assert!(tokyo.primary.starts_with("1:00 PM"));
+
+        let utc = calendar::evaluate_at("time in utc", &now).unwrap();
+        assert!(utc.primary.starts_with("4:00 AM"));
+    }
+
+    #[test]
+    fn calendar_handles_fortnights_and_natural_from_expressions() {
+        let now = fixed_now(); // Fri Nov 27, 2026
+        let on_nov_28 = date(2026, 11, 28)
+            .at(9, 0, 0, 0)
+            .in_tz("Australia/Adelaide")
+            .unwrap();
+        let on_nov_29 = date(2026, 11, 29)
+            .at(9, 0, 0, 0)
+            .in_tz("Australia/Adelaide")
+            .unwrap();
+
+        let next_fn = calendar::evaluate_at("next fortnight", &now).unwrap();
+        assert_eq!(next_fn.badge, "FORTNIGHT");
+        assert_eq!(next_fn.primary, "Nov 30, 2026 – Dec 13, 2026");
+        assert_eq!(next_fn.alt_copy_value.as_deref(), Some("2026-11-30"));
+        let fn_cal = next_fn.calendar.as_ref().unwrap();
+        assert_eq!(fn_cal.year, 2026);
+        assert_eq!(fn_cal.month, 12);
+        assert_eq!(fn_cal.highlight_start, Some(1));
+        assert_eq!(fn_cal.highlight_end, Some(13));
+
+        let this_fn = calendar::evaluate_at("this fortnight", &now).unwrap();
+        assert_eq!(this_fn.primary, "Nov 23, 2026 – Dec 6, 2026");
+
+        let last_fn = calendar::evaluate_at("last fortnight", &now).unwrap();
+        assert_eq!(last_fn.primary, "Nov 9, 2026 – Nov 22, 2026");
+
+        for q in ["fortnight", "in a fortnight", "a fortnight from now"] {
+            assert_eq!(
+                calendar::evaluate_at(q, &now)
+                    .unwrap()
+                    .alt_copy_value
+                    .as_deref(),
+                Some("2026-12-11"),
+                "query '{q}'"
+            );
+        }
+        assert_eq!(
+            calendar::evaluate_at("a fortnight ago", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-11-13")
+        );
+        assert_eq!(
+            calendar::evaluate_at("in 2 fortnights", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-25")
+        );
+        assert_eq!(
+            calendar::evaluate_at("fortnights until dec 25", &now)
+                .unwrap()
+                .primary,
+            "2 fortnights"
+        );
+        assert_eq!(
+            calendar::evaluate_at("in a week", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-04")
+        );
+        assert_eq!(
+            calendar::evaluate_at("a month ago", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-10-27")
+        );
+        assert!(
+            calendar::evaluate_at("in an hour", &now)
+                .unwrap()
+                .primary
+                .starts_with("3:30 PM")
+        );
+
+        let nov28_plus = calendar::evaluate_at("28 days from next nov 28", &now).unwrap();
+        assert_eq!(nov28_plus.primary, "Saturday, December 26, 2026");
+        assert_eq!(nov28_plus.alt_copy_value.as_deref(), Some("2026-12-26"));
+
+        let same_day_roll = calendar::evaluate_at("28 days from next nov 28", &on_nov_28).unwrap();
+        assert_eq!(same_day_roll.alt_copy_value.as_deref(), Some("2027-12-26"));
+
+        let past_day_roll = calendar::evaluate_at("28 days from next nov 28", &on_nov_29).unwrap();
+        assert_eq!(past_day_roll.alt_copy_value.as_deref(), Some("2027-12-26"));
+
+        assert_eq!(
+            calendar::evaluate_at("next nov 28", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-11-28")
+        );
+        assert_eq!(
+            calendar::evaluate_at("last nov 28", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2025-11-28")
+        );
+        assert_eq!(
+            calendar::evaluate_at("next feb 29", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2028-02-29")
+        );
+
+        assert_eq!(
+            calendar::evaluate_at("2 weeks after dec 1", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-15")
+        );
+        assert_eq!(
+            calendar::evaluate_at("10 days before dec 25", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-15")
+        );
+        assert_eq!(
+            calendar::evaluate_at("2 fortnights from nov 28", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-26")
+        );
+        assert_eq!(
+            calendar::evaluate_at("10 business days from next monday", &now)
+                .unwrap()
+                .alt_copy_value
+                .as_deref(),
+            Some("2026-12-14")
+        );
+        assert_eq!(
+            calendar::evaluate_at("next january", &now).unwrap().primary,
+            "January 2027"
+        );
+        assert_eq!(
+            calendar::evaluate_at("last december", &now)
+                .unwrap()
+                .primary,
+            "December 2025"
+        );
+    }
+
+    #[test]
+    fn combined_evaluator_prioritizes_dates_without_breaking_math() {
+        let now = fixed_now();
+        let iso = evaluate_answer_at("2026-12-25", &now).unwrap();
+        assert_eq!(iso.kind, AnswerKind::Date);
+        assert_eq!(iso.primary, "Friday, December 25, 2026");
+
+        let math_sub = evaluate_answer_at("2026 - 12", &now).unwrap();
+        assert_eq!(math_sub.kind, AnswerKind::Math);
+        assert_eq!(math_sub.copy_value, "2014");
+    }
+
+    #[test]
+    fn app_filter_ranks_safari_first() {
+        let catalog = AppCatalog::from_items(apps::seeded_query_apps(&[]), 0.0);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let matches = catalog.filter(&mut matcher, "saf");
+        assert!(!matches.is_empty());
+        assert_eq!(catalog.items[matches[0]].title, "Safari");
+    }
+}

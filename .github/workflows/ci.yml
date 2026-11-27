@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (lean release feature set)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (with headless tooling feature)
+        run: cargo clippy --workspace --all-targets --features launch-app/tooling -- -D warnings
+      - name: Workspace release tests
+        run: cargo test --workspace --release

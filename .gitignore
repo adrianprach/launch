@@ -1,0 +1,29 @@
+# Rust / Cargo build outputs
+/target
+**/*.rs.bk
+
+# macOS & packaging artifacts
+.DS_Store
+*.app
+*.dmg
+*.pkg
+
+# Logs, temp files, and local env
+*.log
+*.tmp
+.env
+.env.*
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local agent tooling & internal planning notes
+.agents/
+.claude/
+skills-lock.json
+AGENTS.md
+RUNE_GAPS.md
+docs/plan/
