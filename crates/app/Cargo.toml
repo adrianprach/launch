@@ -14,6 +14,8 @@ tooling = ["rune/tooling"]
 [dependencies]
 launch-core = { workspace = true }
 launch-search = { workspace = true }
+launch-clipboard = { workspace = true }
+launch-snippets = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
 rune = { workspace = true }

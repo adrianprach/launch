@@ -1,253 +1,607 @@
-use launch_core::ThemePreset;
-use rune::color::{oklch, oklcha};
-use rune::{Color, El, LineCap, Shape, el};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-/// Calibrated semantic color palette for Launch's Blueprint design system.
-#[derive(Clone, Copy, Debug)]
+use launch_core::theme_file::{
+    DerivedPalette, GhosttyTheme, GhosttyThemeSpec, Rgb, parse_ghostty_config_theme,
+};
+use launch_core::{ThemeRef, ThemeSource, UserPrefs};
+use rune::color::srgb_decode;
+use rune::{Color, Family};
+
+#[allow(dead_code)]
+pub const MONO_FAMILY: Family = Family::Named("JetBrains Mono, Menlo");
+
+const TOKYO_NIGHT_CONF: &str = include_str!("../themes/TokyoNight.conf");
+const ADVENTURE_CONF: &str = include_str!("../themes/Adventure.conf");
+const GRAPHITE_CONF: &str = include_str!("../themes/Graphite.conf");
+const LIGHT_CONF: &str = include_str!("../themes/Light.conf");
+
+const GHOSTTY_APP_THEMES_DIR: &str = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
-    pub preset: ThemePreset,
     pub dark: bool,
     pub bg: Color,
-    pub surface: Color,
-    pub surface_alt: Color,
-    pub border: Color,
-    pub border_strong: Color,
-    pub separator: Color,
-    pub grid_minor: Color,
-    pub grid_major: Color,
     pub text: Color,
+    pub surface: Color,
+    pub hover: Color,
+    pub separator: Color,
+    pub border: Color,
+    pub badge_bg: Color,
     pub text_muted: Color,
     pub text_faint: Color,
     pub accent: Color,
     pub accent_text: Color,
-    pub accent_fill: Color,
-    pub accent_border: Color,
-    pub badge_bg: Color,
-    pub badge_fg: Color,
-    pub today_bg: Color,
-    pub hover: Color,
+    pub danger: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub tiles: [Color; 6],
 }
 
-/// Resolves a `ThemePreset` and current OS dark-mode flag into a calibrated `Palette`.
-pub fn palette(preset: ThemePreset, system_dark: bool) -> Palette {
-    let resolved = match preset {
-        ThemePreset::System => {
-            if system_dark {
-                ThemePreset::Blueprint
-            } else {
-                ThemePreset::Vellum
+pub fn rgb_to_color(rgb: Rgb) -> Color {
+    Color {
+        r: srgb_decode(f32::from(rgb.r) / 255.0),
+        g: srgb_decode(f32::from(rgb.g) / 255.0),
+        b: srgb_decode(f32::from(rgb.b) / 255.0),
+        a: 1.0,
+    }
+}
+
+impl Palette {
+    pub fn from_derived(d: DerivedPalette) -> Self {
+        Self {
+            dark: d.dark,
+            bg: rgb_to_color(d.bg),
+            text: rgb_to_color(d.text),
+            surface: rgb_to_color(d.surface),
+            hover: rgb_to_color(d.hover),
+            separator: rgb_to_color(d.separator),
+            border: rgb_to_color(d.border),
+            badge_bg: rgb_to_color(d.badge_bg),
+            text_muted: rgb_to_color(d.text_muted),
+            text_faint: rgb_to_color(d.text_faint),
+            accent: rgb_to_color(d.accent),
+            accent_text: rgb_to_color(d.accent_text),
+            danger: rgb_to_color(d.danger),
+            success: rgb_to_color(d.success),
+            warning: rgb_to_color(d.warning),
+            tiles: d.tiles.map(rgb_to_color),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn tile(&self, idx: usize) -> Color {
+        self.tiles[idx % self.tiles.len()]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeEntry {
+    pub id: String,
+    pub label: String,
+    pub bundled: bool,
+    pub path: Option<PathBuf>,
+}
+
+/// Lists the 4 bundled themes first, followed by alphabetically sorted custom theme files
+/// from `<data_dir>/themes` (stripping `.conf` if present and deduplicating case-insensitively).
+pub fn list_available_themes(data_dir: &Path) -> Vec<ThemeEntry> {
+    let mut entries = Vec::with_capacity(ThemeRef::BUNDLED.len());
+    let mut seen = HashSet::new();
+
+    for id in ThemeRef::BUNDLED {
+        seen.insert(id.to_ascii_lowercase());
+        entries.push(ThemeEntry {
+            id: id.to_owned(),
+            label: ThemeRef::new(id).display_name().to_owned(),
+            bundled: true,
+            path: None,
+        });
+    }
+
+    let themes_dir = data_dir.join("themes");
+    if let Ok(read_dir) = std::fs::read_dir(&themes_dir) {
+        let mut custom = Vec::new();
+        for dir_entry in read_dir.flatten() {
+            let path = dir_entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.starts_with('.') {
+                continue;
+            }
+            let stem = strip_conf_ext(file_name).trim();
+            if stem.is_empty() {
+                continue;
+            }
+            let lower = stem.to_ascii_lowercase();
+            if seen.insert(lower) {
+                custom.push(ThemeEntry {
+                    id: stem.to_owned(),
+                    label: stem.to_owned(),
+                    bundled: false,
+                    path: Some(path),
+                });
             }
         }
-        other => other,
-    };
-
-    let mut p = match resolved {
-        ThemePreset::Blueprint | ThemePreset::System => blueprint_dark(),
-        ThemePreset::Vellum => vellum_light(),
-        ThemePreset::Graphite => graphite_dark(),
-        ThemePreset::Paper => paper_light(),
-    };
-    p.preset = preset;
-    p
-}
-
-/// Returns preview `(background, accent)` swatch colors for rendering a preset chip.
-pub fn swatch_colors(preset: ThemePreset, system_dark: bool) -> (Color, Color) {
-    let p = palette(preset, system_dark);
-    (p.bg, p.accent)
-}
-
-/// Builds an inert full-bleed blueprint grid overlay with 24pt minor lines, 96pt major lines,
-/// and subtle corner registration ticks.
-pub fn blueprint_backdrop(width: f32, height: f32, p: &Palette) -> El {
-    let mut shape = Shape::new();
-    let minor = 24.0;
-    let major = 96.0;
-
-    let mut x = minor;
-    while x < width {
-        let is_major = (x % major).abs() < 0.1;
-        let color = if is_major { p.grid_major } else { p.grid_minor };
-        shape = shape.line([x, 0.0], [x, height], 1.0, LineCap::Butt, color);
-        x += minor;
+        custom.sort_by(|a, b| {
+            a.id.to_ascii_lowercase()
+                .cmp(&b.id.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        entries.extend(custom);
     }
 
-    let mut y = minor;
-    while y < height {
-        let is_major = (y % major).abs() < 0.1;
-        let color = if is_major { p.grid_major } else { p.grid_minor };
-        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, color);
-        y += minor;
+    entries
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemePaths {
+    pub ghostty_config: Option<PathBuf>,
+    pub search_dirs: Vec<PathBuf>,
+}
+
+impl ThemePaths {
+    pub fn for_app(data_dir: &Path) -> Self {
+        let launch_themes = data_dir.join("themes");
+        if cfg!(test) || rune::is_headless() {
+            return Self {
+                ghostty_config: None,
+                search_dirs: vec![launch_themes],
+            };
+        }
+
+        let ghostty_dir = ghostty_config_dir();
+        let ghostty_config = ghostty_dir.as_ref().map(|d| d.join("config"));
+        let mut search_dirs = vec![launch_themes];
+        if let Some(dir) = ghostty_dir {
+            search_dirs.push(dir.join("themes"));
+        }
+        search_dirs.push(PathBuf::from(GHOSTTY_APP_THEMES_DIR));
+
+        Self {
+            ghostty_config,
+            search_dirs,
+        }
     }
 
-    // Corner drafting registration L-marks inside the rounded panel border.
-    let inset = 8.0;
-    let arm = 6.0;
-    let tick = p.grid_major;
-    shape = shape
-        .line(
-            [inset, inset],
-            [inset + arm, inset],
-            1.0,
-            LineCap::Butt,
-            tick,
+    #[allow(dead_code)]
+    pub fn custom(ghostty_config: Option<PathBuf>, search_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            ghostty_config,
+            search_dirs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThemeCacheKey {
+    theme: ThemeRef,
+    theme_source: ThemeSource,
+    match_system_appearance: bool,
+    theme_dark: ThemeRef,
+    theme_light: ThemeRef,
+    accent_slot: u8,
+    data_dir: PathBuf,
+}
+
+impl ThemeCacheKey {
+    fn from_prefs(prefs: &UserPrefs, data_dir: &Path) -> Self {
+        Self {
+            theme: prefs.theme.clone(),
+            theme_source: prefs.theme_source,
+            match_system_appearance: prefs.match_system_appearance,
+            theme_dark: prefs.theme_dark.clone(),
+            theme_light: prefs.theme_light.clone(),
+            accent_slot: prefs.accent_slot.clamp(1, 6),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ThemeCache {
+    custom_paths: Option<ThemePaths>,
+    cached_key: Option<(ThemeCacheKey, bool)>,
+    cached_palette: Option<Palette>,
+    cached_name: String,
+    requested_name: String,
+    source_path: Option<PathBuf>,
+    source_mtime: Option<SystemTime>,
+    config_mtime: Option<SystemTime>,
+    preview_cache: HashMap<(String, PathBuf, u8), Palette>,
+}
+
+impl ThemeCache {
+    #[allow(dead_code)]
+    pub fn with_paths(paths: ThemePaths) -> Self {
+        Self {
+            custom_paths: Some(paths),
+            ..Self::default()
+        }
+    }
+
+    fn paths_for(&self, data_dir: &Path) -> ThemePaths {
+        self.custom_paths
+            .clone()
+            .unwrap_or_else(|| ThemePaths::for_app(data_dir))
+    }
+
+    /// Re-`stat`s the active theme file (and Ghostty config when `ThemeSource::Ghostty`)
+    /// when the panel is shown, refreshing the cache only if the path or mtime changed.
+    pub fn recheck_on_show(&mut self, prefs: &UserPrefs, data_dir: &Path, system_dark: bool) {
+        self.preview_cache.clear();
+        let key = ThemeCacheKey::from_prefs(prefs, data_dir);
+        if self.cached_key.as_ref() != Some(&(key, system_dark)) || self.cached_palette.is_none() {
+            self.resolve_and_cache(prefs, data_dir, system_dark);
+            return;
+        }
+
+        let paths = self.paths_for(data_dir);
+        if prefs.theme_source == ThemeSource::Ghostty {
+            let current_cfg_mtime = paths.ghostty_config.as_deref().and_then(file_mtime);
+            if current_cfg_mtime != self.config_mtime {
+                self.resolve_and_cache(prefs, data_dir, system_dark);
+                return;
+            }
+        }
+
+        let current_path = if self.requested_name.is_empty() {
+            None
+        } else {
+            locate_theme_file(&paths, &self.requested_name)
+        };
+        if current_path != self.source_path {
+            self.resolve_and_cache(prefs, data_dir, system_dark);
+            return;
+        }
+        if let Some(path) = &self.source_path {
+            let current_mtime = file_mtime(path);
+            if current_mtime != self.source_mtime {
+                self.resolve_and_cache(prefs, data_dir, system_dark);
+            }
+        }
+    }
+
+    /// Returns the active `Palette`, reusing the cache with zero filesystem calls on steady frames.
+    pub fn palette(&mut self, prefs: &UserPrefs, data_dir: &Path, system_dark: bool) -> Palette {
+        let key = ThemeCacheKey::from_prefs(prefs, data_dir);
+        if self.cached_key.as_ref() == Some(&(key, system_dark))
+            && let Some(palette) = self.cached_palette
+        {
+            return palette;
+        }
+        self.resolve_and_cache(prefs, data_dir, system_dark);
+        self.cached_palette
+            .expect("resolve_and_cache always populates cached_palette")
+    }
+
+    pub fn resolved_name(
+        &mut self,
+        prefs: &UserPrefs,
+        data_dir: &Path,
+        system_dark: bool,
+    ) -> String {
+        let _ = self.palette(prefs, data_dir, system_dark);
+        self.cached_name.clone()
+    }
+
+    pub fn preview_palette(
+        &mut self,
+        theme_name: &str,
+        data_dir: &Path,
+        accent_slot: u8,
+    ) -> Palette {
+        let slot = accent_slot.clamp(1, 6);
+        let cache_key = (theme_name.to_owned(), data_dir.to_path_buf(), slot);
+        if let Some(&cached) = self.preview_cache.get(&cache_key) {
+            return cached;
+        }
+        let paths = self.paths_for(data_dir);
+        let (theme, _, _, _) = load_theme_by_name(&paths, theme_name);
+        let palette = Palette::from_derived(theme.derive(slot));
+        self.preview_cache.insert(cache_key, palette);
+        palette
+    }
+
+    fn resolve_and_cache(&mut self, prefs: &UserPrefs, data_dir: &Path, system_dark: bool) {
+        let paths = self.paths_for(data_dir);
+        let (requested_name, config_mtime) = resolve_requested_theme(prefs, &paths, system_dark);
+        let (theme, resolved_name, source_path, source_mtime) =
+            load_theme_by_name(&paths, &requested_name);
+        let palette = Palette::from_derived(theme.derive(prefs.accent_slot));
+
+        self.cached_key = Some((ThemeCacheKey::from_prefs(prefs, data_dir), system_dark));
+        self.cached_palette = Some(palette);
+        self.cached_name = resolved_name;
+        self.requested_name = requested_name;
+        self.source_path = source_path;
+        self.source_mtime = source_mtime;
+        self.config_mtime = config_mtime;
+    }
+}
+
+#[allow(dead_code)]
+pub fn ghostty_detected_theme(system_dark: bool) -> Option<String> {
+    if cfg!(test) || rune::is_headless() {
+        return None;
+    }
+    let config_path = ghostty_config_dir()?.join("config");
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    match parse_ghostty_config_theme(&raw)? {
+        GhosttyThemeSpec::Single(name) => Some(name),
+        GhosttyThemeSpec::LightDark { light, dark } => Some(if system_dark { dark } else { light }),
+    }
+}
+
+#[allow(dead_code)]
+pub fn bundled_palette(name: &str, accent_slot: u8) -> Palette {
+    let (_, conf) = match_bundled(name).unwrap_or((ThemeRef::TOKYO_NIGHT, TOKYO_NIGHT_CONF));
+    Palette::from_derived(GhosttyTheme::parse(conf).derive(accent_slot))
+}
+
+fn ghostty_config_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("ghostty"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".config").join("ghostty"));
+        }
+    }
+    None
+}
+
+fn resolve_requested_theme(
+    prefs: &UserPrefs,
+    paths: &ThemePaths,
+    system_dark: bool,
+) -> (String, Option<SystemTime>) {
+    if prefs.theme_source == ThemeSource::Ghostty
+        && let Some(cfg_path) = paths.ghostty_config.as_deref()
+    {
+        let cfg_mtime = file_mtime(cfg_path);
+        if let Ok(raw) = std::fs::read_to_string(cfg_path)
+            && let Some(spec) = parse_ghostty_config_theme(&raw)
+        {
+            let name = match spec {
+                GhosttyThemeSpec::Single(s) => s,
+                GhosttyThemeSpec::LightDark { light, dark } => {
+                    if system_dark {
+                        dark
+                    } else {
+                        light
+                    }
+                }
+            };
+            return (name, cfg_mtime);
+        }
+        return (launch_theme_name(prefs, system_dark), cfg_mtime);
+    }
+
+    (launch_theme_name(prefs, system_dark), None)
+}
+
+fn launch_theme_name(prefs: &UserPrefs, system_dark: bool) -> String {
+    if prefs.match_system_appearance {
+        if system_dark {
+            prefs.theme_dark.as_str().to_owned()
+        } else {
+            prefs.theme_light.as_str().to_owned()
+        }
+    } else {
+        prefs.theme.as_str().to_owned()
+    }
+}
+
+fn load_theme_by_name(
+    paths: &ThemePaths,
+    name: &str,
+) -> (GhosttyTheme, String, Option<PathBuf>, Option<SystemTime>) {
+    if let Some(path) = locate_theme_file(paths, name)
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        let mtime = file_mtime(&path);
+        let resolved_name = strip_conf_ext(name.trim()).to_owned();
+        return (GhosttyTheme::parse(&text), resolved_name, Some(path), mtime);
+    }
+
+    let (canonical, conf) =
+        match_bundled(name).unwrap_or((ThemeRef::TOKYO_NIGHT, TOKYO_NIGHT_CONF));
+    (GhosttyTheme::parse(conf), canonical.to_owned(), None, None)
+}
+
+fn locate_theme_file(paths: &ThemePaths, name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_conf_ext = trimmed
+        .get(trimmed.len().saturating_sub(5)..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".conf"));
+
+    for dir in &paths.search_dirs {
+        let exact = dir.join(trimmed);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        if !has_conf_ext {
+            let with_conf = dir.join(format!("{trimmed}.conf"));
+            if with_conf.is_file() {
+                return Some(with_conf);
+            }
+        }
+    }
+    None
+}
+
+fn match_bundled(name: &str) -> Option<(&'static str, &'static str)> {
+    let norm: String = name
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    match norm.as_str() {
+        "tokyonight" => Some((ThemeRef::TOKYO_NIGHT, TOKYO_NIGHT_CONF)),
+        "adventure" => Some((ThemeRef::ADVENTURE, ADVENTURE_CONF)),
+        "graphite" => Some((ThemeRef::GRAPHITE, GRAPHITE_CONF)),
+        "light" => Some((ThemeRef::LIGHT, LIGHT_CONF)),
+        _ => None,
+    }
+}
+
+fn strip_conf_ext(name: &str) -> &str {
+    if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".conf") {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "launch-app-theme-{label}-{}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn resolution_order_prefers_data_themes_then_ghostty_then_bundled() {
+        let root = temp_dir("resolution-order");
+        let data_themes = root.join("data").join("themes");
+        let ghostty_themes = root.join("ghostty").join("themes");
+        std::fs::create_dir_all(&data_themes).unwrap();
+        std::fs::create_dir_all(&ghostty_themes).unwrap();
+
+        let paths = ThemePaths::custom(None, vec![data_themes.clone(), ghostty_themes.clone()]);
+        let mut cache = ThemeCache::with_paths(paths);
+        let prefs = UserPrefs {
+            theme: ThemeRef::tokyo_night(),
+            ..UserPrefs::default()
+        };
+
+        // 1. Neither directory has TokyoNight -> bundled TokyoNight (#1a1b26).
+        let bundled = cache.palette(&prefs, &root.join("data"), true);
+        assert_eq!(bundled.bg, rgb_to_color(Rgb::new(0x1a, 0x1b, 0x26)));
+
+        // 2. Add TokyoNight in Ghostty themes dir -> overrides bundled.
+        std::fs::write(
+            ghostty_themes.join("TokyoNight"),
+            "background = #112233\nforeground = #eeeeee\n",
         )
-        .line(
-            [inset, inset],
-            [inset, inset + arm],
-            1.0,
-            LineCap::Butt,
-            tick,
-        )
-        .line(
-            [width - inset - arm, inset],
-            [width - inset, inset],
-            1.0,
-            LineCap::Butt,
-            tick,
-        )
-        .line(
-            [width - inset, inset],
-            [width - inset, inset + arm],
-            1.0,
-            LineCap::Butt,
-            tick,
-        )
-        .line(
-            [inset, height - inset],
-            [inset + arm, height - inset],
-            1.0,
-            LineCap::Butt,
-            tick,
-        )
-        .line(
-            [inset, height - inset - arm],
-            [inset, height - inset],
-            1.0,
-            LineCap::Butt,
-            tick,
-        )
-        .line(
-            [width - inset - arm, height - inset],
-            [width - inset, height - inset],
-            1.0,
-            LineCap::Butt,
-            tick,
-        )
-        .line(
-            [width - inset, height - inset - arm],
-            [width - inset, height - inset],
-            1.0,
-            LineCap::Butt,
-            tick,
+        .unwrap();
+        cache.recheck_on_show(&prefs, &root.join("data"), true);
+        let from_ghostty = cache.palette(&prefs, &root.join("data"), true);
+        assert_eq!(from_ghostty.bg, rgb_to_color(Rgb::new(0x11, 0x22, 0x33)));
+
+        // 3. Add TokyoNight.conf in <data>/themes -> overrides Ghostty themes dir.
+        let data_file = data_themes.join("TokyoNight.conf");
+        std::fs::write(&data_file, "background = #332211\nforeground = #eeeeee\n").unwrap();
+        // Force a fresh resolution by creating a new cache with the same paths.
+        let mut cache2 = ThemeCache::with_paths(ThemePaths::custom(
+            None,
+            vec![data_themes.clone(), ghostty_themes.clone()],
+        ));
+        let from_data = cache2.palette(&prefs, &root.join("data"), true);
+        assert_eq!(from_data.bg, rgb_to_color(Rgb::new(0x33, 0x22, 0x11)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recheck_on_show_refreshes_on_mtime_change_while_palette_uses_cache() {
+        let root = temp_dir("mtime-cache");
+        let data_dir = root.join("data");
+        let themes_dir = data_dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+
+        let custom_file = themes_dir.join("MyTheme.conf");
+        std::fs::write(&custom_file, "background = #101010\nforeground = #f0f0f0\n").unwrap();
+        let initial_mtime = file_mtime(&custom_file).unwrap();
+
+        let prefs = UserPrefs {
+            theme: ThemeRef::new("MyTheme"),
+            ..UserPrefs::default()
+        };
+        let mut cache = ThemeCache::default();
+
+        // First call loads from disk.
+        let p1 = cache.palette(&prefs, &data_dir, true);
+        assert_eq!(p1.bg, rgb_to_color(Rgb::new(0x10, 0x10, 0x10)));
+
+        // Edit the file and advance its mtime by +2s.
+        std::fs::write(&custom_file, "background = #223344\nforeground = #f0f0f0\n").unwrap();
+        let bumped_mtime = initial_mtime + Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&custom_file)
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+
+        // Calling palette() alone MUST reuse the cached palette without re-reading.
+        let p_cached = cache.palette(&prefs, &data_dir, true);
+        assert_eq!(p_cached.bg, rgb_to_color(Rgb::new(0x10, 0x10, 0x10)));
+
+        // Calling recheck_on_show() detects the mtime change and updates the palette.
+        cache.recheck_on_show(&prefs, &data_dir, true);
+        let p_refreshed = cache.palette(&prefs, &data_dir, true);
+        assert_eq!(p_refreshed.bg, rgb_to_color(Rgb::new(0x22, 0x33, 0x44)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_available_themes_includes_bundled_and_sorted_custom_themes() {
+        let root = temp_dir("list-themes");
+        let themes_dir = root.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::create_dir_all(themes_dir.join("subdir")).unwrap();
+        std::fs::write(themes_dir.join(".hidden.conf"), "background = #000000\n").unwrap();
+        std::fs::write(themes_dir.join("Zebra.conf"), "background = #000000\n").unwrap();
+        std::fs::write(themes_dir.join("Alpha"), "background = #000000\n").unwrap();
+        // Duplicate of bundled name (case-insensitive) should be deduplicated.
+        std::fs::write(themes_dir.join("tokyonight.conf"), "background = #000000\n").unwrap();
+
+        let entries = list_available_themes(&root);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "TokyoNight",
+                "Adventure",
+                "Graphite",
+                "Light",
+                "Alpha",
+                "Zebra"
+            ]
         );
+        assert!(entries[0].bundled);
+        assert_eq!(entries[0].label, "Tokyo Night");
+        assert!(!entries[4].bundled);
+        assert!(entries[4].path.is_some());
 
-    el().key("blueprint-grid")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .inert()
-        .shape(shape)
-}
-
-fn blueprint_dark() -> Palette {
-    Palette {
-        preset: ThemePreset::Blueprint,
-        dark: true,
-        bg: oklch(0.215, 0.048, 250.0),
-        surface: oklch(0.252, 0.044, 250.0),
-        surface_alt: oklcha(0.68, 0.08, 240.0, 0.14),
-        border: oklcha(0.76, 0.075, 232.0, 0.24),
-        border_strong: oklcha(0.78, 0.12, 226.0, 0.55),
-        separator: oklcha(0.76, 0.08, 232.0, 0.22),
-        grid_minor: oklcha(0.75, 0.09, 230.0, 0.075),
-        grid_major: oklcha(0.78, 0.10, 228.0, 0.16),
-        text: oklch(0.955, 0.014, 235.0),
-        text_muted: oklch(0.76, 0.045, 235.0),
-        text_faint: oklch(0.56, 0.035, 238.0),
-        accent: oklch(0.77, 0.14, 218.0),
-        accent_text: oklch(0.85, 0.12, 216.0),
-        accent_fill: oklcha(0.74, 0.135, 220.0, 0.16),
-        accent_border: oklcha(0.78, 0.145, 218.0, 0.85),
-        badge_bg: oklcha(0.74, 0.135, 220.0, 0.22),
-        badge_fg: oklch(0.90, 0.10, 215.0),
-        today_bg: oklcha(0.75, 0.09, 230.0, 0.20),
-        hover: oklcha(0.78, 0.09, 228.0, 0.085),
-    }
-}
-
-fn vellum_light() -> Palette {
-    Palette {
-        preset: ThemePreset::Vellum,
-        dark: false,
-        bg: oklch(0.968, 0.012, 236.0),
-        surface: oklch(0.992, 0.005, 236.0),
-        surface_alt: oklcha(0.50, 0.08, 244.0, 0.09),
-        border: oklcha(0.45, 0.085, 245.0, 0.22),
-        border_strong: oklcha(0.44, 0.14, 248.0, 0.50),
-        separator: oklcha(0.46, 0.09, 245.0, 0.20),
-        grid_minor: oklcha(0.48, 0.10, 244.0, 0.07),
-        grid_major: oklcha(0.45, 0.11, 246.0, 0.15),
-        text: oklch(0.22, 0.045, 250.0),
-        text_muted: oklch(0.46, 0.045, 246.0),
-        text_faint: oklch(0.66, 0.03, 245.0),
-        accent: oklch(0.49, 0.165, 252.0),
-        accent_text: oklch(0.42, 0.165, 252.0),
-        accent_fill: oklcha(0.52, 0.155, 250.0, 0.11),
-        accent_border: oklcha(0.48, 0.165, 252.0, 0.85),
-        badge_bg: oklcha(0.52, 0.15, 250.0, 0.14),
-        badge_fg: oklch(0.39, 0.16, 252.0),
-        today_bg: oklcha(0.52, 0.12, 248.0, 0.13),
-        hover: oklcha(0.45, 0.09, 246.0, 0.065),
-    }
-}
-
-fn graphite_dark() -> Palette {
-    Palette {
-        preset: ThemePreset::Graphite,
-        dark: true,
-        bg: oklch(0.19, 0.005, 260.0),
-        surface: oklch(0.236, 0.006, 260.0),
-        surface_alt: oklcha(0.86, 0.005, 260.0, 0.11),
-        border: oklcha(0.88, 0.005, 260.0, 0.17),
-        border_strong: oklcha(0.88, 0.02, 250.0, 0.45),
-        separator: oklcha(0.90, 0.005, 260.0, 0.15),
-        grid_minor: oklcha(0.92, 0.004, 260.0, 0.055),
-        grid_major: oklcha(0.92, 0.006, 260.0, 0.115),
-        text: oklch(0.95, 0.004, 260.0),
-        text_muted: oklch(0.71, 0.008, 260.0),
-        text_faint: oklch(0.52, 0.008, 260.0),
-        accent: oklch(0.78, 0.095, 232.0),
-        accent_text: oklch(0.85, 0.09, 230.0),
-        accent_fill: oklcha(0.78, 0.075, 235.0, 0.14),
-        accent_border: oklcha(0.82, 0.09, 232.0, 0.78),
-        badge_bg: oklcha(0.80, 0.075, 235.0, 0.18),
-        badge_fg: oklch(0.90, 0.065, 230.0),
-        today_bg: oklcha(0.85, 0.02, 250.0, 0.15),
-        hover: oklcha(0.92, 0.005, 260.0, 0.065),
-    }
-}
-
-fn paper_light() -> Palette {
-    Palette {
-        preset: ThemePreset::Paper,
-        dark: false,
-        bg: oklch(0.962, 0.011, 88.0),
-        surface: oklch(0.988, 0.006, 88.0),
-        surface_alt: oklcha(0.30, 0.015, 70.0, 0.08),
-        border: oklcha(0.32, 0.015, 70.0, 0.19),
-        border_strong: oklcha(0.32, 0.02, 65.0, 0.42),
-        separator: oklcha(0.32, 0.015, 70.0, 0.17),
-        grid_minor: oklcha(0.45, 0.02, 75.0, 0.065),
-        grid_major: oklcha(0.42, 0.025, 75.0, 0.13),
-        text: oklch(0.21, 0.012, 65.0),
-        text_muted: oklch(0.47, 0.015, 70.0),
-        text_faint: oklch(0.65, 0.012, 75.0),
-        accent: oklch(0.50, 0.145, 38.0),
-        accent_text: oklch(0.42, 0.145, 38.0),
-        accent_fill: oklcha(0.52, 0.13, 38.0, 0.11),
-        accent_border: oklcha(0.49, 0.145, 38.0, 0.80),
-        badge_bg: oklcha(0.52, 0.13, 38.0, 0.14),
-        badge_fg: oklch(0.40, 0.14, 38.0),
-        today_bg: oklcha(0.52, 0.09, 45.0, 0.13),
-        hover: oklcha(0.30, 0.015, 70.0, 0.06),
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

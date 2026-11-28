@@ -70,21 +70,47 @@ pub fn filter_items(matcher: &mut Matcher, items: &[SearchItem], query: &str) ->
     }
     let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
     let mut buf = Vec::new();
-    let mut scored: Vec<(u32, usize, usize)> = items
+    let mut scored: Vec<(u32, u8, usize, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            let haystack = Utf32Str::new(&item.title, &mut buf);
-            let score = pattern.score(haystack, matcher)?;
-            Some((score, item.title.len(), idx))
+            let title_score = pattern.score(Utf32Str::new(&item.title, &mut buf), matcher);
+            let kw_score = item
+                .keywords
+                .iter()
+                .filter_map(|kw| pattern.score(Utf32Str::new(kw, &mut buf), matcher))
+                .max();
+            let exact_kw = item
+                .keywords
+                .iter()
+                .any(|kw| kw.eq_ignore_ascii_case(trimmed));
+            let (best, priority) = match (title_score, kw_score) {
+                (Some(t), Some(k)) => {
+                    if exact_kw {
+                        (t.max(k), 0)
+                    } else if t >= k {
+                        (t, 1)
+                    } else {
+                        (k, 2)
+                    }
+                }
+                (Some(t), None) => (t, 1),
+                (None, Some(k)) => (k, if exact_kw { 0 } else { 2 }),
+                (None, None) => return None,
+            };
+            Some((best, priority, item.title.len(), idx))
         })
         .collect();
     scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        a.1.eq(&0)
+            .cmp(&b.1.eq(&0))
+            .reverse()
+            .then_with(|| b.0.cmp(&a.0))
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    scored.into_iter().map(|(_, _, idx)| idx).collect()
+    scored.into_iter().map(|(_, _, _, idx)| idx).collect()
 }
 
 pub fn sample_apps() -> Vec<SearchItem> {

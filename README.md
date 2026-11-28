@@ -12,6 +12,8 @@ A fast, open-source (MIT), local-first macOS launcher written in pure Rust and [
   - Countdowns & diffs: `days until dec 25`, `weeks until 2027-01-01`, `business days until dec 4`, `dec 25 - today`.
   - Inline mini-calendar preview: `calendar`, `december 2026`, `jan 2027`, plus live highlighted date/week/weekend grids alongside date answers.
   - Timestamps & world clock: `week number`, `day of year`, `unix`, `epoch 1700000000`, `time in tokyo`, `time in london`.
+- **Clipboard History (100% Local):** Demand-driven pasteboard watcher (`Option+Shift+V`, `Cmd+Shift+V`, or search `"clipboard"`) rotating the last 500 items under `~/Library/Logs/Launch/clipboard`, with fuzzy search, type filters (`ALL`/`PIN`/`TXT`/`URL`/`IMG`/`FILE`), image thumbnail preview, pin/delete, `Cmd+1..9` quick-copy, Finder file-copy dedupe, and concealed/password-manager exclusion.
+- **Snippets & Custom Shortcuts (100% Local):** Local `snippets.json` under `~/Library/Application Support/Launch` with fuzzy & keyword search, dynamic placeholders (`{date}`, `{time}`, `{clipboard}`, `{uuid}`, `{cursor}`, `{argument name="..." default="..."}`, `{link text="..." url="..."}`), demand-driven macOS keyword auto-expansion (starts only when ≥1 snippet defines a keyword, preserves user clipboard), per-snippet global shortcuts, and live Blueprint shortcut recorders in Settings.
 - **Privacy & Footprint:** Zero cloud sync, zero telemetry, zero background network calls, single native process.
 
 ## UI Blueprint & Architecture

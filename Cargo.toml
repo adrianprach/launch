@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/search",
+    "crates/clipboard",
+    "crates/snippets",
     "crates/app",
 ]
 
@@ -17,10 +19,22 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 launch-core = { path = "crates/core" }
 launch-search = { path = "crates/search" }
+launch-clipboard = { path = "crates/clipboard" }
+launch-snippets = { path = "crates/snippets" }
+core-graphics = "0.25"
+core-foundation = "0.10"
 rune = { git = "https://github.com/anomalyco/rune", rev = "7a7ed14e93ef00782a6c7c9a672608a9ba778cdb", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
 nucleo-matcher = "0.3"
 fend-core = "1.5"
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "perf-inline"] }
+blake3 = "1.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7a7ed14e93ef00782a6c7c9a672608a9ba778cdb" }

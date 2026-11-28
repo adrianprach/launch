@@ -1,0 +1,22 @@
+[package]
+name = "launch-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+launch-core = { workspace = true }
+blake3 = { workspace = true }
+image = { workspace = true }
+nucleo-matcher = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-core-graphics = { workspace = true }
+
+[lints]
+workspace = true
