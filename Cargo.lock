@@ -1417,9 +1417,13 @@ dependencies = [
  "jiff",
  "launch-clipboard",
  "launch-core",
+ "launch-notes",
  "launch-search",
  "launch-snippets",
  "nucleo-matcher",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rune",
 ]
 
@@ -1442,6 +1446,20 @@ dependencies = [
 [[package]]
 name = "launch-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "launch-notes"
+version = "0.1.0"
+dependencies = [
+ "launch-core",
+ "nucleo-matcher",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "launch-search"

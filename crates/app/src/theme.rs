@@ -16,6 +16,9 @@ const TOKYO_NIGHT_CONF: &str = include_str!("../themes/TokyoNight.conf");
 const ADVENTURE_CONF: &str = include_str!("../themes/Adventure.conf");
 const GRAPHITE_CONF: &str = include_str!("../themes/Graphite.conf");
 const LIGHT_CONF: &str = include_str!("../themes/Light.conf");
+const NIGHT_CITY_CONF: &str = include_str!("../themes/NightCity.conf");
+
+const MAX_THEME_FILE_BYTES: u64 = 512 * 1024;
 
 const GHOSTTY_APP_THEMES_DIR: &str = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes";
 
@@ -84,7 +87,7 @@ pub struct ThemeEntry {
     pub path: Option<PathBuf>,
 }
 
-/// Lists the 4 bundled themes first, followed by alphabetically sorted custom theme files
+/// Lists the 5 bundled themes first, followed by alphabetically sorted custom theme files
 /// from `<data_dir>/themes` (stripping `.conf` if present and deduplicating case-insensitively).
 pub fn list_available_themes(data_dir: &Path) -> Vec<ThemeEntry> {
     let mut entries = Vec::with_capacity(ThemeRef::BUNDLED.len());
@@ -231,6 +234,12 @@ impl ThemeCache {
             .unwrap_or_else(|| ThemePaths::for_app(data_dir))
     }
 
+    pub fn invalidate(&mut self) {
+        self.cached_key = None;
+        self.cached_palette = None;
+        self.preview_cache.clear();
+    }
+
     /// Re-`stat`s the active theme file (and Ghostty config when `ThemeSource::Ghostty`)
     /// when the panel is shown, refreshing the cache only if the path or mtime changed.
     pub fn recheck_on_show(&mut self, prefs: &UserPrefs, data_dir: &Path, system_dark: bool) {
@@ -325,7 +334,6 @@ impl ThemeCache {
     }
 }
 
-#[allow(dead_code)]
 pub fn ghostty_detected_theme(system_dark: bool) -> Option<String> {
     if cfg!(test) || rune::is_headless() {
         return None;
@@ -454,8 +462,80 @@ fn match_bundled(name: &str) -> Option<(&'static str, &'static str)> {
         "adventure" => Some((ThemeRef::ADVENTURE, ADVENTURE_CONF)),
         "graphite" => Some((ThemeRef::GRAPHITE, GRAPHITE_CONF)),
         "light" => Some((ThemeRef::LIGHT, LIGHT_CONF)),
+        "nightcity" => Some((ThemeRef::NIGHT_CITY, NIGHT_CITY_CONF)),
         _ => None,
     }
+}
+
+/// Validates and copies a Ghostty theme file into `<data_dir>/themes`.
+pub fn import_theme_file(src: &Path, data_dir: &Path) -> Result<ThemeEntry, String> {
+    if !src.is_file() {
+        return Err("Selected path is not a regular file.".to_owned());
+    }
+    let meta = std::fs::metadata(src)
+        .map_err(|err| format!("Could not read theme file metadata: {err}"))?;
+    if meta.len() > MAX_THEME_FILE_BYTES {
+        return Err("Theme file exceeds the 512 KiB size limit.".to_owned());
+    }
+
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Theme file has an invalid filename.".to_owned())?;
+    if file_name.starts_with('.') {
+        return Err("Hidden files cannot be imported as themes.".to_owned());
+    }
+    let stem = strip_conf_ext(file_name).trim();
+    if stem.is_empty() {
+        return Err("Theme filename cannot be empty.".to_owned());
+    }
+
+    let text = std::fs::read_to_string(src)
+        .map_err(|err| format!("Theme file must be valid UTF-8: {err}"))?;
+    if text.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err("Theme file exceeds the 512 KiB size limit.".to_owned());
+    }
+    if !has_ghostty_theme_setting(&text) {
+        return Err("File does not contain any recognized Ghostty theme settings.".to_owned());
+    }
+
+    let themes_dir = data_dir.join("themes");
+    std::fs::create_dir_all(&themes_dir)
+        .map_err(|err| format!("Could not create themes directory: {err}"))?;
+    let dest = themes_dir.join(file_name);
+    std::fs::write(&dest, &text)
+        .map_err(|err| format!("Could not write imported theme file: {err}"))?;
+
+    Ok(ThemeEntry {
+        id: stem.to_owned(),
+        label: stem.to_owned(),
+        bundled: false,
+        path: Some(dest),
+    })
+}
+
+fn has_ghostty_theme_setting(text: &str) -> bool {
+    text.lines().any(|raw_line| {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return false;
+        };
+        if raw_val.trim().is_empty() {
+            return false;
+        }
+        matches!(
+            raw_key.trim(),
+            "background"
+                | "foreground"
+                | "palette"
+                | "selection-background"
+                | "selection-foreground"
+                | "cursor-color"
+        )
+    })
 }
 
 fn strip_conf_ext(name: &str) -> &str {
@@ -593,14 +673,102 @@ mod tests {
                 "Adventure",
                 "Graphite",
                 "Light",
+                "NightCity",
                 "Alpha",
                 "Zebra"
             ]
         );
         assert!(entries[0].bundled);
         assert_eq!(entries[0].label, "Tokyo Night");
-        assert!(!entries[4].bundled);
-        assert!(entries[4].path.is_some());
+        assert!(entries[4].bundled);
+        assert_eq!(entries[4].label, "Night City");
+        assert!(!entries[5].bundled);
+        assert!(entries[5].path.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn night_city_bundled_palette_and_cache_loading() {
+        let root = temp_dir("night-city");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let direct = bundled_palette("NightCity", 4);
+        assert!(direct.dark);
+        assert_eq!(direct.bg, rgb_to_color(Rgb::new(0x0a, 0x0a, 0x12)));
+        assert_eq!(direct.accent, rgb_to_color(Rgb::new(0x00, 0xe5, 0xff)));
+
+        let prefs = UserPrefs {
+            theme: ThemeRef::night_city(),
+            accent_slot: 4,
+            ..UserPrefs::default()
+        };
+        let mut cache = ThemeCache::default();
+        let loaded = cache.palette(&prefs, &data_dir, true);
+        assert_eq!(loaded, direct);
+        assert_eq!(cache.resolved_name(&prefs, &data_dir, true), "NightCity");
+
+        // Invalidate forces a reload when an override file appears on disk.
+        let themes_dir = data_dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::write(
+            themes_dir.join("NightCity.conf"),
+            "background = #123456\nforeground = #ffffff\n",
+        )
+        .unwrap();
+        assert_eq!(cache.palette(&prefs, &data_dir, true), direct);
+        cache.invalidate();
+        let reloaded = cache.palette(&prefs, &data_dir, true);
+        assert_eq!(reloaded.bg, rgb_to_color(Rgb::new(0x12, 0x34, 0x56)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_theme_file_validates_and_copies_into_data_dir() {
+        let root = temp_dir("import-theme");
+        let src_dir = root.join("src");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let valid_src = src_dir.join("CyberCustom.conf");
+        let valid_content = "# Custom theme\nbackground = #101820\nforeground = #f2aa4c\n";
+        std::fs::write(&valid_src, valid_content).unwrap();
+
+        let entry = import_theme_file(&valid_src, &data_dir).expect("valid theme should import");
+        let expected_dest = data_dir.join("themes").join("CyberCustom.conf");
+        assert_eq!(entry.id, "CyberCustom");
+        assert_eq!(entry.label, "CyberCustom");
+        assert!(!entry.bundled);
+        assert_eq!(entry.path.as_deref(), Some(expected_dest.as_path()));
+        assert_eq!(
+            std::fs::read_to_string(&expected_dest).unwrap(),
+            valid_content
+        );
+
+        // Reject empty file.
+        let empty_src = src_dir.join("Empty.conf");
+        std::fs::write(&empty_src, "   \n# just a comment\n").unwrap();
+        assert!(import_theme_file(&empty_src, &data_dir).is_err());
+
+        // Reject file with no recognized Ghostty theme setting keys.
+        let invalid_src = src_dir.join("NotATheme.conf");
+        std::fs::write(&invalid_src, "font-size = 14\nfoo = bar\n").unwrap();
+        assert!(import_theme_file(&invalid_src, &data_dir).is_err());
+
+        // Reject hidden file.
+        let hidden_src = src_dir.join(".Hidden.conf");
+        std::fs::write(&hidden_src, "background = #000000\n").unwrap();
+        assert!(import_theme_file(&hidden_src, &data_dir).is_err());
+
+        // Reject oversized file (> 512 KiB).
+        let huge_src = src_dir.join("Huge.conf");
+        let mut huge_content = String::from("background = #000000\n");
+        huge_content.push_str(&"a".repeat(512 * 1024 + 1));
+        std::fs::write(&huge_src, huge_content).unwrap();
+        assert!(import_theme_file(&huge_src, &data_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

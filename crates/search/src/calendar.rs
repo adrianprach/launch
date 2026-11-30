@@ -1,7 +1,27 @@
 use jiff::civil::{Date, Weekday};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, Unit, ZonedDateTime};
-use launch_core::{AnswerCard, AnswerKind, CalendarPreview};
+use launch_core::{AnswerCard, AnswerKind, CalendarPreview, TimeFormat, WeekStart};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarOptions {
+    pub week_start: WeekStart,
+    pub time_format: TimeFormat,
+}
+
+impl Default for CalendarOptions {
+    fn default() -> Self {
+        Self {
+            week_start: WeekStart::Monday,
+            time_format: TimeFormat::H24,
+        }
+    }
+}
+
+const LEGACY_OPTIONS: CalendarOptions = CalendarOptions {
+    week_start: WeekStart::Monday,
+    time_format: TimeFormat::H12,
+};
 
 pub fn evaluate(query: &str) -> Option<AnswerCard> {
     let now = ZonedDateTime::now();
@@ -9,6 +29,14 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
 }
 
 pub fn evaluate_at(query: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
+    evaluate_at_with(query, now, LEGACY_OPTIONS)
+}
+
+pub fn evaluate_at_with(
+    query: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
@@ -17,32 +45,38 @@ pub fn evaluate_at(query: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
     let lower = normalize_space(&trimmed.to_ascii_lowercase());
     let today = now.date();
 
-    if let Some(card) = eval_world_clock(trimmed, &lower, now) {
+    if let Some(card) = eval_world_clock(trimmed, &lower, now, opts) {
         return Some(card);
     }
-    if let Some(card) = eval_unix_epoch(trimmed, &lower, now) {
+    if let Some(card) = eval_unix_epoch(trimmed, &lower, now, opts) {
         return Some(card);
     }
-    if let Some(card) = eval_meta_queries(trimmed, &lower, today) {
+    if let Some(card) = eval_meta_queries(trimmed, &lower, today, opts.week_start) {
         return Some(card);
     }
-    if let Some(card) = eval_calendar_view(trimmed, &lower, today) {
+    if let Some(card) = eval_calendar_view(trimmed, &lower, today, opts.week_start) {
         return Some(card);
     }
-    if let Some(card) = eval_difference_or_countdown(trimmed, &lower, today) {
+    if let Some(card) = eval_difference_or_countdown(trimmed, &lower, today, opts.week_start) {
         return Some(card);
     }
-    if let Some(card) = eval_time_offset(trimmed, &lower, now) {
+    if let Some(card) = eval_time_offset(trimmed, &lower, now, opts) {
         return Some(card);
     }
-    if let Some(card) = eval_period_range(trimmed, &lower, now) {
+    if let Some(card) = eval_period_range(trimmed, &lower, now, opts) {
         return Some(card);
     }
-    if let Some(card) = eval_date_arithmetic(trimmed, &lower, today) {
+    if let Some(card) = eval_date_arithmetic(trimmed, &lower, today, opts.week_start) {
         return Some(card);
     }
-    if let Some(date) = parse_date_expr(&lower, today, false) {
-        return Some(single_date_card(trimmed, date, today, None));
+    if let Some(date) = parse_date_expr(&lower, today, false, opts.week_start) {
+        return Some(single_date_card(
+            trimmed,
+            date,
+            today,
+            None,
+            opts.week_start,
+        ));
     }
 
     None
@@ -61,6 +95,13 @@ fn weekday_mon0(w: Weekday) -> i64 {
         Weekday::Friday => 4,
         Weekday::Saturday => 5,
         Weekday::Sunday => 6,
+    }
+}
+
+fn weekday_offset(w: Weekday, week_start: WeekStart) -> i64 {
+    match week_start {
+        WeekStart::Monday => weekday_mon0(w),
+        WeekStart::Sunday => (weekday_mon0(w) + 1) % 7,
     }
 }
 
@@ -149,6 +190,13 @@ fn format_time_12h(hour: i8, minute: i8) -> String {
         n => n,
     };
     format!("{h12}:{minute:02} {suffix}")
+}
+
+fn format_time(hour: i8, minute: i8, fmt: TimeFormat) -> String {
+    match fmt {
+        TimeFormat::H24 => format!("{hour:02}:{minute:02}"),
+        TimeFormat::H12 => format_time_12h(hour, minute),
+    }
 }
 
 fn format_offset(offset: Offset) -> String {
@@ -270,21 +318,34 @@ pub fn build_calendar_preview(
     today: Date,
     highlight_range: Option<(u8, u8)>,
 ) -> Option<CalendarPreview> {
+    build_calendar_preview_with(year, month, today, highlight_range, WeekStart::Monday)
+}
+
+pub fn build_calendar_preview_with(
+    year: i16,
+    month: i8,
+    today: Date,
+    highlight_range: Option<(u8, u8)>,
+    week_start: WeekStart,
+) -> Option<CalendarPreview> {
     let first = Date::new(year, month, 1).ok()?;
     let first_weekday_mon0 = weekday_mon0(first.weekday()) as u8;
+    let col_offset = match week_start {
+        WeekStart::Monday => first_weekday_mon0,
+        WeekStart::Sunday => (first_weekday_mon0 + 1) % 7,
+    };
     let days_in_month = first.days_in_month() as u8;
     let today_day = (today.year() == year && today.month() == month).then_some(today.day() as u8);
 
-    let total_cells = usize::from(first_weekday_mon0) + usize::from(days_in_month);
+    let total_cells = usize::from(col_offset) + usize::from(days_in_month);
     let rows = total_cells.div_ceil(7);
     let mut week_numbers = Vec::with_capacity(rows);
     for row in 0..rows {
         let cell_start = row * 7;
-        let day_in_month = if cell_start < usize::from(first_weekday_mon0) {
+        let day_in_month = if cell_start < usize::from(col_offset) {
             1_i8
         } else {
-            ((cell_start - usize::from(first_weekday_mon0)) + 1).min(usize::from(days_in_month))
-                as i8
+            ((cell_start - usize::from(col_offset)) + 1).min(usize::from(days_in_month)) as i8
         };
         let row_date = Date::new(year, month, day_in_month).ok()?;
         week_numbers.push(row_date.iso_week_date().week());
@@ -303,6 +364,7 @@ pub fn build_calendar_preview(
         month,
         month_label: format!("{} {}", month_full_name(month), year),
         first_weekday_mon0,
+        week_start,
         days_in_month,
         today_day,
         highlight_start,
@@ -316,6 +378,7 @@ fn single_date_card(
     date: Date,
     today: Date,
     detail_prefix: Option<String>,
+    week_start: WeekStart,
 ) -> AnswerCard {
     let long = format_long_date(date);
     let iso = format_iso_date(date);
@@ -335,7 +398,13 @@ fn single_date_card(
         secondary,
         copy_value: long,
         alt_copy_value: Some(iso),
-        calendar: build_calendar_preview(date.year(), date.month(), today, Some((day, day))),
+        calendar: build_calendar_preview_with(
+            date.year(),
+            date.month(),
+            today,
+            Some((day, day)),
+            week_start,
+        ),
     }
 }
 
@@ -372,6 +441,7 @@ struct RangeCardSpec<'a> {
     today: Date,
     start: Date,
     end: Date,
+    week_start: WeekStart,
 }
 
 fn range_date_card(spec: RangeCardSpec<'_>) -> AnswerCard {
@@ -384,7 +454,13 @@ fn range_date_card(spec: RangeCardSpec<'_>) -> AnswerCard {
         secondary: spec.secondary,
         copy_value: spec.copy_value,
         alt_copy_value: spec.alt_copy_value,
-        calendar: build_calendar_preview(year, month, spec.today, Some((hl_s, hl_e))),
+        calendar: build_calendar_preview_with(
+            year,
+            month,
+            spec.today,
+            Some((hl_s, hl_e)),
+            spec.week_start,
+        ),
     }
 }
 
@@ -394,6 +470,7 @@ fn fortnight_range_card(
     start: Date,
     end: Date,
     secondary: String,
+    week_start: WeekStart,
 ) -> AnswerCard {
     let label = format!("{} – {}", format_short_date(start), format_short_date(end));
     range_date_card(RangeCardSpec {
@@ -406,15 +483,26 @@ fn fortnight_range_card(
         today,
         start,
         end,
+        week_start,
     })
 }
 
-fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
+fn eval_period_range(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
     let today = now.date();
-    let week_start = add_days(today, -weekday_mon0(today.weekday()))?;
+    let week_start = add_days(today, -weekday_offset(today.weekday(), opts.week_start))?;
+    let mon_start = add_days(today, -weekday_mon0(today.weekday()))?;
+    let week_span_label = match opts.week_start {
+        WeekStart::Monday => "(Mon–Sun)",
+        WeekStart::Sunday => "(Sun–Sat)",
+    };
     match lower {
         "now" => {
-            let t = format_time_12h(now.hour(), now.minute());
+            let t = format_time(now.hour(), now.minute(), opts.time_format);
             let primary = format!("{t} · {}", format_long_date(today));
             let iso = format_iso_date(today);
             return Some(AnswerCard {
@@ -429,11 +517,12 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 ),
                 copy_value: primary,
                 alt_copy_value: Some(iso),
-                calendar: build_calendar_preview(
+                calendar: build_calendar_preview_with(
                     today.year(),
                     today.month(),
                     today,
                     Some((today.day() as u8, today.day() as u8)),
+                    opts.week_start,
                 ),
             });
         }
@@ -444,24 +533,25 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 format_short_date(week_start),
                 format_short_date(end)
             );
-            let wk = week_start.iso_week_date().week();
+            let wk = end.iso_week_date().week();
             return Some(range_date_card(RangeCardSpec {
                 echo,
                 badge: "WEEK",
                 primary: label.clone(),
-                secondary: format!("This week · ISO Week {wk} (Mon–Sun)"),
+                secondary: format!("This week · ISO Week {wk} {week_span_label}"),
                 copy_value: label,
                 alt_copy_value: Some(format_iso_date(week_start)),
                 today,
                 start: week_start,
                 end,
+                week_start: opts.week_start,
             }));
         }
         "next week" => {
             let start = add_days(week_start, 7)?;
             let end = add_days(start, 6)?;
             let label = format!("{} – {}", format_short_date(start), format_short_date(end));
-            let wk = start.iso_week_date().week();
+            let wk = end.iso_week_date().week();
             let starts_in = days_between(today, start);
             return Some(range_date_card(RangeCardSpec {
                 echo,
@@ -473,23 +563,25 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 today,
                 start,
                 end,
+                week_start: opts.week_start,
             }));
         }
         "last week" | "prev week" | "previous week" => {
             let start = add_days(week_start, -7)?;
             let end = add_days(start, 6)?;
             let label = format!("{} – {}", format_short_date(start), format_short_date(end));
-            let wk = start.iso_week_date().week();
+            let wk = end.iso_week_date().week();
             return Some(range_date_card(RangeCardSpec {
                 echo,
                 badge: "WEEK",
                 primary: label.clone(),
-                secondary: format!("Last week · ISO Week {wk} (Mon–Sun)"),
+                secondary: format!("Last week · ISO Week {wk} {week_span_label}"),
                 copy_value: label,
                 alt_copy_value: Some(format_iso_date(start)),
                 today,
                 start,
                 end,
+                week_start: opts.week_start,
             }));
         }
         "fortnight" | "a fortnight" => {
@@ -499,11 +591,15 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 target,
                 today,
                 Some("1 fortnight (14 days)".to_owned()),
+                opts.week_start,
             ));
         }
         "this fortnight" | "current fortnight" => {
             let end = add_days(week_start, 13)?;
-            let wk1 = week_start.iso_week_date().week();
+            let wk1 = add_days(week_start, 1)
+                .unwrap_or(week_start)
+                .iso_week_date()
+                .week();
             let wk2 = end.iso_week_date().week();
             return Some(fortnight_range_card(
                 echo,
@@ -511,12 +607,13 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 week_start,
                 end,
                 format!("This fortnight · ISO Weeks {wk1}–{wk2} (14 days)"),
+                opts.week_start,
             ));
         }
         "next fortnight" => {
             let start = add_days(week_start, 7)?;
             let end = add_days(start, 13)?;
-            let wk1 = start.iso_week_date().week();
+            let wk1 = add_days(start, 1).unwrap_or(start).iso_week_date().week();
             let wk2 = end.iso_week_date().week();
             let starts_in = days_between(today, start);
             let plus_14 = add_days(today, 14)?;
@@ -530,12 +627,13 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                     pluralize(starts_in, "day"),
                     format_short_date(plus_14)
                 ),
+                opts.week_start,
             ));
         }
         "last fortnight" | "prev fortnight" | "previous fortnight" => {
             let start = add_days(week_start, -14)?;
             let end = add_days(start, 13)?;
-            let wk1 = start.iso_week_date().week();
+            let wk1 = add_days(start, 1).unwrap_or(start).iso_week_date().week();
             let wk2 = end.iso_week_date().week();
             return Some(fortnight_range_card(
                 echo,
@@ -543,11 +641,12 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 start,
                 end,
                 format!("Last fortnight · ISO Weeks {wk1}–{wk2} (14 days)"),
+                opts.week_start,
             ));
         }
         "this weekend" | "weekend" => {
-            let sat = add_days(week_start, 5)?;
-            let sun = add_days(week_start, 6)?;
+            let sat = add_days(mon_start, 5)?;
+            let sun = add_days(mon_start, 6)?;
             let label = format!("{} – {}", format_short_date(sat), format_short_date(sun));
             let delta = days_between(today, sat);
             let rel = if delta <= 0 {
@@ -565,11 +664,12 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 today,
                 start: sat,
                 end: sun,
+                week_start: opts.week_start,
             }));
         }
         "next weekend" => {
-            let sat = add_days(week_start, 12)?;
-            let sun = add_days(week_start, 13)?;
+            let sat = add_days(mon_start, 12)?;
+            let sun = add_days(mon_start, 13)?;
             let label = format!("{} – {}", format_short_date(sat), format_short_date(sun));
             let delta = days_between(today, sat);
             return Some(range_date_card(RangeCardSpec {
@@ -582,11 +682,12 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 today,
                 start: sat,
                 end: sun,
+                week_start: opts.week_start,
             }));
         }
         "last weekend" | "prev weekend" | "previous weekend" => {
-            let sat = add_days(week_start, -2)?;
-            let sun = add_days(week_start, -1)?;
+            let sat = add_days(mon_start, -2)?;
+            let sun = add_days(mon_start, -1)?;
             let label = format!("{} – {}", format_short_date(sat), format_short_date(sun));
             return Some(range_date_card(RangeCardSpec {
                 echo,
@@ -598,49 +699,80 @@ fn eval_period_range(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Ans
                 today,
                 start: sat,
                 end: sun,
+                week_start: opts.week_start,
             }));
         }
         "this month" | "current month" => {
             let first = today.first_of_month();
             let last = today.last_of_month();
-            return Some(month_card(echo, first, last, today, "This month"));
+            return Some(month_card(
+                echo,
+                first,
+                last,
+                today,
+                "This month",
+                opts.week_start,
+            ));
         }
         "next month" => {
             let first = add_months(today.first_of_month(), 1)?;
             let last = first.last_of_month();
-            return Some(month_card(echo, first, last, today, "Next month"));
+            return Some(month_card(
+                echo,
+                first,
+                last,
+                today,
+                "Next month",
+                opts.week_start,
+            ));
         }
         "last month" | "prev month" | "previous month" => {
             let first = add_months(today.first_of_month(), -1)?;
             let last = first.last_of_month();
-            return Some(month_card(echo, first, last, today, "Last month"));
+            return Some(month_card(
+                echo,
+                first,
+                last,
+                today,
+                "Last month",
+                opts.week_start,
+            ));
         }
         "this year" | "current year" => {
             let first = Date::new(today.year(), 1, 1).ok()?;
             let last = Date::new(today.year(), 12, 31).ok()?;
-            return Some(year_card(echo, first, last, today));
+            return Some(year_card(echo, first, last, today, opts.week_start));
         }
         "next year" => {
             let first = Date::new(today.year() + 1, 1, 1).ok()?;
             let last = Date::new(today.year() + 1, 12, 31).ok()?;
-            return Some(year_card(echo, first, last, today));
+            return Some(year_card(echo, first, last, today, opts.week_start));
         }
         "last year" | "prev year" | "previous year" => {
             let first = Date::new(today.year() - 1, 1, 1).ok()?;
             let last = Date::new(today.year() - 1, 12, 31).ok()?;
-            return Some(year_card(echo, first, last, today));
+            return Some(year_card(echo, first, last, today, opts.week_start));
         }
-        "this quarter" | "current quarter" => return Some(quarter_card(echo, today, 0)),
-        "next quarter" => return Some(quarter_card(echo, today, 1)),
+        "this quarter" | "current quarter" => {
+            return Some(quarter_card(echo, today, 0, opts.week_start));
+        }
+        "next quarter" => return Some(quarter_card(echo, today, 1, opts.week_start)),
         "last quarter" | "prev quarter" | "previous quarter" => {
-            return Some(quarter_card(echo, today, -1));
+            return Some(quarter_card(echo, today, -1, opts.week_start));
         }
         _ => {}
     }
     None
 }
 
-fn month_card(echo: &str, first: Date, last: Date, today: Date, context: &str) -> AnswerCard {
+fn month_card(
+    echo: &str,
+    first: Date,
+    last: Date,
+    today: Date,
+    context: &str,
+    week_start: WeekStart,
+) -> AnswerCard {
     let title = format!("{} {}", month_full_name(first.month()), first.year());
     let delta = days_between(today, first);
     let rel = if delta > 0 {
@@ -667,11 +799,17 @@ fn month_card(echo: &str, first: Date, last: Date, today: Date, context: &str) -
         secondary,
         copy_value: title,
         alt_copy_value: Some(format_iso_date(first)),
-        calendar: build_calendar_preview(first.year(), first.month(), today, None),
+        calendar: build_calendar_preview_with(first.year(), first.month(), today, None, week_start),
     }
 }
 
-fn year_card(echo: &str, first: Date, last: Date, today: Date) -> AnswerCard {
+fn year_card(
+    echo: &str,
+    first: Date,
+    last: Date,
+    today: Date,
+    week_start: WeekStart,
+) -> AnswerCard {
     let year = first.year();
     let leap = if first.days_in_year() == 366 {
         "Leap year"
@@ -700,11 +838,11 @@ fn year_card(echo: &str, first: Date, last: Date, today: Date) -> AnswerCard {
         secondary: format!("{leap} · {} days · {rel}", first.days_in_year()),
         copy_value: title,
         alt_copy_value: Some(format_iso_date(first)),
-        calendar: build_calendar_preview(year, 1, today, Some((1, 1))),
+        calendar: build_calendar_preview_with(year, 1, today, Some((1, 1)), week_start),
     }
 }
 
-fn quarter_card(echo: &str, today: Date, offset: i32) -> AnswerCard {
+fn quarter_card(echo: &str, today: Date, offset: i32, week_start: WeekStart) -> AnswerCard {
     let current_q = (i32::from(today.month()) - 1) / 3;
     let abs_q = i32::from(today.year()) * 4 + current_q + offset;
     let year = abs_q.div_euclid(4) as i16;
@@ -730,16 +868,27 @@ fn quarter_card(echo: &str, today: Date, offset: i32) -> AnswerCard {
         secondary: label,
         copy_value: title,
         alt_copy_value: Some(format_iso_date(start)),
-        calendar: build_calendar_preview(start.year(), start.month(), today, Some((1, 1))),
+        calendar: build_calendar_preview_with(
+            start.year(),
+            start.month(),
+            today,
+            Some((1, 1)),
+            week_start,
+        ),
     }
 }
 
-fn eval_meta_queries(echo: &str, lower: &str, today: Date) -> Option<AnswerCard> {
+fn eval_meta_queries(
+    echo: &str,
+    lower: &str,
+    today: Date,
+    week_start: WeekStart,
+) -> Option<AnswerCard> {
     match lower {
         "week number" | "iso week" | "week #" | "this week number" => {
             let iso = today.iso_week_date();
             let wk = iso.week();
-            let start = add_days(today, -weekday_mon0(today.weekday()))?;
+            let start = add_days(today, -weekday_offset(today.weekday(), week_start))?;
             let end = add_days(start, 6)?;
             let primary = format!("Week {wk} ({})", iso.year());
             Some(range_date_card(RangeCardSpec {
@@ -752,6 +901,7 @@ fn eval_meta_queries(echo: &str, lower: &str, today: Date) -> Option<AnswerCard>
                 today,
                 start,
                 end,
+                week_start,
             }))
         }
         "day of year" | "current day of year" => {
@@ -771,11 +921,12 @@ fn eval_meta_queries(echo: &str, lower: &str, today: Date) -> Option<AnswerCard>
                 ),
                 copy_value: doy.to_string(),
                 alt_copy_value: Some(primary),
-                calendar: build_calendar_preview(
+                calendar: build_calendar_preview_with(
                     today.year(),
                     today.month(),
                     today,
                     Some((today.day() as u8, today.day() as u8)),
+                    week_start,
                 ),
             })
         }
@@ -783,11 +934,23 @@ fn eval_meta_queries(echo: &str, lower: &str, today: Date) -> Option<AnswerCard>
     }
 }
 
-fn eval_calendar_view(echo: &str, lower: &str, today: Date) -> Option<AnswerCard> {
+fn eval_calendar_view(
+    echo: &str,
+    lower: &str,
+    today: Date,
+    week_start: WeekStart,
+) -> Option<AnswerCard> {
     if matches!(lower, "calendar" | "cal") {
         let first = today.first_of_month();
         let last = today.last_of_month();
-        return Some(month_card(echo, first, last, today, "Current month"));
+        return Some(month_card(
+            echo,
+            first,
+            last,
+            today,
+            "Current month",
+            week_start,
+        ));
     }
 
     let stripped = lower
@@ -801,7 +964,7 @@ fn eval_calendar_view(echo: &str, lower: &str, today: Date) -> Option<AnswerCard
         {
             let first = Date::new(year, month, 1).ok()?;
             let last = first.last_of_month();
-            return Some(month_card(echo, first, last, today, "Calendar"));
+            return Some(month_card(echo, first, last, today, "Calendar", week_start));
         }
     }
 
@@ -814,7 +977,7 @@ fn eval_calendar_view(echo: &str, lower: &str, today: Date) -> Option<AnswerCard
     {
         let first = Date::new(year, month, 1).ok()?;
         let last = first.last_of_month();
-        return Some(month_card(echo, first, last, today, "Calendar"));
+        return Some(month_card(echo, first, last, today, "Calendar", week_start));
     }
 
     // Bare full month name ("december", "february") -> upcoming or current occurrence
@@ -828,13 +991,18 @@ fn eval_calendar_view(echo: &str, lower: &str, today: Date) -> Option<AnswerCard
         };
         let first = Date::new(year, month, 1).ok()?;
         let last = first.last_of_month();
-        return Some(month_card(echo, first, last, today, "Calendar"));
+        return Some(month_card(echo, first, last, today, "Calendar", week_start));
     }
 
     None
 }
 
-fn eval_unix_epoch(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
+fn eval_unix_epoch(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
     if matches!(
         lower,
         "unix" | "epoch" | "timestamp" | "unix timestamp" | "unix time"
@@ -885,7 +1053,7 @@ fn eval_unix_epoch(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Answe
     let local_fmt = format!(
         "{} · {}",
         format_long_date(local.date()),
-        format_time_12h(local.hour(), local.minute())
+        format_time(local.hour(), local.minute(), opts.time_format)
     );
     let utc_iso = utc.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     Some(AnswerCard {
@@ -896,16 +1064,22 @@ fn eval_unix_epoch(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Answe
         secondary: format!("Decoded {unit_label} · UTC: {utc_iso}"),
         copy_value: local_fmt,
         alt_copy_value: Some(utc_iso),
-        calendar: build_calendar_preview(
+        calendar: build_calendar_preview_with(
             local.year(),
             local.month(),
             now.date(),
             Some((local.day() as u8, local.day() as u8)),
+            opts.week_start,
         ),
     })
 }
 
-fn eval_world_clock(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
+fn eval_world_clock(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
     let place = lower
         .strip_prefix("time in ")
         .or_else(|| lower.strip_prefix("now in "))
@@ -915,7 +1089,7 @@ fn eval_world_clock(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Answ
 
     let (city_label, iana) = lookup_timezone(place)?;
     let target = now.in_tz(iana).ok()?;
-    let time_str = format_time_12h(target.hour(), target.minute());
+    let time_str = format_time(target.hour(), target.minute(), opts.time_format);
     let day_str = format!(
         "{}, {} {}",
         weekday_short_name(target.weekday()),
@@ -958,7 +1132,12 @@ fn format_hour_diff(diff_mins: i32) -> String {
     }
 }
 
-fn eval_time_offset(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
+fn eval_time_offset(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
     // Handles sub-day & day/week/month/year offsets:
     //   "in 2 weeks", "in 2h 30m", "+3 days", "2 weeks from now", "5 days ago", "10 business days from now"
     let (sign, rest): (i64, &str) = if let Some(r) = lower.strip_prefix("in ") {
@@ -986,7 +1165,7 @@ fn eval_time_offset(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Answ
         } else {
             now.checked_sub(span).ok()?
         };
-        let time_str = format_time_12h(resolved.hour(), resolved.minute());
+        let time_str = format_time(resolved.hour(), resolved.minute(), opts.time_format);
         let date_str = format_long_date(resolved.date());
         let primary = format!("{time_str} · {date_str}");
         let iso = resolved.strftime("%Y-%m-%d %H:%M").to_string();
@@ -1002,11 +1181,12 @@ fn eval_time_offset(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Answ
             ),
             copy_value: primary,
             alt_copy_value: Some(iso),
-            calendar: build_calendar_preview(
+            calendar: build_calendar_preview_with(
                 target_date.year(),
                 target_date.month(),
                 now.date(),
                 Some((target_date.day() as u8, target_date.day() as u8)),
+                opts.week_start,
             ),
         });
     }
@@ -1021,10 +1201,21 @@ fn eval_time_offset(echo: &str, lower: &str, now: &ZonedDateTime) -> Option<Answ
         )),
         _ => None,
     };
-    Some(single_date_card(echo, target, now.date(), prefix))
+    Some(single_date_card(
+        echo,
+        target,
+        now.date(),
+        prefix,
+        opts.week_start,
+    ))
 }
 
-fn eval_date_arithmetic(echo: &str, lower: &str, today: Date) -> Option<AnswerCard> {
+fn eval_date_arithmetic(
+    echo: &str,
+    lower: &str,
+    today: Date,
+    week_start: WeekStart,
+) -> Option<AnswerCard> {
     if let Some((lhs, sign, rhs)) = lower
         .split_once(" + ")
         .map(|(l, r)| (l.trim(), 1_i64, r.trim()))
@@ -1034,11 +1225,17 @@ fn eval_date_arithmetic(echo: &str, lower: &str, today: Date) -> Option<AnswerCa
                 .map(|(l, r)| (l.trim(), -1_i64, r.trim()))
         })
     {
-        let base_date = parse_date_expr(lhs, today, false)?;
+        let base_date = parse_date_expr(lhs, today, false, week_start)?;
         let (amount, unit) = parse_amount_and_unit(rhs)?;
         let resolved = apply_date_offset(base_date, sign * amount, unit)?;
         let prefix = format!("From {}", format_short_date(base_date));
-        return Some(single_date_card(echo, resolved, today, Some(prefix)));
+        return Some(single_date_card(
+            echo,
+            resolved,
+            today,
+            Some(prefix),
+            week_start,
+        ));
     }
 
     let (lhs, sign, label_word, rhs) = if let Some((l, r)) = lower.split_once(" from ") {
@@ -1052,10 +1249,16 @@ fn eval_date_arithmetic(echo: &str, lower: &str, today: Date) -> Option<AnswerCa
     };
 
     let (amount, unit) = parse_amount_and_unit(lhs)?;
-    let base_date = parse_date_expr(rhs, today, false)?;
+    let base_date = parse_date_expr(rhs, today, false, week_start)?;
     let resolved = apply_date_offset(base_date, sign * amount, unit)?;
     let prefix = format!("{label_word} {}", format_short_date(base_date));
-    Some(single_date_card(echo, resolved, today, Some(prefix)))
+    Some(single_date_card(
+        echo,
+        resolved,
+        today,
+        Some(prefix),
+        week_start,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1067,7 +1270,12 @@ enum DiffUnit {
     BusinessDays,
 }
 
-fn eval_difference_or_countdown(echo: &str, lower: &str, today: Date) -> Option<AnswerCard> {
+fn eval_difference_or_countdown(
+    echo: &str,
+    lower: &str,
+    today: Date,
+    week_start: WeekStart,
+) -> Option<AnswerCard> {
     let stripped = lower.strip_prefix("how many ").unwrap_or(lower).trim();
 
     // "<unit> between <d1> and <d2>"
@@ -1083,9 +1291,9 @@ fn eval_difference_or_countdown(echo: &str, lower: &str, today: Date) -> Option<
         if let Some(rest) = stripped.strip_prefix(prefix)
             && let Some((a, b)) = rest.split_once(" and ")
         {
-            let d1 = parse_date_expr(a.trim(), today, false)?;
-            let d2 = parse_date_expr(b.trim(), today, false)?;
-            return Some(format_diff_card(echo, d1, d2, today, unit));
+            let d1 = parse_date_expr(a.trim(), today, false, week_start)?;
+            let d2 = parse_date_expr(b.trim(), today, false, week_start)?;
+            return Some(format_diff_card(echo, d1, d2, today, unit, week_start));
         }
     }
 
@@ -1106,28 +1314,44 @@ fn eval_difference_or_countdown(echo: &str, lower: &str, today: Date) -> Option<
                 .or_else(|| after_unit.strip_prefix("til "))
                 .or_else(|| after_unit.strip_prefix("to "))
             {
-                let target = parse_date_expr(target_str.trim(), today, true)?;
-                return Some(format_diff_card(echo, today, target, today, unit));
+                let target = parse_date_expr(target_str.trim(), today, true, week_start)?;
+                return Some(format_diff_card(
+                    echo, today, target, today, unit, week_start,
+                ));
             }
             if let Some(target_str) = after_unit.strip_prefix("since ") {
-                let past = parse_date_expr(target_str.trim(), today, false)?;
-                return Some(format_diff_card(echo, past, today, today, unit));
+                let past = parse_date_expr(target_str.trim(), today, false, week_start)?;
+                return Some(format_diff_card(echo, past, today, today, unit, week_start));
             }
         }
     }
 
     // "<date1> - <date2>"
     if let Some((lhs, rhs)) = lower.split_once(" - ")
-        && let Some(d1) = parse_date_expr(lhs.trim(), today, false)
-        && let Some(d2) = parse_date_expr(rhs.trim(), today, false)
+        && let Some(d1) = parse_date_expr(lhs.trim(), today, false, week_start)
+        && let Some(d2) = parse_date_expr(rhs.trim(), today, false, week_start)
     {
-        return Some(format_diff_card(echo, d2, d1, today, DiffUnit::Days));
+        return Some(format_diff_card(
+            echo,
+            d2,
+            d1,
+            today,
+            DiffUnit::Days,
+            week_start,
+        ));
     }
 
     None
 }
 
-fn format_diff_card(echo: &str, from: Date, to: Date, today: Date, unit: DiffUnit) -> AnswerCard {
+fn format_diff_card(
+    echo: &str,
+    from: Date,
+    to: Date,
+    today: Date,
+    unit: DiffUnit,
+    week_start: WeekStart,
+) -> AnswerCard {
     let total_days = days_between(from, to);
     let biz_days = business_days_between(from, to);
     let primary = match unit {
@@ -1173,11 +1397,12 @@ fn format_diff_card(echo: &str, from: Date, to: Date, today: Date, unit: DiffUni
         secondary,
         copy_value: primary,
         alt_copy_value: Some(format_iso_date(focus)),
-        calendar: build_calendar_preview(
+        calendar: build_calendar_preview_with(
             focus.year(),
             focus.month(),
             today,
             Some((focus.day() as u8, focus.day() as u8)),
+            week_start,
         ),
     }
 }
@@ -1292,9 +1517,15 @@ fn parse_compact_hm_token(tok: &str) -> Option<(i64, i64)> {
     None
 }
 
-fn parse_date_expr(s: &str, today: Date, prefer_future: bool) -> Option<Date> {
+fn parse_date_expr(
+    s: &str,
+    today: Date,
+    prefer_future: bool,
+    week_start: WeekStart,
+) -> Option<Date> {
     let s = normalize_space(s.trim());
     let s = s.as_str();
+    let w_off = weekday_offset(today.weekday(), week_start);
     match s {
         "today" | "now" => return Some(today),
         "tomorrow" | "tmr" | "tmrw" => return today.tomorrow().ok(),
@@ -1302,25 +1533,25 @@ fn parse_date_expr(s: &str, today: Date, prefer_future: bool) -> Option<Date> {
         "day after tomorrow" => return add_days(today, 2),
         "day before yesterday" => return add_days(today, -2),
         "start of week" | "start of this week" => {
-            return add_days(today, -weekday_mon0(today.weekday()));
+            return add_days(today, -w_off);
         }
         "end of week" | "end of this week" => {
-            return add_days(today, 6 - weekday_mon0(today.weekday()));
+            return add_days(today, 6 - w_off);
         }
         "start of next week" | "next week" => {
-            return add_days(today, 7 - weekday_mon0(today.weekday()));
+            return add_days(today, 7 - w_off);
         }
         "end of next week" => {
-            return add_days(today, 13 - weekday_mon0(today.weekday()));
+            return add_days(today, 13 - w_off);
         }
         "start of next fortnight" | "next fortnight" => {
-            return add_days(today, 7 - weekday_mon0(today.weekday()));
+            return add_days(today, 7 - w_off);
         }
         "end of next fortnight" => {
-            return add_days(today, 20 - weekday_mon0(today.weekday()));
+            return add_days(today, 20 - w_off);
         }
         "start of last fortnight" | "last fortnight" => {
-            return add_days(today, -14 - weekday_mon0(today.weekday()));
+            return add_days(today, -14 - w_off);
         }
         "start of month" | "start of this month" => return Some(today.first_of_month()),
         "end of month" | "end of this month" | "eom" => return Some(today.last_of_month()),
@@ -1363,8 +1594,8 @@ fn parse_date_expr(s: &str, today: Date, prefer_future: bool) -> Option<Date> {
     // Weekday expressions ("next monday", "last wed") or relative month-day / holiday ("next nov 28", "last christmas", "next feb 29")
     if let Some((modifier, rest)) = s.split_once(' ') {
         if let Some(wd) = parse_weekday(rest, true) {
-            let today_w = weekday_mon0(today.weekday());
-            let target_w = weekday_mon0(wd);
+            let today_w = weekday_offset(today.weekday(), week_start);
+            let target_w = weekday_offset(wd, week_start);
             return match modifier {
                 "next" | "coming" => {
                     let mut diff = (target_w - today_w).rem_euclid(7);

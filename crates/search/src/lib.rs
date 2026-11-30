@@ -3,6 +3,7 @@ pub mod calculator;
 pub mod calendar;
 
 pub use apps::AppCatalog;
+pub use calendar::CalendarOptions;
 use jiff::ZonedDateTime;
 use launch_core::AnswerCard;
 
@@ -21,6 +22,14 @@ pub fn evaluate_answer(query: &str) -> Option<AnswerCard> {
 
 pub fn evaluate_answer_at(query: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
     calendar::evaluate_at(query, now).or_else(|| calculator::evaluate(query))
+}
+
+pub fn evaluate_answer_at_with(
+    query: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
+    calendar::evaluate_at_with(query, now, opts).or_else(|| calculator::evaluate(query))
 }
 
 #[cfg(test)]
@@ -463,5 +472,174 @@ mod tests {
         let matches = catalog.filter(&mut matcher, "saf");
         assert!(!matches.is_empty());
         assert_eq!(catalog.items[matches[0]].title, "Safari");
+    }
+
+    #[test]
+    fn discover_in_scans_custom_dirs_and_ignores_missing() {
+        let unique = format!(
+            "launch-discover-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let app_dir = root.join("MyTool.app");
+        std::fs::create_dir_all(&app_dir).expect("create dummy app bundle");
+        let missing = root.join("does-not-exist");
+
+        let catalog = AppCatalog::discover_in(&[root.clone(), missing.clone()]);
+        assert_eq!(catalog.items.len(), 1);
+        assert_eq!(catalog.items[0].title, "MyTool");
+
+        let empty_catalog = AppCatalog::discover_in(&[missing]);
+        assert!(
+            empty_catalog.items.is_empty(),
+            "discover_in must not fall back to sample_apps()"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_items_with_options_ranks_exact_alias_first_and_respects_sensitivity() {
+        use launch_core::{Action, IconRef, ItemId, ItemKind, SearchItem, SearchSensitivity};
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let make_item = |id: &str, title: &str| SearchItem {
+            id: ItemId(id.to_owned()),
+            kind: ItemKind::App,
+            title: title.to_owned(),
+            subtitle: "/Applications".to_owned(),
+            icon: IconRef::Symbol("A"),
+            keywords: Vec::new(),
+            actions: vec![Action::OpenPath(PathBuf::from("/Applications/Test.app"))],
+        };
+
+        let items = vec![
+            make_item("app:safari", "Safari"),
+            make_item("app:notes", "Notes"),
+            make_item("app:monitor", "Activity Monitor"),
+        ];
+
+        let mut aliases = HashMap::new();
+        aliases.insert("app:notes".to_owned(), "saf".to_owned());
+
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let ranked = apps::filter_items_with_options(
+            &mut matcher,
+            &items,
+            "saf",
+            SearchSensitivity::Medium,
+            &aliases,
+        );
+        assert!(ranked.len() >= 2);
+        assert_eq!(items[ranked[0]].id.0, "app:notes");
+        assert_eq!(items[ranked[1]].id.0, "app:safari");
+
+        // Weak dispersed fuzzy match ("avtr" in "Activity Monitor") allowed on Low, rejected on High
+        let low = apps::filter_items_with_options(
+            &mut matcher,
+            &items,
+            "avtr",
+            SearchSensitivity::Low,
+            &HashMap::new(),
+        );
+        assert!(
+            low.iter().any(|&i| items[i].id.0 == "app:monitor"),
+            "expected weak fuzzy match to pass on Low sensitivity"
+        );
+        let high = apps::filter_items_with_options(
+            &mut matcher,
+            &items,
+            "avtr",
+            SearchSensitivity::High,
+            &HashMap::new(),
+        );
+        assert!(
+            !high.iter().any(|&i| items[i].id.0 == "app:monitor"),
+            "expected weak fuzzy match to be filtered on High sensitivity"
+        );
+    }
+
+    #[test]
+    fn calendar_respects_sunday_week_start() {
+        use launch_core::{TimeFormat, WeekStart};
+
+        let now = fixed_now(); // Fri Nov 27, 2026
+        let opts = CalendarOptions {
+            week_start: WeekStart::Sunday,
+            time_format: TimeFormat::H24,
+        };
+
+        let this_week = calendar::evaluate_at_with("this week", &now, opts).unwrap();
+        assert_eq!(this_week.primary, "Nov 22, 2026 – Nov 28, 2026");
+        assert!(this_week.secondary.contains("(Sun–Sat)"));
+        assert_eq!(
+            this_week.calendar.as_ref().unwrap().week_start,
+            WeekStart::Sunday
+        );
+
+        let next_week = calendar::evaluate_at_with("next week", &now, opts).unwrap();
+        assert_eq!(next_week.primary, "Nov 29, 2026 – Dec 5, 2026");
+        assert_eq!(next_week.alt_copy_value.as_deref(), Some("2026-11-29"));
+
+        let last_week = calendar::evaluate_at_with("last week", &now, opts).unwrap();
+        assert_eq!(last_week.primary, "Nov 15, 2026 – Nov 21, 2026");
+        assert!(last_week.secondary.contains("(Sun–Sat)"));
+
+        // Weekend must always remain Saturday & Sunday
+        let weekend = calendar::evaluate_at_with("this weekend", &now, opts).unwrap();
+        assert_eq!(weekend.primary, "Nov 28, 2026 – Nov 29, 2026");
+
+        let cal = calendar::evaluate_at_with("calendar", &now, opts).unwrap();
+        let grid = cal.calendar.as_ref().unwrap();
+        assert_eq!(grid.first_weekday_mon0, 6); // Nov 1, 2026 is Sunday
+        assert_eq!(grid.week_start, WeekStart::Sunday);
+        assert_eq!(grid.first_weekday_col0(), 0);
+        assert_eq!(grid.week_numbers.len(), 5);
+
+        let sow = calendar::evaluate_at_with("start of week", &now, opts).unwrap();
+        assert_eq!(sow.alt_copy_value.as_deref(), Some("2026-11-22"));
+        let eow = calendar::evaluate_at_with("end of week", &now, opts).unwrap();
+        assert_eq!(eow.alt_copy_value.as_deref(), Some("2026-11-28"));
+    }
+
+    #[test]
+    fn calendar_respects_24h_and_12h_time_format() {
+        use launch_core::{TimeFormat, WeekStart};
+
+        let now = fixed_now(); // Fri Nov 27, 2026 14:30 Australia/Adelaide (UTC+10:30)
+        let opts_24 = CalendarOptions {
+            week_start: WeekStart::Monday,
+            time_format: TimeFormat::H24,
+        };
+        let opts_12 = CalendarOptions {
+            week_start: WeekStart::Monday,
+            time_format: TimeFormat::H12,
+        };
+
+        let now_24 = evaluate_answer_at_with("now", &now, opts_24).unwrap();
+        assert!(now_24.primary.starts_with("14:30"));
+        let now_12 = evaluate_answer_at_with("now", &now, opts_12).unwrap();
+        assert!(now_12.primary.starts_with("2:30 PM"));
+
+        let tokyo_24 = evaluate_answer_at_with("time in tokyo", &now, opts_24).unwrap();
+        assert!(tokyo_24.primary.starts_with("13:00"));
+        let tokyo_12 = evaluate_answer_at_with("time in tokyo", &now, opts_12).unwrap();
+        assert!(tokyo_12.primary.starts_with("1:00 PM"));
+
+        let offset_24 = evaluate_answer_at_with("in 2h 30m", &now, opts_24).unwrap();
+        assert!(offset_24.primary.starts_with("17:00"));
+        let offset_12 = evaluate_answer_at_with("in 2h 30m", &now, opts_12).unwrap();
+        assert!(offset_12.primary.starts_with("5:00 PM"));
+
+        let epoch_24 = evaluate_answer_at_with("epoch 1700000000", &now, opts_24).unwrap();
+        assert!(epoch_24.primary.contains("08:43"));
+        assert!(!epoch_24.primary.contains("AM"));
+        let epoch_12 = evaluate_answer_at_with("epoch 1700000000", &now, opts_12).unwrap();
+        assert!(epoch_12.primary.contains("8:43 AM"));
     }
 }

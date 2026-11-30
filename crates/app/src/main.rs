@@ -1,5 +1,8 @@
 mod answer_card;
 mod clipboard_view;
+mod icons;
+mod notes_view;
+mod platform_dialogs;
 mod settings;
 mod shortcut_ui;
 mod snippets_view;
@@ -12,6 +15,7 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use jiff::ZonedDateTime;
 use launch_clipboard::{
@@ -19,10 +23,11 @@ use launch_clipboard::{
     ClipboardWatcher, now_unix_secs, post_cmd_v_delayed, write_gif_to_pasteboard,
 };
 use launch_core::{
-    Action, AnswerCard, AnswerKind, ClipboardOpGuard, DataDir, IconRef, ItemId, ItemKind,
-    SearchItem, ThemeRef, UserPrefs, load_prefs, save_prefs,
+    Action, AnswerCard, AnswerKind, ClipboardOpGuard, ClipboardPrimaryAction, DataDir, IconRef,
+    ItemId, ItemKind, NavStyle, RecentsStore, SearchItem, ThemeRef, UserPrefs, WindowMode,
+    WindowPosition, default_app_search_paths, load_prefs, load_recents, save_prefs, save_recents,
 };
-use launch_search::{AppCatalog, SearchOutput, apps, evaluate_answer_at};
+use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
     TemplateContext, extract_arguments, has_input_monitoring_access, has_post_event_access,
@@ -30,7 +35,7 @@ use launch_snippets::{
     write_expanded_to_pasteboard,
 };
 use nucleo_matcher::{Config, Matcher};
-use rune::tok::{self, type_};
+use rune::tok;
 use rune::{
     Align, AnyWindowSpec, App, AppHandle, AppSpec, ClipboardContent, ClipboardImage, Color, Cx,
     DisplayTarget, El, GpuMemoryPolicy, GrowthSpec, Image, ImageCache, Key, KeyEvent, Latest,
@@ -39,7 +44,7 @@ use rune::{
     col, el, row, spacer, text, text_input,
 };
 
-use settings::{SettingsState, SettingsUiState, settings_view};
+use settings::{SettingsSection, SettingsState, SettingsUiState, settings_view};
 use shortcut_ui::{AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, format_shortcut_hint};
 use snippets_view::{SnippetArgPrompt, SnippetEditorState, SnippetSubview};
 use theme::{Palette, ThemeCache, list_available_themes};
@@ -52,12 +57,81 @@ const ICON_LRU_CAP: usize = 128;
 const CLIP_IMAGE_LRU_CAP: usize = 24;
 const ROW_HEIGHT: f32 = 40.0;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BuiltinCommandMeta {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub glyph: icons::Glyph,
+    pub tile_idx: usize,
+}
+
+pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
+    BuiltinCommandMeta {
+        id: "builtin:clipboard",
+        title: "Clipboard History",
+        subtitle: "Search copied text, links, images & files",
+        glyph: icons::Glyph::Clipboard,
+        tile_idx: 1,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:snippets",
+        title: "Snippets",
+        subtitle: "Search, create & expand text snippets",
+        glyph: icons::Glyph::Code,
+        tile_idx: 4,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:new-snippet",
+        title: "New Snippet",
+        subtitle: "Create a snippet with keyword & shortcut",
+        glyph: icons::Glyph::Plus,
+        tile_idx: 2,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:open-notes",
+        title: "Open Notes",
+        subtitle: "Show the floating notes window",
+        glyph: icons::Glyph::TextLines,
+        tile_idx: notes_view::NOTES_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:new-note",
+        title: "New Note",
+        subtitle: "Start a fresh note in the notes window",
+        glyph: icons::Glyph::Plus,
+        tile_idx: notes_view::NOTES_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:search-notes",
+        title: "Search Notes",
+        subtitle: "Find a note and open it",
+        glyph: icons::Glyph::TextLines,
+        tile_idx: notes_view::NOTES_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:settings",
+        title: "Launch Settings",
+        subtitle: "Configure preferences, themes & commands",
+        glyph: icons::Glyph::Gear,
+        tile_idx: 0,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:cycle-theme",
+        title: "Cycle Theme",
+        subtitle: "Switch to the next available color theme",
+        glyph: icons::Glyph::Palette,
+        tile_idx: 5,
+    },
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LauncherMode {
     #[default]
     Root,
     Clipboard,
     Snippets,
+    Notes,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -134,6 +208,9 @@ pub struct Launcher {
     prefs: UserPrefs,
     data_dir: PathBuf,
     persist_prefs: bool,
+    recents: RecentsStore,
+    last_hidden_at: Option<Instant>,
+    last_window_height: Cell<f32>,
     pub(crate) theme_cache: RefCell<ThemeCache>,
     last_system_dark: Cell<bool>,
     pub(crate) clipboard_query: TextEdit,
@@ -162,21 +239,27 @@ pub struct Launcher {
     shortcut_registry: Arc<Mutex<ShortcutRegistry>>,
     tray_slot: Arc<Mutex<Option<Tray>>>,
     pub(crate) action_panel: ActionPanelState,
+    pub(crate) notes: notes_view::NotesLink,
+    pub(crate) notes_search: notes_view::NotesSearch,
 }
 
-fn builtin_command_items(data_dir: &Path) -> Vec<SearchItem> {
+fn builtin_command_items(data_dir: &Path, prefs: &UserPrefs) -> Vec<SearchItem> {
     let mut items: Vec<SearchItem> = list_available_themes(data_dir)
         .into_iter()
-        .map(|entry| {
+        .filter_map(|entry| {
             let id_lower = entry.id.to_ascii_lowercase();
+            let item_id = format!("theme:{id_lower}");
+            if !prefs.command_pref(&item_id).enabled {
+                return None;
+            }
             let label_lower = entry.label.to_ascii_lowercase();
             let subtitle = if entry.bundled {
                 "Bundled".to_owned()
             } else {
                 "Custom".to_owned()
             };
-            SearchItem {
-                id: ItemId(format!("theme:{id_lower}")),
+            Some(SearchItem {
+                id: ItemId(item_id),
                 kind: ItemKind::App,
                 title: format!("Theme: {}", entry.label),
                 subtitle,
@@ -188,51 +271,117 @@ fn builtin_command_items(data_dir: &Path) -> Vec<SearchItem> {
                     "appearance".to_owned(),
                 ],
                 actions: vec![Action::SetTheme(ThemeRef::new(entry.id))],
-            }
+            })
         })
         .collect();
-    items.push(SearchItem {
-        id: ItemId("builtin:clipboard".to_owned()),
-        kind: ItemKind::Builtin,
-        title: "Clipboard History".to_owned(),
-        subtitle: "Search copied text, links, images & files".to_owned(),
-        icon: IconRef::Symbol("C"),
-        keywords: vec![
-            "clipboard".to_owned(),
-            "history".to_owned(),
-            "paste".to_owned(),
-            "copy".to_owned(),
-        ],
-        actions: vec![Action::OpenClipboardHistory],
-    });
-    items.push(SearchItem {
-        id: ItemId("builtin:snippets".to_owned()),
-        kind: ItemKind::Builtin,
-        title: "Snippets".to_owned(),
-        subtitle: "Search, create & expand text snippets".to_owned(),
-        icon: IconRef::Symbol("S"),
-        keywords: vec![
-            "snippets".to_owned(),
-            "snippet".to_owned(),
-            "expand".to_owned(),
-            "template".to_owned(),
-        ],
-        actions: vec![Action::OpenSnippets],
-    });
-    items.push(SearchItem {
-        id: ItemId("builtin:new-snippet".to_owned()),
-        kind: ItemKind::Builtin,
-        title: "New Snippet".to_owned(),
-        subtitle: "Create a snippet with keyword & shortcut".to_owned(),
-        icon: IconRef::Symbol("+"),
-        keywords: vec![
-            "new snippet".to_owned(),
-            "create snippet".to_owned(),
-            "add snippet".to_owned(),
-        ],
-        actions: vec![Action::CreateSnippet],
-    });
+
+    for meta in BUILTIN_COMMANDS {
+        if !prefs.command_pref(meta.id).enabled {
+            continue;
+        }
+        let (keywords, action, symbol) = match meta.id {
+            "builtin:clipboard" => (
+                vec![
+                    "clipboard".to_owned(),
+                    "history".to_owned(),
+                    "paste".to_owned(),
+                    "copy".to_owned(),
+                ],
+                Action::OpenClipboardHistory,
+                "C",
+            ),
+            "builtin:snippets" => (
+                vec![
+                    "snippets".to_owned(),
+                    "snippet".to_owned(),
+                    "expand".to_owned(),
+                    "template".to_owned(),
+                ],
+                Action::OpenSnippets,
+                "S",
+            ),
+            "builtin:new-snippet" => (
+                vec![
+                    "new snippet".to_owned(),
+                    "create snippet".to_owned(),
+                    "add snippet".to_owned(),
+                ],
+                Action::CreateSnippet,
+                "+",
+            ),
+            "builtin:open-notes" => (
+                vec![
+                    "notes".to_owned(),
+                    "note".to_owned(),
+                    "sticky".to_owned(),
+                    "scratchpad".to_owned(),
+                ],
+                Action::OpenNotes,
+                "N",
+            ),
+            "builtin:new-note" => (
+                vec![
+                    "new note".to_owned(),
+                    "create note".to_owned(),
+                    "add note".to_owned(),
+                ],
+                Action::CreateNote,
+                "+",
+            ),
+            "builtin:search-notes" => (
+                vec![
+                    "search notes".to_owned(),
+                    "find note".to_owned(),
+                    "browse notes".to_owned(),
+                    "notes".to_owned(),
+                ],
+                Action::SearchNotes,
+                "N",
+            ),
+            "builtin:settings" => (
+                vec![
+                    "settings".to_owned(),
+                    "preferences".to_owned(),
+                    "config".to_owned(),
+                    "configure".to_owned(),
+                ],
+                Action::OpenSettings,
+                "G",
+            ),
+            "builtin:cycle-theme" => (
+                vec![
+                    "cycle theme".to_owned(),
+                    "next theme".to_owned(),
+                    "switch theme".to_owned(),
+                    "theme".to_owned(),
+                ],
+                Action::CycleTheme,
+                "T",
+            ),
+            _ => continue,
+        };
+        items.push(SearchItem {
+            id: ItemId(meta.id.to_owned()),
+            kind: ItemKind::Builtin,
+            title: meta.title.to_owned(),
+            subtitle: meta.subtitle.to_owned(),
+            icon: IconRef::Symbol(symbol),
+            keywords,
+            actions: vec![action],
+        });
+    }
     items
+}
+
+fn aliases_map(prefs: &UserPrefs) -> HashMap<String, String> {
+    prefs
+        .commands
+        .iter()
+        .filter_map(|(id, pref)| {
+            let alias = pref.alias.trim();
+            (pref.enabled && !alias.is_empty()).then(|| (id.clone(), alias.to_owned()))
+        })
+        .collect()
 }
 
 fn snippet_search_items(store: &Arc<Mutex<SnippetStore>>) -> Vec<SearchItem> {
@@ -276,12 +425,50 @@ fn merge_items(
     apps: &[SearchItem],
     snippet_store: &Arc<Mutex<SnippetStore>>,
     data_dir: &Path,
+    prefs: &UserPrefs,
 ) -> (usize, Arc<Vec<SearchItem>>) {
     let app_count = apps.len();
     let mut combined = apps.to_vec();
-    combined.extend(builtin_command_items(data_dir));
+    combined.extend(builtin_command_items(data_dir, prefs));
     combined.extend(snippet_search_items(snippet_store));
     (app_count, Arc::new(combined))
+}
+
+pub(crate) fn is_compact_collapsed(s: &Launcher) -> bool {
+    s.prefs.window_mode == WindowMode::Compact
+        && s.mode == LauncherMode::Root
+        && s.query.text.trim().is_empty()
+        && !s.action_panel.open
+}
+
+pub(crate) fn compact_launcher_height(scale: f32) -> f32 {
+    (56.0 * scale).round() + 2.0
+}
+
+pub(crate) fn should_pop_to_root(
+    timeout_secs: u32,
+    hidden_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    timeout_secs > 0
+        && hidden_at
+            .is_some_and(|t| now.saturating_duration_since(t).as_secs() >= u64::from(timeout_secs))
+}
+
+pub(crate) fn is_nav_down(ev: &KeyEvent, style: NavStyle) -> bool {
+    ev.key == Key::Down
+        || (style == NavStyle::Vim
+            && (is_ctrl_char(ev, 'j', "\u{000a}") || is_ctrl_char(ev, 'n', "\u{000e}")))
+}
+
+pub(crate) fn is_nav_up(ev: &KeyEvent, style: NavStyle) -> bool {
+    ev.key == Key::Up
+        || (style == NavStyle::Vim
+            && (is_ctrl_char(ev, 'k', "\u{000b}") || is_ctrl_char(ev, 'p', "\u{0010}")))
+}
+
+pub(crate) fn clipboard_paste_on_enter(s: &Launcher, shift: bool) -> bool {
+    (s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste) ^ shift
 }
 
 impl Launcher {
@@ -299,10 +486,21 @@ impl Launcher {
         snippet_revision: Arc<AtomicU64>,
         shortcut_registry: Arc<Mutex<ShortcutRegistry>>,
         tray_slot: Arc<Mutex<Option<Tray>>>,
+        notes: notes_view::NotesLink,
     ) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
-        let (app_count, items) = merge_items(&apps_items, &snippet_store, &data_dir);
+        let recents = if persist_prefs {
+            load_recents(&data_dir)
+        } else {
+            RecentsStore::default()
+        };
+        let (app_count, items) = merge_items(&apps_items, &snippet_store, &data_dir, &prefs);
+        let initial_filtered = if prefs.show_suggestions {
+            recents.rank_indices(&items, app_count)
+        } else {
+            Vec::new()
+        };
         let initial_clip_indices = {
             let store = clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
             (0..store.items().len()).collect()
@@ -319,7 +517,7 @@ impl Launcher {
             root_apps: apps_items,
             items,
             app_count,
-            filtered: (0..app_count).collect(),
+            filtered: initial_filtered,
             answer: None,
             filter_version: 1,
             picked: 0,
@@ -334,6 +532,9 @@ impl Launcher {
             prefs,
             data_dir,
             persist_prefs,
+            recents,
+            last_hidden_at: None,
+            last_window_height: Cell::new(LAUNCHER_HEIGHT),
             theme_cache: RefCell::new(ThemeCache::default()),
             last_system_dark: Cell::new(true),
             clipboard_query: TextEdit::new(""),
@@ -362,6 +563,114 @@ impl Launcher {
             shortcut_registry,
             tray_slot,
             action_panel: ActionPanelState::default(),
+            notes,
+            notes_search: notes_view::NotesSearch::default(),
+        }
+    }
+
+    pub(crate) fn target_launcher_height(&self) -> f32 {
+        if is_compact_collapsed(self) {
+            compact_launcher_height(self.prefs.text_scale.factor())
+        } else {
+            LAUNCHER_HEIGHT
+        }
+    }
+
+    fn sync_window_size(&self, tx: &mut Tx) {
+        let target_h = self.target_launcher_height();
+        if (self.last_window_height.get() - target_h).abs() > 0.5 {
+            self.last_window_height.set(target_h);
+            tx.resize_window_instant((LAUNCHER_WIDTH, target_h));
+        }
+    }
+
+    fn place_launcher(&self) {
+        let (target, placement) =
+            launcher_placement_for(self.prefs.window_position, self.target_launcher_height());
+        self.me.place(target, placement);
+    }
+
+    fn record_recent(&mut self, item_id: &str) {
+        self.recents.record_use(item_id, now_unix_secs());
+        if self.persist_prefs {
+            let _ = save_recents(&self.data_dir, &self.recents);
+        }
+    }
+
+    fn refocus_active_input(&mut self, tx: Option<&mut Tx>) {
+        self.clear_all_field_focus();
+        if self.action_panel.open {
+            self.action_panel.query.focused = true;
+            if let Some(tx) = tx {
+                tx.focus_when_shown("action-panel-query", false);
+            }
+            return;
+        }
+        match self.mode {
+            LauncherMode::Root => {
+                self.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("query", false);
+                }
+            }
+            LauncherMode::Clipboard => {
+                self.clipboard_query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("clip-query", false);
+                }
+            }
+            LauncherMode::Notes => {
+                self.notes_search.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("notes-query", false);
+                }
+            }
+            LauncherMode::Snippets => match &mut self.snippet_subview {
+                SnippetSubview::Browse => {
+                    self.snippet_query.focused = true;
+                    if let Some(tx) = tx {
+                        tx.focus_when_shown("snip-query", false);
+                    }
+                }
+                SnippetSubview::Edit(ed) => {
+                    let field = ed.active_field;
+                    ed.focus_field(field, tx);
+                }
+                SnippetSubview::PromptArgs(prompt) => {
+                    let idx = prompt.active_idx;
+                    prompt.focus_idx(idx, tx);
+                }
+            },
+        }
+    }
+
+    pub(crate) fn prepare_reopen_at(&mut self, now: Instant, mut tx: Option<&mut Tx>) {
+        self.recheck_theme_on_show();
+        let should_reset =
+            should_pop_to_root(self.prefs.pop_to_root_secs, self.last_hidden_at, now);
+        self.last_hidden_at = None;
+        if should_reset {
+            self.action_panel.close();
+            self.clipboard_filter_open = false;
+            self.snippet_filter_open = false;
+            self.mode = LauncherMode::Root;
+            self.snippet_subview = SnippetSubview::Browse;
+            self.clipboard_query.clear();
+            self.snippet_query.clear();
+            self.query.clear();
+            self.search.cancel();
+            self.clear_all_field_focus();
+            self.query.focused = true;
+            self.recompute_filter_sync();
+            if let Some(tx) = tx {
+                tx.focus_when_shown("query", false);
+                self.sync_window_size(tx);
+            }
+        } else {
+            self.refocus_active_input(tx.as_deref_mut());
+            if let Some(tx) = tx {
+                self.sync_window_size(tx);
+            }
         }
     }
 
@@ -390,6 +699,7 @@ impl Launcher {
         self.action_panel.query.clear();
         self.action_panel.query.focused = true;
         self.action_panel.picked = 0;
+        self.sync_window_size(tx);
         tx.focus_when_shown("action-panel-query", false);
     }
 
@@ -409,6 +719,10 @@ impl Launcher {
                 self.clipboard_query.focused = true;
                 Some("clip-query")
             }
+            LauncherMode::Notes => {
+                self.notes_search.query.focused = true;
+                Some("notes-query")
+            }
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -417,8 +731,11 @@ impl Launcher {
                 _ => None,
             },
         };
-        if let (Some(tx), Some(key)) = (tx, focus_key) {
-            tx.focus_when_shown(key, false);
+        if let Some(tx) = tx {
+            self.sync_window_size(tx);
+            if let Some(key) = focus_key {
+                tx.focus_when_shown(key, false);
+            }
         }
     }
 
@@ -427,16 +744,26 @@ impl Launcher {
         self.action_panel.open
     }
 
-    #[allow(dead_code)]
     pub(crate) fn apply_prefs_from_settings(&mut self, prefs: UserPrefs, tx: &mut Tx) {
         let clip_enabled_changed = self.prefs.clipboard_enabled != prefs.clipboard_enabled;
         let clip_cfg_changed = clip_enabled_changed
             || self.prefs.clipboard_max_items != prefs.clipboard_max_items
-            || self.prefs.clipboard_retention_days != prefs.clipboard_retention_days;
-        let snip_exp_changed =
-            self.prefs.snippets_expansion_enabled != prefs.snippets_expansion_enabled;
+            || self.prefs.clipboard_retention_days != prefs.clipboard_retention_days
+            || self.prefs.clipboard_skip_concealed != prefs.clipboard_skip_concealed
+            || self.prefs.clipboard_blacklist != prefs.clipboard_blacklist;
+        let snip_exp_changed = self.prefs.snippets_expansion_enabled
+            != prefs.snippets_expansion_enabled
+            || self.prefs.snippets_expand_trigger != prefs.snippets_expand_trigger
+            || self.prefs.snippets_restore_clipboard != prefs.snippets_restore_clipboard;
+        let commands_changed = self.prefs.commands != prefs.commands;
+        let search_or_cal_changed = self.prefs.search_sensitivity != prefs.search_sensitivity
+            || self.prefs.show_suggestions != prefs.show_suggestions
+            || self.prefs.answer_cards != prefs.answer_cards
+            || self.prefs.week_start != prefs.week_start
+            || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
         tx.color_motion(tok::motion::CALM);
+        self.sync_tray_visibility();
         self.refresh_tray_menu();
         if clip_cfg_changed {
             let mut store = self
@@ -447,6 +774,8 @@ impl Launcher {
             cfg.enabled = self.prefs.clipboard_enabled;
             cfg.max_items = self.prefs.clipboard_max_items;
             cfg.retention_days = self.prefs.clipboard_retention_days;
+            cfg.skip_concealed = self.prefs.clipboard_skip_concealed;
+            cfg.app_blacklist = self.prefs.clipboard_blacklist.clone();
             store.update_config(cfg, now_unix_secs());
         }
         if clip_enabled_changed && !rune::is_headless() {
@@ -459,6 +788,73 @@ impl Launcher {
         if snip_exp_changed {
             self.sync_keyword_expander();
         }
+        if commands_changed {
+            self.refresh_items_from_prefs();
+        } else if search_or_cal_changed {
+            self.recompute_filter_sync();
+        }
+        self.sync_window_size(tx);
+    }
+
+    pub(crate) fn refresh_items_from_prefs(&mut self) {
+        let (app_count, combined) = merge_items(
+            &self.root_apps,
+            &self.snippet_store,
+            &self.data_dir,
+            &self.prefs,
+        );
+        self.app_count = app_count;
+        self.items = combined;
+        self.recompute_filter_sync();
+    }
+
+    pub(crate) fn rescan_apps(&mut self) {
+        let catalog = AppCatalog::discover_in(&self.prefs.app_search_paths);
+        let count = catalog.items.len();
+        let ms = catalog.discovery_ms;
+        self.root_apps = catalog.items;
+        self.refresh_items_from_prefs();
+        self.settings.update(move |st, _| {
+            st.app_count = count;
+            st.discovery_ms = ms;
+        });
+    }
+
+    pub(crate) fn trigger_command_by_shortcut(&mut self, command_id: &str, tx: &mut Tx) {
+        if !self.prefs.command_pref(command_id).enabled {
+            return;
+        }
+        match command_id {
+            "builtin:clipboard" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_clipboard_mode(Some(tx));
+                self.place_launcher();
+                self.me.open();
+            }
+            "builtin:snippets" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_snippets_mode(Some(tx));
+                self.place_launcher();
+                self.me.open();
+            }
+            "builtin:new-snippet" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.open_new_snippet_editor(Some(tx));
+                self.place_launcher();
+                self.me.open();
+            }
+            "builtin:settings" => {
+                self.settings.open();
+                self.settings.focus();
+            }
+            "builtin:cycle-theme" => {
+                self.cycle_theme(tx);
+            }
+            _ => {}
+        }
     }
 
     #[allow(dead_code)]
@@ -470,6 +866,7 @@ impl Launcher {
     #[allow(dead_code)]
     pub(crate) fn update_prefs_from_settings(&mut self, prefs: UserPrefs) {
         self.prefs = prefs;
+        self.sync_tray_visibility();
         self.refresh_tray_menu();
     }
 
@@ -512,6 +909,7 @@ impl Launcher {
         self.clipboard_picked = 0;
         self.recompute_clipboard_filter();
         if let Some(tx) = tx {
+            self.sync_window_size(tx);
             tx.focus_when_shown("clip-query", false);
         }
     }
@@ -526,6 +924,7 @@ impl Launcher {
         self.query.focused = true;
         self.recompute_filter_sync();
         if let Some(tx) = tx {
+            self.sync_window_size(tx);
             tx.focus_when_shown("query", false);
         }
     }
@@ -543,6 +942,7 @@ impl Launcher {
         self.snippet_picked = 0;
         self.recompute_snippet_filter();
         if let Some(tx) = tx {
+            self.sync_window_size(tx);
             tx.focus_when_shown("snip-query", false);
         }
     }
@@ -558,6 +958,7 @@ impl Launcher {
         self.query.focused = true;
         self.recompute_filter_sync();
         if let Some(tx) = tx {
+            self.sync_window_size(tx);
             tx.focus_when_shown("query", false);
         }
     }
@@ -566,6 +967,7 @@ impl Launcher {
         self.query.focused = false;
         self.clipboard_query.focused = false;
         self.snippet_query.focused = false;
+        self.notes_search.query.focused = false;
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -583,18 +985,21 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn open_new_snippet_editor(&mut self, tx: Option<&mut Tx>) {
+    pub(crate) fn open_new_snippet_editor(&mut self, mut tx: Option<&mut Tx>) {
         self.mode = LauncherMode::Snippets;
         self.action_panel.close();
         self.clipboard_filter_open = false;
         self.snippet_filter_open = false;
         self.clear_all_field_focus();
+        if let Some(tx) = tx.as_deref_mut() {
+            self.sync_window_size(tx);
+        }
         let mut ed = SnippetEditorState::from_snippet(None);
         ed.focus_field(snippets_view::SnippetEditorField::Title, tx);
         self.snippet_subview = SnippetSubview::Edit(Box::new(ed));
     }
 
-    pub(crate) fn open_selected_snippet_editor(&mut self, tx: Option<&mut Tx>) {
+    pub(crate) fn open_selected_snippet_editor(&mut self, mut tx: Option<&mut Tx>) {
         let Some(selected) = self.selected_snippet() else {
             return;
         };
@@ -603,6 +1008,9 @@ impl Launcher {
         self.clipboard_filter_open = false;
         self.snippet_filter_open = false;
         self.clear_all_field_focus();
+        if let Some(tx) = tx.as_deref_mut() {
+            self.sync_window_size(tx);
+        }
         let mut ed = SnippetEditorState::from_snippet(Some(&selected));
         ed.focus_field(snippets_view::SnippetEditorField::Title, tx);
         self.snippet_subview = SnippetSubview::Edit(Box::new(ed));
@@ -737,6 +1145,15 @@ impl Launcher {
         if self.prefs.snippets_shortcut == canon {
             return Some(format!("{caps} is already used by Snippets."));
         }
+        for (cmd_id, pref) in &self.prefs.commands {
+            if pref.enabled && pref.hotkey == canon {
+                let label = BUILTIN_COMMANDS
+                    .iter()
+                    .find(|m| m.id == cmd_id)
+                    .map_or(cmd_id.as_str(), |m| m.title);
+                return Some(format!("{caps} is already used by {label}."));
+            }
+        }
         None
     }
 
@@ -832,12 +1249,13 @@ impl Launcher {
             self.deliver_snippet(&snippet, &HashMap::new(), tx, true);
         } else {
             self.mode = LauncherMode::Snippets;
+            self.last_hidden_at = None;
             self.clear_all_field_focus();
+            self.sync_window_size(tx);
             let mut prompt = SnippetArgPrompt::new(&snippet, specs, true);
             prompt.focus_idx(0, Some(tx));
             self.snippet_subview = SnippetSubview::PromptArgs(prompt);
-            self.me
-                .place(DisplayTarget::UnderPointer, launcher_placement());
+            self.place_launcher();
             self.me.open();
         }
     }
@@ -857,6 +1275,7 @@ impl Launcher {
         }
         self.mode = LauncherMode::Snippets;
         self.clear_all_field_focus();
+        self.sync_window_size(tx);
         let mut prompt = SnippetArgPrompt::new(&snippet, specs, paste);
         prompt.focus_idx(0, Some(tx));
         self.snippet_subview = SnippetSubview::PromptArgs(prompt);
@@ -908,8 +1327,9 @@ impl Launcher {
         self.on_snippets_changed();
 
         if paste && !cfg!(test) && !rune::is_headless() {
+            let restore = self.prefs.snippets_restore_clipboard;
             reset_and_close(self, tx);
-            paste_rendered_delayed(rendered);
+            paste_rendered_delayed(rendered, restore);
         } else {
             if let Some(html) = &rendered.html
                 && !cfg!(test)
@@ -926,8 +1346,12 @@ impl Launcher {
 
     fn on_snippets_changed(&mut self) {
         self.seen_snippet_revision = self.snippet_revision.load(Ordering::Acquire);
-        let (app_count, combined) =
-            merge_items(&self.root_apps, &self.snippet_store, &self.data_dir);
+        let (app_count, combined) = merge_items(
+            &self.root_apps,
+            &self.snippet_store,
+            &self.data_dir,
+            &self.prefs,
+        );
         self.app_count = app_count;
         self.items = combined;
         self.sync_keyword_expander();
@@ -947,6 +1371,8 @@ impl Launcher {
         self.keyword_expander.sync(
             &snippets,
             self.prefs.snippets_expansion_enabled,
+            self.prefs.snippets_expand_trigger,
+            self.prefs.snippets_restore_clipboard,
             Arc::new(move |snippet_id| {
                 if let Ok(mut store) = store_ref.lock() {
                     let _ = store.record_use(snippet_id, launch_snippets::now_unix_secs());
@@ -1013,6 +1439,16 @@ impl Launcher {
             for (id, sc) in snippet_bindings {
                 let _ = reg.rebind_snippet(&self.me, &id, Some(&sc));
             }
+
+            for (cmd_id, pref) in &self.prefs.commands {
+                if !pref.enabled {
+                    continue;
+                }
+                let raw = pref.hotkey.trim();
+                if let Ok(sc) = raw.parse::<Shortcut>() {
+                    let _ = reg.rebind_command(&self.me, cmd_id, Some(&sc));
+                }
+            }
         }
 
         if !init_errors.is_empty() {
@@ -1030,6 +1466,22 @@ impl Launcher {
                     st.snippets_recorder.unregistered = true;
                 }
             });
+        }
+    }
+
+    fn sync_tray_visibility(&self) {
+        if cfg!(test) || rune::is_headless() {
+            return;
+        }
+        let Ok(mut guard) = self.tray_slot.lock() else {
+            return;
+        };
+        if self.prefs.show_menu_bar {
+            if guard.is_none() {
+                *guard = create_tray(self.me.clone(), self.settings.clone(), &self.prefs);
+            }
+        } else {
+            drop(guard.take());
         }
     }
 
@@ -1234,11 +1686,30 @@ impl Launcher {
     fn recompute_filter_sync(&mut self) {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let now = self.current_now();
-        self.answer = evaluate_answer_at(&self.query.text, &now);
-        self.filtered = if self.query.text.trim().is_empty() {
-            (0..self.app_count).collect()
+        let cal_opts = CalendarOptions {
+            week_start: self.prefs.week_start,
+            time_format: self.prefs.time_format,
+        };
+        self.answer = if self.prefs.answer_cards {
+            evaluate_answer_at_with(&self.query.text, &now, cal_opts)
         } else {
-            apps::filter_items(&mut matcher, &self.items, &self.query.text)
+            None
+        };
+        self.filtered = if self.query.text.trim().is_empty() {
+            if self.prefs.show_suggestions {
+                self.recents.rank_indices(&self.items, self.app_count)
+            } else {
+                Vec::new()
+            }
+        } else {
+            let aliases = aliases_map(&self.prefs);
+            apps::filter_items_with_options(
+                &mut matcher,
+                &self.items,
+                &self.query.text,
+                self.prefs.search_sensitivity,
+                &aliases,
+            )
         };
         self.filter_version = self.filter_version.wrapping_add(1);
         self.picked = 0;
@@ -1253,10 +1724,27 @@ impl Launcher {
         }
         let items = Arc::clone(&self.items);
         let now = self.current_now();
+        let answer_cards = self.prefs.answer_cards;
+        let cal_opts = CalendarOptions {
+            week_start: self.prefs.week_start,
+            time_format: self.prefs.time_format,
+        };
+        let sensitivity = self.prefs.search_sensitivity;
+        let aliases = aliases_map(&self.prefs);
         self.search.request(q, move |query| {
             let mut matcher = Matcher::new(Config::DEFAULT);
-            let answer = evaluate_answer_at(&query, &now);
-            let indices = apps::filter_items(&mut matcher, &items, &query);
+            let answer = if answer_cards {
+                evaluate_answer_at_with(&query, &now, cal_opts)
+            } else {
+                None
+            };
+            let indices = apps::filter_items_with_options(
+                &mut matcher,
+                &items,
+                &query,
+                sensitivity,
+                &aliases,
+            );
             SearchOutput {
                 query,
                 answer,
@@ -1267,8 +1755,12 @@ impl Launcher {
 
     fn apply_items(&mut self, items: Vec<SearchItem>) {
         self.root_apps = items;
-        let (app_count, combined) =
-            merge_items(&self.root_apps, &self.snippet_store, &self.data_dir);
+        let (app_count, combined) = merge_items(
+            &self.root_apps,
+            &self.snippet_store,
+            &self.data_dir,
+            &self.prefs,
+        );
         self.app_count = app_count;
         self.items = combined;
         self.recompute_filter_sync();
@@ -1304,47 +1796,88 @@ fn scene_fixed_now() -> ZonedDateTime {
         .unwrap_or_else(|_| ZonedDateTime::now())
 }
 
-fn launcher_placement() -> OverlayPlacement {
-    OverlayPlacement::Edge {
-        edge: ScreenEdge::Top,
-        margin: 140.0,
-        align: Align::Center,
-        inset: 0.0,
+pub(crate) fn launcher_placement_for(
+    pos: WindowPosition,
+    height: f32,
+) -> (DisplayTarget, OverlayPlacement) {
+    match pos {
+        WindowPosition::Cursor => (
+            DisplayTarget::UnderPointer,
+            OverlayPlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 140.0,
+                align: Align::Center,
+                inset: 0.0,
+            },
+        ),
+        WindowPosition::Top => (
+            DisplayTarget::Primary,
+            OverlayPlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 48.0,
+                align: Align::Center,
+                inset: 0.0,
+            },
+        ),
+        WindowPosition::Center => {
+            let displays = rune::displays();
+            let primary = displays
+                .iter()
+                .find(|d| d.primary)
+                .or_else(|| displays.first());
+            let center_margin = primary
+                .map(|d| {
+                    let scale = if d.scale > 0.0 { d.scale as f32 } else { 1.0 };
+                    let disp_h = d.size.1 as f32 / scale;
+                    ((disp_h - height) * 0.5).max(48.0)
+                })
+                .unwrap_or(260.0);
+            (
+                DisplayTarget::Primary,
+                OverlayPlacement::Edge {
+                    edge: ScreenEdge::Top,
+                    margin: center_margin,
+                    align: Align::Center,
+                    inset: 0.0,
+                },
+            )
+        }
     }
 }
 
 pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() {
+        s.last_hidden_at = Some(Instant::now());
         s.me.hide();
     } else {
-        s.recheck_theme_on_show();
-        s.exit_clipboard_mode(Some(tx));
-        s.query.clear();
-        s.search.cancel();
-        s.recompute_filter_sync();
-        s.me.place(DisplayTarget::UnderPointer, launcher_placement());
+        s.prepare_reopen_at(Instant::now(), Some(tx));
+        s.place_launcher();
         s.me.open();
     }
 }
 
 pub(crate) fn open_clipboard_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() && s.mode == LauncherMode::Clipboard {
+        s.last_hidden_at = Some(Instant::now());
         s.me.hide();
     } else {
         s.recheck_theme_on_show();
+        s.last_hidden_at = None;
         s.enter_clipboard_mode(Some(tx));
-        s.me.place(DisplayTarget::UnderPointer, launcher_placement());
+        s.place_launcher();
         s.me.open();
     }
 }
 
 pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() && s.mode == LauncherMode::Snippets {
+        s.last_hidden_at = Some(Instant::now());
         s.me.hide();
     } else {
         s.recheck_theme_on_show();
+        s.last_hidden_at = None;
         s.enter_snippets_mode(Some(tx));
-        s.me.place(DisplayTarget::UnderPointer, launcher_placement());
+        s.place_launcher();
         s.me.open();
     }
 }
@@ -1356,6 +1889,8 @@ fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.exit_snippets_mode(Some(tx));
     s.query.clear();
     s.recompute_filter_sync();
+    s.sync_window_size(tx);
+    s.last_hidden_at = Some(Instant::now());
     tx.close_window();
 }
 
@@ -1383,32 +1918,61 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
     };
     match item.actions.first() {
         Some(Action::OpenPath(path)) => {
+            s.record_recent(&item.id.0);
             let _ = tx.open_path(path);
             reset_and_close(s, tx);
         }
         Some(Action::SetTheme(theme)) => {
+            s.record_recent(&item.id.0);
             s.apply_theme(theme.clone(), tx);
             s.query.clear();
             s.recompute_filter_sync();
+            s.sync_window_size(tx);
+        }
+        Some(Action::CycleTheme) => {
+            s.record_recent(&item.id.0);
+            s.cycle_theme(tx);
+            s.query.clear();
+            s.recompute_filter_sync();
+            s.sync_window_size(tx);
         }
         Some(Action::OpenClipboardHistory) => {
+            s.record_recent(&item.id.0);
             s.enter_clipboard_mode(Some(tx));
         }
         Some(Action::OpenSnippets) => {
+            s.record_recent(&item.id.0);
             s.enter_snippets_mode(Some(tx));
         }
         Some(Action::CreateSnippet) => {
+            s.record_recent(&item.id.0);
             s.open_new_snippet_editor(Some(tx));
         }
         Some(Action::RunSnippet(snippet_id)) => {
+            s.record_recent(&item.id.0);
             let id = snippet_id.clone();
             s.execute_snippet_by_id(&id, tx, alt);
         }
         Some(Action::OpenSettings) => {
+            s.record_recent(&item.id.0);
             s.settings.open();
             s.settings.focus();
         }
+        Some(Action::OpenNotes) => {
+            s.record_recent(&item.id.0);
+            s.notes.open();
+            reset_and_close(s, tx);
+        }
+        Some(Action::CreateNote) => {
+            s.record_recent(&item.id.0);
+            s.new_note_from_launcher(tx);
+        }
+        Some(Action::SearchNotes) => {
+            s.record_recent(&item.id.0);
+            s.enter_notes_mode(Some(tx));
+        }
         Some(Action::CopyText(value)) => {
+            s.record_recent(&item.id.0);
             tx.copy(value);
             reset_and_close(s, tx);
         }
@@ -1445,13 +2009,19 @@ pub(crate) fn copy_or_paste_clipboard_picked(s: &mut Launcher, tx: &mut Tx, past
     let Some(item) = s.selected_clipboard_item() else {
         return false;
     };
-    let abs_image_path = {
+    let (abs_image_path, touched) = {
         let mut store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
         let path = store.resolve_image_path(&item);
-        let _ = store.touch_used(&item.id, now_unix_secs());
-        path
+        let touched = if s.prefs.clipboard_bump_on_use {
+            store.touch_used(&item.id, now_unix_secs())
+        } else {
+            false
+        };
+        (path, touched)
     };
-    s.clipboard_revision.fetch_add(1, Ordering::AcqRel);
+    if touched {
+        s.clipboard_revision.fetch_add(1, Ordering::AcqRel);
+    }
     s.watcher.suppress_fingerprint(&item.fingerprint);
 
     match item.kind {
@@ -1522,11 +2092,11 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
         s.toggle_action_panel(tx);
         return true;
     }
-    if ev.key == Key::Down || is_ctrl_char(ev, 'n', "\u{000e}") {
+    if is_nav_down(ev, s.prefs.nav_style) {
         move_clipboard_selection(s, 1, tx);
         return true;
     }
-    if ev.key == Key::Up || is_ctrl_char(ev, 'p', "\u{0010}") {
+    if is_nav_up(ev, s.prefs.nav_style) {
         move_clipboard_selection(s, -1, tx);
         return true;
     }
@@ -1555,12 +2125,14 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
         return true;
     }
     if ev.key == Key::Enter && ev.mods.shift {
-        return copy_or_paste_clipboard_picked(s, tx, true);
+        let paste = clipboard_paste_on_enter(s, true);
+        return copy_or_paste_clipboard_picked(s, tx, paste);
     }
     if let Some(slot) = digit_slot(ev) {
         if slot < s.clipboard_filtered.len() {
             s.clipboard_picked = slot;
-            return copy_or_paste_clipboard_picked(s, tx, ev.mods.shift);
+            let paste = clipboard_paste_on_enter(s, ev.mods.shift);
+            return copy_or_paste_clipboard_picked(s, tx, paste);
         }
         return true;
     }
@@ -1588,11 +2160,11 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
         s.toggle_action_panel(tx);
         return true;
     }
-    if ev.key == Key::Down || is_ctrl_char(ev, 'n', "\u{000e}") {
+    if is_nav_down(ev, s.prefs.nav_style) {
         move_snippet_selection(s, 1, tx);
         return true;
     }
-    if ev.key == Key::Up || is_ctrl_char(ev, 'p', "\u{0010}") {
+    if is_nav_up(ev, s.prefs.nav_style) {
         move_snippet_selection(s, -1, tx);
         return true;
     }
@@ -1682,16 +2254,17 @@ pub(crate) fn is_cmd_shift_char(ev: &KeyEvent, ch: char) -> bool {
                 && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(&ch.to_string()))))
 }
 
-pub(crate) fn render_keycap(label: &str, p: &Palette) -> El {
-    el().min_w(20.0)
-        .h(20.0)
+pub(crate) fn render_keycap(label: &str, scale: f32, p: &Palette) -> El {
+    let cap_h = (20.0 * scale).round();
+    el().min_w(cap_h)
+        .h(cap_h)
         .px(6.0)
         .radius(5.0)
         .fill(p.badge_bg)
         .center()
         .child(
             text(label)
-                .font(TextStyle::new(11.0, 500.0))
+                .font(TextStyle::new(11.0 * scale, 500.0))
                 .color(p.text_muted),
         )
 }
@@ -1700,11 +2273,13 @@ pub(crate) fn render_keycap(label: &str, p: &Palette) -> El {
 pub(crate) fn render_back_button(
     key: &'static str,
     label: &'static str,
+    scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut Launcher, &mut Tx) + 'static,
 ) -> El {
+    let btn_size = (28.0 * scale).round();
     el().key(key)
-        .size(28.0, 28.0)
+        .size(btn_size, btn_size)
         .radius(6.0)
         .fill(p.surface)
         .border(1.0, p.border)
@@ -1713,17 +2288,17 @@ pub(crate) fn render_back_button(
         .label(label)
         .center()
         .on_press_tx(on_press)
-        .child(
-            text("‹")
-                .font(TextStyle::new(15.0, 600.0))
-                .color(p.text_muted),
-        )
+        .child(icons::render_glyph(
+            icons::Glyph::ChevronLeft,
+            (15.0 * scale).round(),
+            p.text_muted,
+        ))
 }
 
-pub(crate) fn render_section_header(title: &str, p: &Palette) -> El {
-    row().h(28.0).px(12.0).center_y().child(
+pub(crate) fn render_section_header(title: &str, scale: f32, p: &Palette) -> El {
+    row().h((28.0 * scale).round()).px(12.0).center_y().child(
         text(title)
-            .font(TextStyle::new(12.0, 500.0))
+            .font(TextStyle::new(12.0 * scale, 500.0))
             .color(p.text_muted),
     )
 }
@@ -1732,16 +2307,18 @@ pub(crate) fn render_action_bar(
     context: impl Into<String>,
     primary_label: &str,
     primary_press: impl Fn(&mut Launcher, &mut Tx) + 'static,
+    scale: f32,
     p: &Palette,
 ) -> El {
     let primary_label_owned = primary_label.to_owned();
+    let footer_h = (40.0 * scale).round();
     col()
         .w_full()
         .child(el().h(1.0).w_full().fill(p.separator))
         .child(
             row()
                 .key("footer")
-                .h(40.0)
+                .h(footer_h)
                 .w_full()
                 .px(14.0)
                 .gap(10.0)
@@ -1749,7 +2326,7 @@ pub(crate) fn render_action_bar(
                 .fill(p.surface)
                 .child(
                     text(context.into())
-                        .font(TextStyle::new(12.0, 400.0))
+                        .font(TextStyle::new(12.0 * scale, 400.0))
                         .color(p.text_muted)
                         .truncate(),
                 )
@@ -1768,12 +2345,12 @@ pub(crate) fn render_action_bar(
                         .on_press_tx(primary_press)
                         .child(
                             text(primary_label_owned)
-                                .font(TextStyle::new(12.0, 500.0))
+                                .font(TextStyle::new(12.0 * scale, 500.0))
                                 .color(p.text),
                         )
-                        .child(render_keycap("↵", p)),
+                        .child(render_keycap("↵", scale, p)),
                 )
-                .child(el().w(1.0).h(14.0).fill(p.separator))
+                .child(el().w(1.0).h((14.0 * scale).round()).fill(p.separator))
                 .child(
                     row()
                         .key("action-bar-actions")
@@ -1788,15 +2365,15 @@ pub(crate) fn render_action_bar(
                         .on_press_tx(|s: &mut Launcher, tx| s.toggle_action_panel(tx))
                         .child(
                             text("Actions")
-                                .font(TextStyle::new(12.0, 500.0))
+                                .font(TextStyle::new(12.0 * scale, 500.0))
                                 .color(p.text_muted),
                         )
                         .child(
                             row()
                                 .gap(3.0)
                                 .center_y()
-                                .child(render_keycap("⌘", p))
-                                .child(render_keycap("K", p)),
+                                .child(render_keycap("⌘", scale, p))
+                                .child(render_keycap("K", scale, p)),
                         ),
                 ),
         )
@@ -1825,6 +2402,11 @@ enum PanelActionId {
     SnipTogglePin,
     SnipNew,
     SnipDelete,
+    NoteOpen,
+    NoteNew,
+    NoteTogglePin,
+    NoteCopy,
+    NoteDelete,
 }
 
 #[derive(Clone, Debug)]
@@ -1843,11 +2425,15 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
     match s.picked_app_item().and_then(|item| item.actions.first()) {
         Some(Action::OpenPath(_)) => "Open Application",
         Some(Action::SetTheme(_)) => "Apply Theme",
+        Some(Action::CycleTheme) => "Cycle Theme",
         Some(Action::OpenClipboardHistory) => "Open Clipboard",
         Some(Action::OpenSnippets) => "Open Snippets",
         Some(Action::CreateSnippet) => "New Snippet",
         Some(Action::RunSnippet(_)) => "Copy Snippet",
         Some(Action::OpenSettings) => "Open Settings",
+        Some(Action::OpenNotes) => "Open Notes",
+        Some(Action::CreateNote) => "New Note",
+        Some(Action::SearchNotes) => "Search Notes",
         Some(Action::CopyText(_)) => "Copy",
         _ => "Open",
     }
@@ -2022,20 +2608,37 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                     .filter(|t| !t.is_empty())
                     .unwrap_or("Clipboard Entry")
                     .to_owned();
-                actions.push(PanelActionItem {
-                    id: PanelActionId::ClipCopy,
-                    group: 0,
-                    label: "Copy to Clipboard".to_owned(),
-                    keycaps: &["↵"],
-                    destructive: false,
-                });
-                actions.push(PanelActionItem {
-                    id: PanelActionId::ClipPaste,
-                    group: 0,
-                    label: "Paste to Active App".to_owned(),
-                    keycaps: &["⇧", "↵"],
-                    destructive: false,
-                });
+                if s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste {
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::ClipPaste,
+                        group: 0,
+                        label: "Paste to Active App".to_owned(),
+                        keycaps: &["↵"],
+                        destructive: false,
+                    });
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::ClipCopy,
+                        group: 0,
+                        label: "Copy to Clipboard".to_owned(),
+                        keycaps: &["⇧", "↵"],
+                        destructive: false,
+                    });
+                } else {
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::ClipCopy,
+                        group: 0,
+                        label: "Copy to Clipboard".to_owned(),
+                        keycaps: &["↵"],
+                        destructive: false,
+                    });
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::ClipPaste,
+                        group: 0,
+                        label: "Paste to Active App".to_owned(),
+                        keycaps: &["⇧", "↵"],
+                        destructive: false,
+                    });
+                }
                 actions.push(PanelActionItem {
                     id: PanelActionId::ClipTogglePin,
                     group: 1,
@@ -2159,6 +2762,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                 ("Snippets".to_owned(), actions)
             }
         }
+        LauncherMode::Notes => notes_view::build_notes_panel_actions(s),
     }
 }
 
@@ -2256,6 +2860,11 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         PanelActionId::SnipDelete => {
             s.delete_selected_snippet();
         }
+        PanelActionId::NoteOpen => s.open_picked_note(tx),
+        PanelActionId::NoteNew => s.new_note_from_launcher(tx),
+        PanelActionId::NoteTogglePin => s.toggle_pin_picked_note(),
+        PanelActionId::NoteCopy => s.copy_picked_note(tx),
+        PanelActionId::NoteDelete => s.delete_picked_note(),
     }
 }
 
@@ -2273,6 +2882,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
     if !s.action_panel.open {
         return None;
     }
+    let scale = s.prefs.text_scale.factor();
     let (target_title, actions) = filtered_panel_actions(s);
     let picked = if actions.is_empty() {
         0
@@ -2282,7 +2892,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
 
     let header = row().w_full().px(12.0).py(10.0).center_y().child(
         text(target_title)
-            .font(TextStyle::new(12.0, 600.0))
+            .font(TextStyle::new(12.0 * scale, 600.0))
             .color(p.text_muted)
             .truncate(),
     );
@@ -2290,9 +2900,9 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
     let mut list_content = col().w_full().padding(6.0).gap(2.0);
     if actions.is_empty() {
         list_content = list_content.child(
-            el().h(40.0).w_full().center().child(
+            el().h((40.0 * scale).round()).w_full().center().child(
                 text("No matching actions")
-                    .font(TextStyle::new(12.5, 400.0))
+                    .font(TextStyle::new(12.5 * scale, 400.0))
                     .color(p.text_faint),
             ),
         );
@@ -2317,7 +2927,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
                 .key(format!("action-panel-row-{idx}"))
                 .role("option")
                 .label(item.label.clone())
-                .h(32.0)
+                .h((32.0 * scale).round())
                 .w_full()
                 .px(10.0)
                 .gap(8.0)
@@ -2334,7 +2944,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
                 })
                 .child(
                     text(item.label)
-                        .font(TextStyle::new(13.0, 400.0))
+                        .font(TextStyle::new(13.0 * scale, 400.0))
                         .color(if item.destructive { p.danger } else { p.text })
                         .truncate(),
                 )
@@ -2343,7 +2953,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
             if !item.keycaps.is_empty() {
                 let mut caps = row().gap(3.0).center_y();
                 for cap in item.keycaps {
-                    caps = caps.child(render_keycap(cap, p));
+                    caps = caps.child(render_keycap(cap, scale, p));
                 }
                 action_row = action_row.child(caps);
             }
@@ -2361,7 +2971,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
         })
         .child(list_content);
 
-    let search_input = text_input(&s.action_panel.query, TextStyle::new(13.0, 400.0))
+    let search_input = text_input(&s.action_panel.query, TextStyle::new(13.0 * scale, 400.0))
         .key("action-panel-query")
         .label("Search for actions")
         .single_line()
@@ -2373,17 +2983,11 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
             s.action_panel.picked = 0;
         })
         .on_input_key(|s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == Key::Down
-                || is_ctrl_char(ev, 'n', "\u{000e}")
-                || is_ctrl_char(ev, 'j', "\u{000a}")
-            {
+            if is_nav_down(ev, s.prefs.nav_style) {
                 move_action_panel_selection(s, 1);
                 return true;
             }
-            if ev.key == Key::Up
-                || is_ctrl_char(ev, 'p', "\u{0010}")
-                || is_ctrl_char(ev, 'k', "\u{000b}")
-            {
+            if is_nav_up(ev, s.prefs.nav_style) {
                 move_action_panel_selection(s, -1);
                 return true;
             }
@@ -2398,12 +3002,13 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
         });
 
     let search_row = row()
-        .h(36.0)
+        .h((36.0 * scale).round())
         .w_full()
         .px(12.0)
         .center_y()
         .child(search_input);
 
+    let bottom_pin = (40.0 * scale).round() + 6.0;
     Some(
         col()
             .key("action-panel")
@@ -2411,7 +3016,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
             .label("Actions")
             .w(300.0)
             .max_h(320.0)
-            .pin(None, None, Some(10.0), Some(46.0))
+            .pin(None, None, Some(10.0), Some(bottom_pin))
             .paint_order(100)
             .radius(10.0)
             .fill(p.surface)
@@ -2430,37 +3035,40 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
     )
 }
 
-fn row_subtitle(item: &SearchItem, is_active_theme: bool) -> String {
-    if matches!(item.actions.first(), Some(Action::SetTheme(_))) {
-        return if is_active_theme {
+fn row_subtitle(item: &SearchItem, is_active_theme: bool, alias: Option<&str>) -> String {
+    let base = if matches!(item.actions.first(), Some(Action::SetTheme(_))) {
+        if is_active_theme {
             "Active".to_owned()
         } else {
             String::new()
-        };
-    }
-    if item.kind == ItemKind::App
+        }
+    } else if item.kind == ItemKind::App
         && let Some(Action::OpenPath(path)) = item.actions.first()
     {
-        return path
-            .parent()
+        path.parent()
             .and_then(|d| d.file_name())
             .and_then(|n| n.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("Application")
-            .to_owned();
-    }
-    if item.kind == ItemKind::Snippet {
-        return item
-            .subtitle
+            .to_owned()
+    } else if item.kind == ItemKind::Snippet {
+        item.subtitle
             .strip_prefix("Snippet · ")
             .unwrap_or(if item.subtitle == "Snippet" {
                 ""
             } else {
                 &item.subtitle
             })
-            .to_owned();
+            .to_owned()
+    } else {
+        item.subtitle.clone()
+    };
+
+    match alias.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) if base.is_empty() => format!("Alias: {a}"),
+        Some(a) => format!("Alias: {a} · {base}"),
+        None => base,
     }
-    item.subtitle.clone()
 }
 
 fn row_accessory(item: &SearchItem) -> &'static str {
@@ -2480,28 +3088,53 @@ fn item_icon(
     icon: Option<Image>,
     item: &SearchItem,
     item_idx: usize,
+    scale: f32,
     p: &Palette,
 ) -> El {
+    let tile_size = (22.0 * scale).round();
     if let Some(Action::SetTheme(theme_ref)) = item.actions.first() {
         let preview = s.theme_cache.borrow_mut().preview_palette(
             theme_ref.as_str(),
             &s.data_dir,
             s.prefs.accent_slot,
         );
+        let dot_size = (9.0 * scale).round();
         return el()
-            .size(22.0, 22.0)
+            .size(tile_size, tile_size)
             .radius(6.0)
             .fill(preview.bg)
             .border(1.0, p.border)
             .center()
-            .child(el().size(9.0, 9.0).radius(4.5).fill(preview.accent));
+            .child(
+                el().size(dot_size, dot_size)
+                    .radius(dot_size * 0.5)
+                    .fill(preview.accent),
+            );
     }
     if let Some(img) = icon.as_ref().filter(|i| i.size().is_some()) {
         return el()
-            .size(22.0, 22.0)
+            .size(tile_size, tile_size)
             .radius(6.0)
             .clip_rounded(6.0)
             .pixels_fit(img.pixels(), SurfaceFit::Fit);
+    }
+    if let Some(meta) = BUILTIN_COMMANDS.iter().find(|m| m.id == item.id.0) {
+        return icons::render_tile_glyph(
+            meta.glyph,
+            tile_size,
+            6.0,
+            p.tile(meta.tile_idx),
+            p.accent_text,
+        );
+    }
+    if item.kind == ItemKind::Snippet {
+        return icons::render_tile_glyph(
+            icons::Glyph::Code,
+            tile_size,
+            6.0,
+            p.tile(4),
+            p.accent_text,
+        );
     }
     let symbol = match item.icon {
         IconRef::Symbol(sym) => {
@@ -2519,14 +3152,14 @@ fn item_icon(
             .to_uppercase()
             .to_string(),
     };
-    el().size(22.0, 22.0)
+    el().size(tile_size, tile_size)
         .radius(6.0)
         .clip_rounded(6.0)
         .fill(p.tile(item_idx))
         .center()
         .child(
             text(symbol)
-                .font(TextStyle::new(11.5, 600.0))
+                .font(TextStyle::new(11.5 * scale, 600.0))
                 .color(p.accent_text),
         )
 }
@@ -2542,6 +3175,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
     let base = match s.mode {
         LauncherMode::Clipboard => clipboard_view::render_clipboard_view(s, system_dark, &p),
         LauncherMode::Snippets => snippets_view::render_snippets_view(s, system_dark, &p),
+        LauncherMode::Notes => notes_view::render_notes_search_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -2554,102 +3188,113 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
 
 fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     let p = *p;
-    let field = text_input(&s.query, TextStyle::new(17.0, 400.0).lh(24.0))
-        .key("query")
-        .label("Search apps, snippets, math, or dates")
-        .single_line()
-        .grow(1.0)
-        .color(p.text)
-        .placeholder("Search apps, snippets, math, or dates…", p.text_faint)
-        .on_edit(|s: &mut Launcher| &mut s.query)
-        .on_input_change(|s: &mut Launcher, _| s.request_filter())
-        .on_input_key(|s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx| {
-            if is_cmd_char(ev, 'k') {
-                s.toggle_action_panel(tx);
-                return true;
+    let scale = s.prefs.text_scale.factor();
+    let header_h = (56.0 * scale).round();
+    let row_h = (ROW_HEIGHT * scale).round();
+
+    let field = text_input(
+        &s.query,
+        TextStyle::new(17.0 * scale, 400.0).lh(24.0 * scale),
+    )
+    .key("query")
+    .label("Search apps, snippets, math, or dates")
+    .single_line()
+    .grow(1.0)
+    .color(p.text)
+    .placeholder("Search apps, snippets, math, or dates…", p.text_faint)
+    .on_edit(|s: &mut Launcher| &mut s.query)
+    .on_input_change(|s: &mut Launcher, tx| {
+        s.request_filter();
+        s.sync_window_size(tx);
+    })
+    .on_input_key(|s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx| {
+        if is_cmd_char(ev, 'k') {
+            s.toggle_action_panel(tx);
+            return true;
+        }
+        if is_nav_down(ev, s.prefs.nav_style) {
+            move_selection(s, 1, tx);
+            return true;
+        }
+        if is_nav_up(ev, s.prefs.nav_style) {
+            move_selection(s, -1, tx);
+            return true;
+        }
+        if is_cmd_shift_char(ev, 't') {
+            s.cycle_theme(tx);
+            return true;
+        }
+        if is_cmd_shift_char(ev, 'v') {
+            s.enter_clipboard_mode(Some(tx));
+            return true;
+        }
+        if is_cmd_shift_char(ev, 's') {
+            s.enter_snippets_mode(Some(tx));
+            return true;
+        }
+        if ev.key == Key::Enter
+            && ev.mods.cmd
+            && !ev.mods.shift
+            && let Some(Action::OpenPath(path)) = s
+                .picked_app_item()
+                .and_then(|it| it.actions.first())
+                .cloned()
+        {
+            let _ = tx.reveal_path(&path);
+            reset_and_close(s, tx);
+            return true;
+        }
+        if ev.key == Key::Enter && ev.mods.shift {
+            if s.answer.is_some() && s.picked == 0 {
+                return copy_answer(s, tx, true);
             }
-            if ev.key == Key::Down || is_ctrl_char(ev, 'n', "\u{000e}") {
-                move_selection(s, 1, tx);
-                return true;
-            }
-            if ev.key == Key::Up || is_ctrl_char(ev, 'p', "\u{0010}") {
-                move_selection(s, -1, tx);
-                return true;
-            }
-            if is_cmd_shift_char(ev, 't') {
-                s.cycle_theme(tx);
-                return true;
-            }
-            if is_cmd_shift_char(ev, 'v') {
-                s.enter_clipboard_mode(Some(tx));
-                return true;
-            }
-            if is_cmd_shift_char(ev, 's') {
-                s.enter_snippets_mode(Some(tx));
-                return true;
-            }
-            if ev.key == Key::Enter
-                && ev.mods.cmd
-                && !ev.mods.shift
-                && let Some(Action::OpenPath(path)) = s
-                    .picked_app_item()
-                    .and_then(|it| it.actions.first())
-                    .cloned()
+            if s.picked_app_item()
+                .is_some_and(|it| matches!(it.actions.first(), Some(Action::RunSnippet(_))))
             {
-                let _ = tx.reveal_path(&path);
+                execute_picked(s, tx, true);
+                return true;
+            }
+        }
+        if is_cmd_shift_char(ev, 'c') {
+            if s.answer.is_some() {
+                return copy_answer(s, tx, true);
+            }
+            if let Some(Action::OpenPath(path)) = s
+                .picked_app_item()
+                .and_then(|it| it.actions.first())
+                .cloned()
+            {
+                tx.copy(path.display().to_string());
                 reset_and_close(s, tx);
                 return true;
             }
-            if ev.key == Key::Enter && ev.mods.shift {
-                if s.answer.is_some() && s.picked == 0 {
-                    return copy_answer(s, tx, true);
-                }
-                if s.picked_app_item()
-                    .is_some_and(|it| matches!(it.actions.first(), Some(Action::RunSnippet(_))))
-                {
-                    execute_picked(s, tx, true);
-                    return true;
-                }
-            }
-            if is_cmd_shift_char(ev, 'c') {
-                if s.answer.is_some() {
-                    return copy_answer(s, tx, true);
-                }
-                if let Some(Action::OpenPath(path)) = s
-                    .picked_app_item()
-                    .and_then(|it| it.actions.first())
-                    .cloned()
-                {
-                    tx.copy(path.display().to_string());
-                    reset_and_close(s, tx);
-                    return true;
-                }
-            }
-            if ev.is_command('c')
-                && !ev.mods.shift
-                && s.query.selected().is_empty()
-                && s.answer.is_some()
-                && s.picked == 0
-            {
-                return copy_answer(s, tx, false);
-            }
-            if ev.key == Key::Escape {
-                s.action_panel.close();
-                tx.close_window();
-                return true;
-            }
-            if ev.is_command(',') {
-                s.settings.open();
-                s.settings.focus();
-                return true;
-            }
-            false
-        })
-        .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
+        }
+        if ev.is_command('c')
+            && !ev.mods.shift
+            && s.query.selected().is_empty()
+            && s.answer.is_some()
+            && s.picked == 0
+        {
+            return copy_answer(s, tx, false);
+        }
+        if ev.key == Key::Escape {
+            s.action_panel.close();
+            s.last_hidden_at = Some(Instant::now());
+            tx.close_window();
+            return true;
+        }
+        if ev.is_command(',') {
+            s.settings.open();
+            s.settings.focus();
+            return true;
+        }
+        false
+    })
+    .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
 
     let mut header = row()
         .key("header")
-        .h(56.0)
+        .h(header_h)
         .px(18.0)
         .gap(10.0)
         .center_y()
@@ -2666,9 +3311,21 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         };
         header = header.child(
             text(context_tag)
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_faint),
         );
+    }
+
+    if is_compact_collapsed(s) {
+        return col()
+            .key("panel")
+            .w_full()
+            .h(compact_launcher_height(scale))
+            .radius(12.0)
+            .clip_rounded(12.0)
+            .fill(p.bg)
+            .border(1.0, p.border)
+            .child(header);
     }
 
     let answer_slot = s.answer_slots();
@@ -2690,7 +3347,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                         .growth(GrowthSpec::default())
                         .virtual_rows(
                             s.filtered.len(),
-                            ROW_HEIGHT,
+                            row_h,
                             |s: &Launcher, i| Cow::Borrowed(s.items[s.filtered[i]].id.0.as_str()),
                             move |s: &Launcher, i| {
                                 let item_idx = s.filtered[i];
@@ -2703,14 +3360,20 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                     Some(Action::SetTheme(theme))
                                         if theme.as_str().eq_ignore_ascii_case(active_theme.as_str())
                                 );
-                                let subtitle = row_subtitle(item, is_active_theme);
+                                let alias = s
+                                    .prefs
+                                    .commands
+                                    .get(&item.id.0)
+                                    .filter(|c| c.enabled)
+                                    .map(|c| c.alias.as_str());
+                                let subtitle = row_subtitle(item, is_active_theme, alias);
                                 let accessory = row_accessory(item);
 
                                 let mut r = row()
                                     .key(item.id.0.as_str())
                                     .role("option")
                                     .label(item.title.clone())
-                                    .h(ROW_HEIGHT)
+                                    .h(row_h)
                                     .px(10.0)
                                     .gap(10.0)
                                     .radius(8.0)
@@ -2727,24 +3390,24 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                             execute_picked(s, tx, false);
                                         }
                                     })
-                                    .child(item_icon(s, icon, item, item_idx, &p))
+                                    .child(item_icon(s, icon, item, item_idx, scale, &p))
                                     .child(
                                         text(item.title.clone())
-                                            .font(TextStyle::new(14.0, 500.0))
+                                            .font(TextStyle::new(14.0 * scale, 500.0))
                                             .color(p.text)
                                             .truncate(),
                                     );
                                 if !subtitle.is_empty() {
                                     r = r.child(
                                         text(subtitle)
-                                            .font(TextStyle::new(13.0, 400.0))
+                                            .font(TextStyle::new(13.0 * scale, 400.0))
                                             .color(p.text_faint)
                                             .truncate(),
                                     );
                                 }
                                 r.child(spacer()).child(
                                     text(accessory)
-                                        .font(TextStyle::new(13.0, 400.0))
+                                        .font(TextStyle::new(13.0 * scale, 400.0))
                                         .color(p.text_faint),
                                 )
                             },
@@ -2753,10 +3416,15 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                 ),
         )
     } else if s.answer.is_none() {
+        let empty_msg = if s.query.text.trim().is_empty() && !s.prefs.show_suggestions {
+            "Type to search apps, commands, or math…".to_owned()
+        } else {
+            format!("No results for \"{}\"", s.query.text)
+        };
         Some(
             el().key("empty").grow(1.0).center().child(
-                text(format!("No results for \"{}\"", s.query.text))
-                    .font(type_::BODY)
+                text(empty_msg)
+                    .font(TextStyle::new(14.0 * scale, 400.0))
                     .color(p.text_muted),
             ),
         )
@@ -2775,6 +3443,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         body = body.child(answer_card::render_answer_card(
             card,
             s.picked == 0,
+            scale,
             &p,
             |s: &mut Launcher, tx| {
                 copy_answer(s, tx, false);
@@ -2792,7 +3461,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         } else {
             "Results"
         };
-        body = body.child(render_section_header(section_title, &p));
+        body = body.child(render_section_header(section_title, scale, &p));
     }
     if let Some(list) = app_list {
         body = body.child(list);
@@ -2806,6 +3475,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             _ => "Calendar".to_owned(),
         },
         (Some(_), n) => format!("1 answer · {n} results"),
+        (None, 0) if s.query.text.trim().is_empty() && !s.prefs.show_suggestions => {
+            "Ready".to_owned()
+        }
         (None, n) if s.query.text.trim().is_empty() => format!("{n} applications"),
         (None, 1) => "1 result".to_owned(),
         (None, n) => format!("{n} results"),
@@ -2815,6 +3487,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         context_left,
         root_primary_action_label(s),
         |s: &mut Launcher, tx| execute_picked(s, tx, false),
+        scale,
         &p,
     );
 
@@ -2881,6 +3554,73 @@ fn build_tray_menu(prefs: &UserPrefs) -> Vec<TrayItem> {
     ]
 }
 
+fn create_tray(
+    launcher_handle: AppHandle<Launcher>,
+    settings_handle: AppHandle<SettingsState>,
+    prefs: &UserPrefs,
+) -> Option<Tray> {
+    let l_tray = launcher_handle.clone();
+    let clip_tray = launcher_handle.clone();
+    let snip_tray = launcher_handle.clone();
+    let c_tray = launcher_handle.clone();
+    let s_tray = settings_handle;
+    let q_tray = launcher_handle;
+    let spec = TraySpec::new("dev.launch.app", "Launch", tray_icon())
+        .tooltip(format!(
+            "Launch — {}",
+            format_shortcut_hint(&prefs.launcher_shortcut)
+        ))
+        .menu(build_tray_menu(prefs));
+    match Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { .. } => {
+            l_tray.update(toggle_launcher);
+        }
+        TrayEvent::Menu(id) => match id.as_str() {
+            "open" => {
+                l_tray.update(|s, tx| {
+                    s.prepare_reopen_at(Instant::now(), Some(tx));
+                    s.place_launcher();
+                    s.me.open();
+                });
+            }
+            "clipboard" => {
+                clip_tray.update(|s, tx| {
+                    s.recheck_theme_on_show();
+                    s.last_hidden_at = None;
+                    s.enter_clipboard_mode(Some(tx));
+                    s.place_launcher();
+                    s.me.open();
+                });
+            }
+            "snippets" => {
+                snip_tray.update(|s, tx| {
+                    s.recheck_theme_on_show();
+                    s.last_hidden_at = None;
+                    s.enter_snippets_mode(Some(tx));
+                    s.place_launcher();
+                    s.me.open();
+                });
+            }
+            "cycle_theme" => {
+                c_tray.update(|s, tx| s.cycle_theme(tx));
+            }
+            "settings" => {
+                s_tray.open();
+                s_tray.focus();
+            }
+            "quit" => q_tray.quit(),
+            _ => {}
+        },
+        _ => {}
+    }) {
+        Ok(tray) => Some(tray),
+        Err(err) => {
+            eprintln!("launch: tray unavailable: {err}");
+            None
+        }
+    }
+}
+
 fn set_scene_query(s: &mut Launcher, text: &str, pin_clock: bool) {
     s.action_panel.close();
     s.clipboard_filter_open = false;
@@ -2940,7 +3680,8 @@ fn main() {
         enabled: initial_prefs.clipboard_enabled,
         max_items: initial_prefs.clipboard_max_items,
         retention_days: initial_prefs.clipboard_retention_days,
-        ..ClipboardConfig::default()
+        skip_concealed: initial_prefs.clipboard_skip_concealed,
+        app_blacklist: initial_prefs.clipboard_blacklist.clone(),
     };
     let initial_clip_store = if headless {
         ClipboardStore::in_memory(Vec::new(), None, clip_cfg)
@@ -2957,9 +3698,19 @@ fn main() {
     };
     let snippet_store = Arc::new(Mutex::new(initial_snip_store));
     let snippet_revision = Arc::new(AtomicU64::new(1));
+    let note_store = Arc::new(Mutex::new(if headless {
+        launch_notes::NoteStore::in_memory(Vec::new())
+    } else {
+        launch_notes::NoteStore::open(data_dir.clone())
+    }));
+    let notes_window: Arc<Mutex<Option<rune::WindowHandle>>> = Arc::new(Mutex::new(None));
+    let notes_shortcut_id = Arc::new(Mutex::new(None));
     let shortcut_registry = Arc::new(Mutex::new(ShortcutRegistry::default()));
 
-    let catalog = AppCatalog::discover();
+    let mut catalog = AppCatalog::discover_in(&initial_prefs.app_search_paths);
+    if catalog.items.is_empty() && initial_prefs.app_search_paths == default_app_search_paths() {
+        catalog.items = apps::sample_apps();
+    }
     let app_count = catalog.items.len();
     let discovery_ms = catalog.discovery_ms;
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
@@ -2968,12 +3719,61 @@ fn main() {
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         let root_items = catalog.items;
 
-        let settings_spec = AppSpec::new(
-            "Launch Settings",
-            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
-            || unreachable!(),
-            settings_view,
-        );
+        let settings_spec = AppSpec::<SettingsState> {
+            setup: Some(|st, waker| {
+                st.ui.icon_cache = Some(ImageCache::new(waker));
+            }),
+            scenes: &[
+                ("general", |st| {
+                    st.ui.section = SettingsSection::General;
+                }),
+                ("themes", |st| {
+                    st.ui.section = SettingsSection::Themes;
+                }),
+                ("themes-match-system", |st| {
+                    st.ui.section = SettingsSection::Themes;
+                    st.prefs.match_system_appearance = true;
+                    st.prefs.theme_source = launch_core::ThemeSource::Launch;
+                }),
+                ("search-clip", |st| {
+                    st.ui.sidebar_query = rune::TextEdit::new("clip");
+                    st.ui.section = SettingsSection::Clipboard;
+                }),
+                ("clipboard", |st| {
+                    st.ui.section = SettingsSection::Clipboard;
+                }),
+                ("snippets", |st| {
+                    st.ui.section = SettingsSection::Snippets;
+                    {
+                        let mut store = st.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
+                        *store = SnippetStore::in_memory(sample_snippets());
+                    }
+                    st.expansion_status = ExpansionStatus::Active;
+                }),
+                ("notes", |st| {
+                    st.ui.section = SettingsSection::Notes;
+                    if let Some(link) = &st.notes {
+                        *link.lock() =
+                            launch_notes::NoteStore::in_memory(launch_notes::sample_notes());
+                    }
+                }),
+                ("commands", |st| {
+                    st.ui.section = SettingsSection::Commands;
+                }),
+                ("advanced", |st| {
+                    st.ui.section = SettingsSection::Advanced;
+                }),
+                ("about", |st| {
+                    st.ui.section = SettingsSection::About;
+                }),
+            ],
+            ..AppSpec::new(
+                "Launch Settings",
+                (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+                || unreachable!(),
+                settings_view,
+            )
+        };
         let settings_app = App::new(settings_spec)
             .windowless()
             .keep_running()
@@ -3005,7 +3805,7 @@ fn main() {
                 if snip_rev != s.seen_snippet_revision {
                     s.seen_snippet_revision = snip_rev;
                     let (app_count, combined) =
-                        merge_items(&s.root_apps, &s.snippet_store, &s.data_dir);
+                        merge_items(&s.root_apps, &s.snippet_store, &s.data_dir, &s.prefs);
                     s.app_count = app_count;
                     s.items = combined;
                     s.recompute_snippet_filter();
@@ -3020,6 +3820,23 @@ fn main() {
                     s.prefs.theme = ThemeRef::tokyo_night();
                     s.fixed_now = None;
                     s.query.clear();
+                    s.recompute_filter_sync();
+                }),
+                ("night-city", |s| {
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::night_city();
+                    let seeded = apps::seeded_query_apps(&s.root_apps);
+                    s.apply_items(seeded);
+                    set_scene_query(s, "", false);
+                }),
+                ("compact", |s| {
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::tokyo_night();
+                    s.prefs.window_mode = WindowMode::Compact;
+                    s.action_panel.close();
+                    s.fixed_now = None;
+                    s.query.clear();
+                    s.query.focused = true;
                     s.recompute_filter_sync();
                 }),
                 ("query", |s| {
@@ -3094,6 +3911,12 @@ fn main() {
                 ("snippet-edit", |s| {
                     load_snippets_scene(s, ThemeRef::tokyo_night(), 0, true);
                 }),
+                ("notes-search", |s| {
+                    notes_view::load_notes_search_scene(s, ThemeRef::tokyo_night(), "");
+                }),
+                ("notes-search-query", |s| {
+                    notes_view::load_notes_search_scene(s, ThemeRef::tokyo_night(), "launch");
+                }),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -3115,12 +3938,20 @@ fn main() {
             .keep_running()
             .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
 
+        let notes_app = notes_view::build_notes_app();
+        let notes_handle = notes_app.handle();
+        let notes_link = notes_view::NotesLink {
+            store: Arc::clone(&note_store),
+            handle: notes_handle.clone(),
+            shortcut_id: Arc::clone(&notes_shortcut_id),
+        };
         let launcher_handle = launcher_app.handle();
         let settings_handle = settings_app.handle();
         let l_for_s = launcher_handle.clone();
         let s_for_l = settings_handle.clone();
         let l_for_l = launcher_handle.clone();
         let s_dir = data_dir.clone();
+        let n_dir = data_dir.clone();
         let l_dir = data_dir;
         let s_clip_store = Arc::clone(&clipboard_store);
         let l_clip_store = clipboard_store;
@@ -3134,12 +3965,18 @@ fn main() {
         let l_tray_slot = Arc::clone(&tray_holder);
         let s_prefs = initial_prefs.clone();
         let l_prefs = initial_prefs.clone();
+        let s_notes = notes_link.clone();
+        let l_notes = notes_link.clone();
+        let n_prefs = initial_prefs.clone();
+        let n_store = Arc::clone(&note_store);
+        let n_window = Arc::clone(&notes_window);
+        let n_handle = notes_handle.clone();
+        let n_settings = settings_handle.clone();
 
         let settings_app = settings_app.init(move || SettingsState {
             app_count,
             discovery_ms,
             launcher: l_for_s,
-            launcher_placement: launcher_placement(),
             launcher_recorder: ShortcutRecorderModel::from_accel(&s_prefs.launcher_shortcut),
             clipboard_recorder: ShortcutRecorderModel::from_accel(&s_prefs.clipboard_shortcut),
             snippets_recorder: ShortcutRecorderModel::from_accel(&s_prefs.snippets_shortcut),
@@ -3148,6 +3985,8 @@ fn main() {
             persist_prefs,
             theme_cache: RefCell::new(ThemeCache::default()),
             ui: SettingsUiState::default(),
+            notes_recorder: ShortcutRecorderModel::from_accel(&s_notes.settings().shortcut),
+            notes: Some(s_notes),
             clipboard_store: s_clip_store,
             clipboard_revision: s_clip_rev,
             snippet_store: s_snip_store,
@@ -3172,12 +4011,14 @@ fn main() {
                     l_snip_rev,
                     l_reg,
                     l_tray_slot,
+                    l_notes,
                 )
             })
             .on_focus(|s, focused, tx| {
                 if focused {
                     s.recheck_theme_on_show();
                 } else {
+                    s.last_hidden_at = Some(Instant::now());
                     tx.close_window();
                 }
             });
@@ -3191,86 +4032,28 @@ fn main() {
                 borderless: true,
                 transparent: true,
                 resizable: false,
-                min_size: Some((360.0, 140.0)),
+                min_size: Some((360.0, 56.0)),
                 ..Default::default()
             }
             .into()
         };
 
         if !headless {
-            let l_tray = launcher_handle.clone();
-            let clip_tray = launcher_handle.clone();
-            let snip_tray = launcher_handle.clone();
-            let c_tray = launcher_handle.clone();
-            let s_tray = settings_handle.clone();
-            let q_tray = launcher_handle.clone();
-            let spec = TraySpec::new("dev.launch.app", "Launch", tray_icon())
-                .tooltip(format!(
-                    "Launch — {}",
-                    format_shortcut_hint(&initial_prefs.launcher_shortcut)
-                ))
-                .menu(build_tray_menu(&initial_prefs));
-            match Tray::new(spec, move |event| match event {
-                TrayEvent::Activate { .. } => {
-                    if l_tray.is_visible() {
-                        l_tray.hide();
-                    } else {
-                        l_tray.update(|s, tx| {
-                            s.recheck_theme_on_show();
-                            s.exit_clipboard_mode(Some(tx));
-                        });
-                        l_tray.place(DisplayTarget::UnderPointer, launcher_placement());
-                        l_tray.open();
-                    }
-                }
-                TrayEvent::Menu(id) => match id.as_str() {
-                    "open" => {
-                        l_tray.update(|s, tx| {
-                            s.recheck_theme_on_show();
-                            s.exit_clipboard_mode(Some(tx));
-                        });
-                        l_tray.place(DisplayTarget::UnderPointer, launcher_placement());
-                        l_tray.open();
-                    }
-                    "clipboard" => {
-                        clip_tray.update(|s, tx| {
-                            s.recheck_theme_on_show();
-                            s.enter_clipboard_mode(Some(tx));
-                        });
-                        clip_tray.place(DisplayTarget::UnderPointer, launcher_placement());
-                        clip_tray.open();
-                    }
-                    "snippets" => {
-                        snip_tray.update(|s, tx| {
-                            s.recheck_theme_on_show();
-                            s.enter_snippets_mode(Some(tx));
-                        });
-                        snip_tray.place(DisplayTarget::UnderPointer, launcher_placement());
-                        snip_tray.open();
-                    }
-                    "cycle_theme" => {
-                        c_tray.update(|s, tx| s.cycle_theme(tx));
-                    }
-                    "settings" => {
-                        s_tray.open();
-                        s_tray.focus();
-                    }
-                    "quit" => q_tray.quit(),
-                    _ => {}
-                },
-                _ => {}
-            }) {
-                Ok(tray) => {
-                    if let Ok(mut guard) = tray_holder.lock() {
-                        *guard = Some(tray);
-                    }
-                }
-                Err(err) => eprintln!("launch: tray unavailable: {err}"),
+            if initial_prefs.show_menu_bar
+                && let Some(tray) = create_tray(
+                    launcher_handle.clone(),
+                    settings_handle.clone(),
+                    &initial_prefs,
+                )
+                && let Ok(mut guard) = tray_holder.lock()
+            {
+                *guard = Some(tray);
             }
 
             launcher_handle.update(|s, _| {
                 s.register_startup_shortcuts();
             });
+            notes_view::register_startup_shortcut(&notes_link);
         }
 
         let windows: Vec<AnyWindowSpec> = vec![
@@ -3278,6 +4061,21 @@ fn main() {
                 .configured_options(launcher_opts)
                 .into(),
             WindowSpec::from_app("settings", settings_app).into(),
+            notes_view::notes_window_spec(
+                notes_app.init(move || {
+                    notes_view::NotesState::new(
+                        n_handle,
+                        n_store,
+                        Arc::clone(&n_window),
+                        Some(n_settings),
+                        n_prefs,
+                        n_dir,
+                        persist_prefs,
+                    )
+                }),
+                &note_store,
+                notes_window,
+            ),
         ];
         windows
     });
@@ -3290,10 +4088,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use launch_core::ItemKind;
+    use launch_core::{CommandPref, ItemKind, TimeFormat, WeekStart};
     use rune::accesskit::Role;
     use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime, Shell};
-    use std::time::Instant;
+    use std::time::Duration;
 
     fn test_launcher_with_dirs(
         items: Vec<SearchItem>,
@@ -3338,6 +4136,7 @@ mod tests {
             snip_rev,
             reg,
             tray,
+            notes_view::detached_link(launch_notes::sample_notes()),
         );
         state.fixed_now = Some(scene_fixed_now());
         state.query = TextEdit::new(query_text);
@@ -3588,7 +4387,6 @@ mod tests {
             app_count: 6,
             discovery_ms: 0.4,
             launcher: l_app.handle(),
-            launcher_placement: launcher_placement(),
             launcher_recorder: ShortcutRecorderModel::from_accel(&prefs.launcher_shortcut),
             clipboard_recorder: ShortcutRecorderModel::from_accel(&prefs.clipboard_shortcut),
             snippets_recorder: ShortcutRecorderModel::from_accel(&prefs.snippets_shortcut),
@@ -3597,6 +4395,8 @@ mod tests {
             persist_prefs: true,
             theme_cache: RefCell::new(ThemeCache::default()),
             ui: SettingsUiState::default(),
+            notes: None,
+            notes_recorder: ShortcutRecorderModel::default(),
             clipboard_store: Arc::new(Mutex::new(ClipboardStore::in_memory(
                 Vec::new(),
                 None,
@@ -4023,5 +4823,414 @@ mod tests {
         assert_eq!(clear, shortcut_ui::RecorderStep::Propose(None));
         model.finish(None, Ok(()));
         assert_eq!(model.canonical(), "");
+    }
+
+    #[test]
+    fn nav_style_arrows_vs_vim() {
+        let ctrl_key = |ch: &str| KeyEvent {
+            key: Key::Text(ch.into()),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.prefs.nav_style = NavStyle::Arrows;
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.picked, 0);
+
+        // Arrows mode ignores Ctrl+J/K/N/P.
+        for (i, ch) in ["j", "n", "k", "p"].into_iter().enumerate() {
+            rt.key(ctrl_key(ch));
+            rt.frame(0.016 * (i + 1) as f64);
+            assert_eq!(rt.state.picked, 0, "Arrows mode must ignore Ctrl+{ch}");
+        }
+
+        // Switch to Vim mode: Ctrl+J and Ctrl+N move down, Ctrl+K and Ctrl+P move up.
+        rt.update(|s, _| s.prefs.nav_style = NavStyle::Vim);
+        rt.frame(0.10);
+
+        rt.key(ctrl_key("j"));
+        rt.frame(0.12);
+        assert_eq!(rt.state.picked, 1);
+
+        rt.key(ctrl_key("n"));
+        rt.frame(0.14);
+        assert_eq!(rt.state.picked, 2);
+
+        rt.key(ctrl_key("k"));
+        rt.frame(0.16);
+        assert_eq!(rt.state.picked, 1);
+
+        rt.key(ctrl_key("p"));
+        rt.frame(0.18);
+        assert_eq!(rt.state.picked, 0);
+    }
+
+    #[test]
+    fn compact_mode_collapses_when_empty_and_expands_on_query_or_cmd_k() {
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.prefs.window_mode = WindowMode::Compact;
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        assert!(is_compact_collapsed(&rt.state));
+        assert_eq!(rt.state.target_launcher_height(), 58.0);
+        assert!(rt.presented("body").is_none());
+        assert!(rt.presented("footer").is_none());
+        assert!(
+            rt.presented("panel")
+                .is_some_and(|(rect, _)| (rect[3] - 58.0).abs() < 1.5),
+            "expected compact panel height ~58px"
+        );
+
+        // Typing a query expands to full height.
+        rt.key(KeyEvent {
+            key: Key::Text("saf".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(!is_compact_collapsed(&rt.state));
+        assert_eq!(rt.state.target_launcher_height(), LAUNCHER_HEIGHT);
+        assert!(rt.presented("body").is_some());
+        assert!(rt.presented("footer").is_some());
+
+        // Clearing query collapses back.
+        rt.update(|s, tx| {
+            s.query.clear();
+            s.recompute_filter_sync();
+            s.sync_window_size(tx);
+        });
+        rt.frame(0.032);
+        assert!(is_compact_collapsed(&rt.state));
+        assert_eq!(rt.state.target_launcher_height(), 58.0);
+
+        // Pressing Cmd+K expands to show the action panel.
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.048);
+        assert!(rt.state.is_action_panel_open());
+        assert!(!is_compact_collapsed(&rt.state));
+        assert_eq!(rt.state.target_launcher_height(), LAUNCHER_HEIGHT);
+        assert!(rt.presented("action-panel").is_some());
+    }
+
+    #[test]
+    fn pop_to_root_respects_timeout_and_zero_never() {
+        let t0 = Instant::now();
+        assert!(!should_pop_to_root(
+            0,
+            Some(t0),
+            t0 + Duration::from_secs(9_999)
+        ));
+        assert!(!should_pop_to_root(60, None, t0 + Duration::from_secs(120)));
+        assert!(!should_pop_to_root(
+            60,
+            Some(t0),
+            t0 + Duration::from_secs(59)
+        ));
+        assert!(should_pop_to_root(
+            60,
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+        assert!(should_pop_to_root(
+            60,
+            Some(t0),
+            t0 + Duration::from_secs(120)
+        ));
+
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.prefs.pop_to_root_secs = 60;
+        state.enter_clipboard_mode(None);
+        state.clipboard_query = TextEdit::new("rust");
+        state.last_hidden_at = Some(t0);
+
+        // Reopen before timeout preserves clipboard mode and query.
+        state.prepare_reopen_at(t0 + Duration::from_secs(30), None);
+        assert_eq!(state.mode, LauncherMode::Clipboard);
+        assert_eq!(state.clipboard_query.text, "rust");
+        assert!(state.last_hidden_at.is_none());
+
+        // Reopen after timeout pops back to root and clears queries.
+        state.last_hidden_at = Some(t0);
+        state.prepare_reopen_at(t0 + Duration::from_secs(60), None);
+        assert_eq!(state.mode, LauncherMode::Root);
+        assert!(state.clipboard_query.text.is_empty());
+        assert!(state.query.text.is_empty());
+
+        // Timeout 0 ("Never") preserves state indefinitely.
+        state.prefs.pop_to_root_secs = 0;
+        state.enter_clipboard_mode(None);
+        state.clipboard_query = TextEdit::new("keep");
+        state.last_hidden_at = Some(t0);
+        state.prepare_reopen_at(t0 + Duration::from_secs(10_000), None);
+        assert_eq!(state.mode, LauncherMode::Clipboard);
+        assert_eq!(state.clipboard_query.text, "keep");
+    }
+
+    #[test]
+    fn clipboard_primary_paste_swaps_enter_and_bump_on_use_toggle() {
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.enter_clipboard_mode(None);
+
+        // Default: Copy on Enter, Paste on Shift+Enter.
+        assert!(!clipboard_paste_on_enter(&state, false));
+        assert!(clipboard_paste_on_enter(&state, true));
+        let (_, actions_copy) = build_panel_actions(&state);
+        assert_eq!(actions_copy[0].label, "Copy to Clipboard");
+        assert_eq!(actions_copy[0].keycaps, &["↵"]);
+        assert_eq!(actions_copy[1].label, "Paste to Active App");
+        assert_eq!(actions_copy[1].keycaps, &["⇧", "↵"]);
+
+        // Paste primary: Paste on Enter, Copy on Shift+Enter.
+        state.prefs.clipboard_primary = ClipboardPrimaryAction::Paste;
+        assert!(clipboard_paste_on_enter(&state, false));
+        assert!(!clipboard_paste_on_enter(&state, true));
+        let (_, actions_paste) = build_panel_actions(&state);
+        assert_eq!(actions_paste[0].label, "Paste to Active App");
+        assert_eq!(actions_paste[0].keycaps, &["↵"]);
+        assert_eq!(actions_paste[1].label, "Copy to Clipboard");
+        assert_eq!(actions_paste[1].keycaps, &["⇧", "↵"]);
+
+        // Test bump_on_use = false vs true.
+        state.prefs.clipboard_bump_on_use = false;
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.use_clipboard(&board);
+        rt.frame(0.0);
+
+        // Pick last item (clip-005) and press Enter with bump_on_use = false.
+        let last_idx = rt.state.clipboard_filtered.len() - 1;
+        let target_id = {
+            let store = rt
+                .state
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            store.items()[rt.state.clipboard_filtered[last_idx]]
+                .id
+                .clone()
+        };
+        let rev_before = rt.state.clipboard_revision.load(Ordering::Acquire);
+        rt.update(move |s, tx| {
+            s.clipboard_picked = last_idx;
+            copy_or_paste_clipboard_picked(s, tx, false);
+        });
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.clipboard_revision.load(Ordering::Acquire),
+            rev_before,
+            "bump_on_use=false must not touch clipboard item"
+        );
+        {
+            let store = rt
+                .state
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // clip-001 is pinned at index 0; clip-005 stays at end when not bumped.
+            assert_eq!(
+                store.items().last().map(|i| i.id.as_str()),
+                Some(target_id.as_str())
+            );
+        }
+
+        // Now enable bump_on_use = true and pick clip-005 again -> moves above unpinned items!
+        rt.update(move |s, tx| {
+            s.prefs.clipboard_bump_on_use = true;
+            s.enter_clipboard_mode(Some(tx));
+            s.clipboard_picked = s.clipboard_filtered.len() - 1;
+            copy_or_paste_clipboard_picked(s, tx, false);
+        });
+        rt.frame(0.032);
+        assert!(
+            rt.state.clipboard_revision.load(Ordering::Acquire) > rev_before,
+            "bump_on_use=true must touch clipboard item"
+        );
+        {
+            let store = rt
+                .state
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Index 0 is pinned clip-001, index 1 is the most recently used unpinned item.
+            assert_eq!(store.items()[1].id, target_id);
+        }
+    }
+
+    #[test]
+    fn answer_cards_off_suppresses_calc_and_calendar() {
+        let mut state = test_launcher(apps::sample_apps(), "(12*7)+15%");
+        assert!(state.answer.is_some());
+
+        state.query = TextEdit::new("next week");
+        state.recompute_filter_sync();
+        assert_eq!(
+            state.answer.as_ref().map(|a| a.primary.as_str()),
+            Some("Nov 30, 2026 – Dec 6, 2026")
+        );
+
+        // WeekStart::Sunday & TimeFormat::H12 propagate to calendar evaluation.
+        state.prefs.week_start = WeekStart::Sunday;
+        state.recompute_filter_sync();
+        assert_eq!(
+            state.answer.as_ref().map(|a| a.primary.as_str()),
+            Some("Nov 29, 2026 – Dec 5, 2026")
+        );
+        state.prefs.time_format = TimeFormat::H12;
+        state.query = TextEdit::new("now");
+        state.recompute_filter_sync();
+        assert!(
+            state
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.primary.starts_with("2:30 PM")),
+            "expected H12 time format in answer card, got {:?}",
+            state.answer.as_ref().map(|a| &a.primary)
+        );
+
+        // Disabling answer_cards suppresses both calculator and calendar cards.
+        state.prefs.answer_cards = false;
+        state.query = TextEdit::new("(12*7)+15%");
+        state.recompute_filter_sync();
+        assert!(state.answer.is_none());
+
+        state.query = TextEdit::new("next week");
+        state.recompute_filter_sync();
+        assert!(state.answer.is_none());
+    }
+
+    #[test]
+    fn show_suggestions_off_empties_root_and_recents_rank_first() {
+        let mut state = test_launcher(apps::sample_apps(), "");
+        assert!(!state.filtered.is_empty());
+
+        // Turn off suggestions -> empty root list.
+        state.prefs.show_suggestions = false;
+        state.recompute_filter_sync();
+        assert!(state.filtered.is_empty());
+
+        // Turn suggestions back on and record a recent item -> ranks first.
+        state.prefs.show_suggestions = true;
+        state.record_recent("sample:Terminal");
+        state.recompute_filter_sync();
+        assert!(!state.filtered.is_empty());
+        assert_eq!(state.items[state.filtered[0]].id.0, "sample:Terminal");
+    }
+
+    #[test]
+    fn commands_disabled_hidden_and_exact_alias_ranks_first() {
+        let mut state = test_launcher(apps::seeded_query_apps(&[]), "clipboard");
+        assert!(
+            state
+                .items
+                .iter()
+                .any(|item| item.id.0 == "builtin:clipboard"),
+            "expected builtin:clipboard to be present by default"
+        );
+
+        // Disable builtin:clipboard -> hidden from items and search results.
+        state.prefs.commands.insert(
+            "builtin:clipboard".to_owned(),
+            CommandPref {
+                enabled: false,
+                alias: String::new(),
+                hotkey: String::new(),
+            },
+        );
+        state.refresh_items_from_prefs();
+        assert!(
+            !state
+                .items
+                .iter()
+                .any(|item| item.id.0 == "builtin:clipboard"),
+            "disabled command must be hidden"
+        );
+
+        // Assign alias "saf" to builtin:snippets -> exact alias ranks ahead of Safari.
+        state.prefs.commands.insert(
+            "builtin:snippets".to_owned(),
+            CommandPref {
+                enabled: true,
+                alias: "saf".to_owned(),
+                hotkey: String::new(),
+            },
+        );
+        state.refresh_items_from_prefs();
+        state.query = TextEdit::new("saf");
+        state.recompute_filter_sync();
+        assert_eq!(
+            state.picked_app_item().map(|i| i.id.0.as_str()),
+            Some("builtin:snippets")
+        );
+    }
+
+    #[test]
+    fn launcher_placement_for_supports_cursor_center_and_top() {
+        let (target_cursor, place_cursor) =
+            launcher_placement_for(WindowPosition::Cursor, LAUNCHER_HEIGHT);
+        assert_eq!(target_cursor, DisplayTarget::UnderPointer);
+        assert_eq!(
+            place_cursor,
+            OverlayPlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 140.0,
+                align: Align::Center,
+                inset: 0.0,
+            }
+        );
+
+        let (target_top, place_top) = launcher_placement_for(WindowPosition::Top, LAUNCHER_HEIGHT);
+        assert_eq!(target_top, DisplayTarget::Primary);
+        assert_eq!(
+            place_top,
+            OverlayPlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 48.0,
+                align: Align::Center,
+                inset: 0.0,
+            }
+        );
+
+        let (target_center, place_center) =
+            launcher_placement_for(WindowPosition::Center, LAUNCHER_HEIGHT);
+        assert_eq!(target_center, DisplayTarget::Primary);
+        match place_center {
+            OverlayPlacement::Edge {
+                edge,
+                margin,
+                align,
+                inset,
+            } => {
+                assert_eq!(edge, ScreenEdge::Top);
+                assert!(margin >= 48.0);
+                assert_eq!(align, Align::Center);
+                assert_eq!(inset, 0.0);
+            }
+            other => panic!("expected Edge placement for Center, got {other:?}"),
+        }
     }
 }

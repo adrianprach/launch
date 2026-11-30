@@ -132,6 +132,7 @@ pub struct ClipboardConfig {
     pub enabled: bool,
     pub max_items: usize,
     pub retention_days: u32,
+    pub skip_concealed: bool,
     pub app_blacklist: Vec<String>,
 }
 
@@ -141,12 +142,14 @@ impl Default for ClipboardConfig {
             enabled: true,
             max_items: DEFAULT_MAX_ITEMS,
             retention_days: DEFAULT_RETENTION_DAYS,
+            skip_concealed: true,
             app_blacklist: vec![
                 "com.1password.1password".to_owned(),
                 "com.agilebits.onepassword7".to_owned(),
                 "com.bitwarden.desktop".to_owned(),
                 "org.keepassxc.keepassxc".to_owned(),
                 "com.apple.keychainaccess".to_owned(),
+                "com.apple.Passwords".to_owned(),
             ],
         }
     }
@@ -530,6 +533,7 @@ mod tests {
             enabled: true,
             max_items: 2,
             retention_days: 7,
+            skip_concealed: true,
             app_blacklist: Vec::new(),
         };
         let mut store = ClipboardStore::open(dir.clone(), cfg.clone());
@@ -672,5 +676,74 @@ mod tests {
         assert_eq!(store.items().len(), 500);
         assert_eq!(store.items()[0].content, "clipboard item 0504");
         assert_eq!(store.items()[499].content, "clipboard item 0005");
+    }
+
+    #[test]
+    fn skip_concealed_controls_concealed_and_transient_capture_ingestion() {
+        let mut skipping_store =
+            ClipboardStore::in_memory(Vec::new(), None, ClipboardConfig::default());
+        assert!(skipping_store.config().skip_concealed);
+
+        let concealed = ClipboardCapture {
+            pasteboard_types: vec![
+                "org.nspasteboard.ConcealedType".to_owned(),
+                "public.utf8-plain-text".to_owned(),
+            ],
+            text: Some("concealed-secret".to_owned()),
+            ..Default::default()
+        };
+        let transient = ClipboardCapture {
+            pasteboard_types: vec![
+                "org.nspasteboard.TransientType".to_owned(),
+                "public.utf8-plain-text".to_owned(),
+            ],
+            text: Some("transient-secret".to_owned()),
+            ..Default::default()
+        };
+
+        assert!(skipping_store.ingest(concealed.clone(), 1_000).is_none());
+        assert!(skipping_store.ingest(transient.clone(), 1_001).is_none());
+        assert!(skipping_store.items().is_empty());
+
+        let allow_cfg = ClipboardConfig {
+            skip_concealed: false,
+            ..ClipboardConfig::default()
+        };
+        let mut allowing_store = ClipboardStore::in_memory(Vec::new(), None, allow_cfg);
+        assert!(allowing_store.ingest(concealed, 1_000).is_some());
+        assert!(allowing_store.ingest(transient, 1_001).is_some());
+        assert_eq!(allowing_store.items().len(), 2);
+    }
+
+    #[test]
+    fn default_blacklist_blocks_keychain_and_passwords_case_insensitively() {
+        let cfg = ClipboardConfig::default();
+
+        assert!(is_blacklisted(
+            Some("com.apple.keychainaccess"),
+            &cfg.app_blacklist
+        ));
+        assert!(is_blacklisted(
+            Some("COM.APPLE.KEYCHAINACCESS"),
+            &cfg.app_blacklist
+        ));
+        assert!(is_blacklisted(
+            Some("com.apple.Passwords"),
+            &cfg.app_blacklist
+        ));
+        assert!(is_blacklisted(
+            Some("com.apple.passwords"),
+            &cfg.app_blacklist
+        ));
+        assert!(is_blacklisted(
+            Some("COM.APPLE.PASSWORDS"),
+            &cfg.app_blacklist
+        ));
+
+        assert!(!is_blacklisted(
+            Some("com.apple.Terminal"),
+            &cfg.app_blacklist
+        ));
+        assert!(!is_blacklisted(None, &cfg.app_blacklist));
     }
 }

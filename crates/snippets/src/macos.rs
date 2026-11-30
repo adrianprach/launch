@@ -35,7 +35,7 @@ mod imp {
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use jiff::ZonedDateTime;
-    use launch_core::ClipboardOpGuard;
+    use launch_core::{ClipboardOpGuard, SnippetExpandTrigger};
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
@@ -177,11 +177,21 @@ mod imp {
         }
     }
 
-    pub fn expand_and_inject(rendered: RenderedSnippet, backspaces: usize) {
+    pub fn expand_and_inject(
+        rendered: RenderedSnippet,
+        backspaces: usize,
+        restore_clipboard: bool,
+    ) {
         let _guard = ClipboardOpGuard::acquire();
-        let snapshot = snapshot_pasteboard();
-        if !write_expanded_to_pasteboard(&rendered.plain, rendered.html.as_deref(), true) {
-            restore_pasteboard(&snapshot);
+        let snapshot = restore_clipboard.then(snapshot_pasteboard);
+        if !write_expanded_to_pasteboard(
+            &rendered.plain,
+            rendered.html.as_deref(),
+            restore_clipboard,
+        ) {
+            if let Some(snapshot) = &snapshot {
+                restore_pasteboard(snapshot);
+            }
             return;
         }
 
@@ -203,16 +213,18 @@ mod imp {
         }
 
         std::thread::sleep(Duration::from_millis(180));
-        restore_pasteboard(&snapshot);
-        std::thread::sleep(Duration::from_millis(150));
+        if let Some(snapshot) = &snapshot {
+            restore_pasteboard(snapshot);
+            std::thread::sleep(Duration::from_millis(150));
+        }
     }
 
-    pub fn paste_rendered_delayed(rendered: RenderedSnippet) {
+    pub fn paste_rendered_delayed(rendered: RenderedSnippet, restore_clipboard: bool) {
         let _ = std::thread::Builder::new()
             .name("launch-snippet-paste".to_owned())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(90));
-                expand_and_inject(rendered, 0);
+                expand_and_inject(rendered, 0, restore_clipboard);
             });
     }
 
@@ -321,6 +333,7 @@ mod imp {
 
     pub struct KeywordExpander {
         table: Arc<RwLock<KeywordTable>>,
+        options: Arc<RwLock<(SnippetExpandTrigger, bool)>>,
         status: ExpansionStatus,
         stop_flag: Option<Arc<AtomicBool>>,
         runloop: Option<Arc<Mutex<Option<CFRunLoop>>>>,
@@ -338,6 +351,7 @@ mod imp {
         pub fn new() -> Self {
             Self {
                 table: Arc::new(RwLock::new(KeywordTable::default())),
+                options: Arc::new(RwLock::new((SnippetExpandTrigger::AfterDelimiter, true))),
                 status: ExpansionStatus::IdleNoKeywords,
                 stop_flag: None,
                 runloop: None,
@@ -358,11 +372,16 @@ mod imp {
             &mut self,
             snippets: &[Snippet],
             enabled: bool,
+            expand_trigger: SnippetExpandTrigger,
+            restore_clipboard: bool,
             on_expand: Arc<dyn Fn(&str) + Send + Sync>,
         ) {
             let next_table = KeywordTable::build_from_snippets(snippets);
             if let Ok(mut guard) = self.table.write() {
                 *guard = next_table;
+            }
+            if let Ok(mut guard) = self.options.write() {
+                *guard = (expand_trigger, restore_clipboard);
             }
 
             if !enabled {
@@ -392,6 +411,7 @@ mod imp {
             let runloop_slot: Arc<Mutex<Option<CFRunLoop>>> = Arc::new(Mutex::new(None));
             let (tx, rx) = mpsc::channel::<KeyInput>();
             let table_for_worker = Arc::clone(&self.table);
+            let options_for_worker = Arc::clone(&self.options);
 
             let worker = std::thread::Builder::new()
                 .name("launch-snippet-worker".to_owned())
@@ -399,11 +419,14 @@ mod imp {
                     let mut engine = KeywordEngine::new();
                     let empty_args = HashMap::new();
                     while let Ok(input) = rx.recv() {
+                        let (trigger, restore) = options_for_worker
+                            .read()
+                            .map_or((SnippetExpandTrigger::AfterDelimiter, true), |o| *o);
                         let matched = {
                             let Ok(table) = table_for_worker.read() else {
                                 continue;
                             };
-                            engine.feed_at(input, &table, Instant::now())
+                            engine.feed_with_trigger(input, &table, trigger, Instant::now())
                         };
                         let Some(hit) = matched else {
                             continue;
@@ -417,7 +440,7 @@ mod imp {
                         };
                         let rendered = render_template(&hit.content, &ctx);
                         on_expand(&hit.snippet_id);
-                        expand_and_inject(rendered, hit.backspaces);
+                        expand_and_inject(rendered, hit.backspaces, restore);
                     }
                 });
             let Ok(worker_handle) = worker else {
@@ -571,6 +594,8 @@ mod imp {
 mod imp {
     use std::sync::Arc;
 
+    use launch_core::SnippetExpandTrigger;
+
     use super::ExpansionStatus;
     use crate::Snippet;
     use crate::template::RenderedSnippet;
@@ -603,7 +628,7 @@ mod imp {
         false
     }
 
-    pub fn paste_rendered_delayed(_rendered: RenderedSnippet) {}
+    pub fn paste_rendered_delayed(_rendered: RenderedSnippet, _restore_clipboard: bool) {}
 
     #[derive(Default)]
     pub struct KeywordExpander {
@@ -627,6 +652,8 @@ mod imp {
             &mut self,
             snippets: &[Snippet],
             enabled: bool,
+            _expand_trigger: SnippetExpandTrigger,
+            _restore_clipboard: bool,
             _on_expand: Arc<dyn Fn(&str) + Send + Sync>,
         ) {
             let has_kw = snippets.iter().any(|s| !s.keyword.trim().is_empty());

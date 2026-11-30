@@ -1,19 +1,21 @@
 use crate::theme::{MONO_FAMILY, Palette};
-use launch_core::{AnswerCard, CalendarPreview};
+use launch_core::{AnswerCard, CalendarPreview, WeekStart};
 use rune::{El, TextStyle, col, el, row, spacer, text};
 
-const WEEKDAY_HEADERS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+const WEEKDAY_HEADERS_MON: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+const WEEKDAY_HEADERS_SUN: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 
 pub fn render_answer_card<S: 'static>(
     card: &AnswerCard,
     selected: bool,
+    scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) -> El {
     if let Some(cal) = &card.calendar {
-        render_calendar_card(card, cal, selected, p, on_press)
+        render_calendar_card(card, cal, selected, scale, p, on_press)
     } else {
-        render_compact_card(card, selected, p, on_press)
+        render_compact_card(card, selected, scale, p, on_press)
     }
 }
 
@@ -43,6 +45,7 @@ fn format_category_label(badge: &str) -> String {
 fn render_compact_card<S: 'static>(
     card: &AnswerCard,
     selected: bool,
+    scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) -> El {
@@ -55,11 +58,11 @@ fn render_compact_card<S: 'static>(
         20.0
     } else {
         26.0
-    };
+    } * scale;
     let expr_style = TextStyle::new(expr_size, 500.0)
         .family(MONO_FAMILY)
         .features("'tnum' 1")
-        .lh(expr_size + 6.0);
+        .lh(expr_size + 6.0 * scale);
 
     let ans_len = card.primary.chars().count();
     let ans_size = if ans_len > 18 {
@@ -68,13 +71,13 @@ fn render_compact_card<S: 'static>(
         26.0
     } else {
         34.0
-    };
+    } * scale;
     let ans_style = TextStyle::new(ans_size, 600.0)
         .family(MONO_FAMILY)
         .features("'tnum' 1")
-        .lh(ans_size + 6.0);
+        .lh(ans_size + 6.0 * scale);
 
-    let sub_style = TextStyle::new(12.0, 400.0);
+    let sub_style = TextStyle::new(12.0 * scale, 400.0);
 
     row()
         .key("answer-card")
@@ -106,7 +109,7 @@ fn render_compact_card<S: 'static>(
         )
         .child(
             text("→")
-                .font(TextStyle::new(20.0, 400.0))
+                .font(TextStyle::new(20.0 * scale, 400.0))
                 .color(p.text_faint),
         )
         .child(
@@ -134,6 +137,7 @@ fn render_calendar_card<S: 'static>(
     card: &AnswerCard,
     cal: &CalendarPreview,
     selected: bool,
+    scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) -> El {
@@ -152,19 +156,19 @@ fn render_calendar_card<S: 'static>(
         .items_start()
         .child(
             text(header_label)
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(12.0 * scale, 500.0))
                 .color(p.accent)
                 .truncate(),
         )
         .child(
             text(card.primary.clone())
-                .font(TextStyle::new(22.0, 600.0).lh(27.0))
+                .font(TextStyle::new(22.0 * scale, 600.0).lh(27.0 * scale))
                 .color(p.text)
                 .wrap(),
         )
         .child(
             text(card.secondary.clone())
-                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                .font(TextStyle::new(13.0 * scale, 400.0).lh(18.0 * scale))
                 .color(p.text_muted)
                 .wrap(),
         )
@@ -175,7 +179,7 @@ fn render_calendar_card<S: 'static>(
             el().px(8.0).py(3.0).radius(5.0).fill(p.badge_bg).child(
                 text(alt.clone())
                     .font(
-                        TextStyle::new(11.5, 500.0)
+                        TextStyle::new(11.5 * scale, 500.0)
                             .family(MONO_FAMILY)
                             .features("'tnum' 1"),
                     )
@@ -214,12 +218,17 @@ fn render_mini_calendar(cal: &CalendarPreview, p: &Palette) -> El {
         .family(MONO_FAMILY)
         .features("'tnum' 1");
 
+    let weekday_headers = match cal.week_start {
+        WeekStart::Monday => WEEKDAY_HEADERS_MON,
+        WeekStart::Sunday => WEEKDAY_HEADERS_SUN,
+    };
+
     let mut header = row()
         .h(18.0)
         .gap(0.0)
         .center_y()
         .child(el().w(22.0).center());
-    for day_hdr in WEEKDAY_HEADERS {
+    for day_hdr in weekday_headers {
         header = header.child(
             el().w(26.0)
                 .center()
@@ -252,7 +261,7 @@ fn render_mini_calendar(cal: &CalendarPreview, p: &Palette) -> El {
         )
         .child(header);
 
-    let offset = usize::from(cal.first_weekday_mon0);
+    let offset = usize::from(cal.first_weekday_col0());
     let total_days = usize::from(cal.days_in_month);
     let highlight_range = cal.highlight_start.zip(cal.highlight_end);
     let is_range = highlight_range.is_some_and(|(s, e)| s != e);

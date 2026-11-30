@@ -12,31 +12,40 @@ A fast, open-source (MIT), local-first macOS launcher written in pure Rust and [
   - Countdowns & diffs: `days until dec 25`, `weeks until 2027-01-01`, `business days until dec 4`, `dec 25 - today`.
   - Inline mini-calendar preview: `calendar`, `december 2026`, `jan 2027`, plus live highlighted date/week/weekend grids alongside date answers.
   - Timestamps & world clock: `week number`, `day of year`, `unix`, `epoch 1700000000`, `time in tokyo`, `time in london`.
-- **Clipboard History (100% Local):** Demand-driven pasteboard watcher (`Option+Shift+V`, `Cmd+Shift+V`, or search `"clipboard"`) rotating the last 500 items under `~/Library/Logs/Launch/clipboard`, with fuzzy search, type filters (`ALL`/`PIN`/`TXT`/`URL`/`IMG`/`FILE`), image thumbnail preview, pin/delete, `Cmd+1..9` quick-copy, Finder file-copy dedupe, and concealed/password-manager exclusion.
-- **Snippets & Custom Shortcuts (100% Local):** Local `snippets.json` under `~/Library/Application Support/Launch` with fuzzy & keyword search, dynamic placeholders (`{date}`, `{time}`, `{clipboard}`, `{uuid}`, `{cursor}`, `{argument name="..." default="..."}`, `{link text="..." url="..."}`), demand-driven macOS keyword auto-expansion (starts only when ≥1 snippet defines a keyword, preserves user clipboard), per-snippet global shortcuts, and live Blueprint shortcut recorders in Settings.
+- **Clipboard History (100% Local):** Demand-driven pasteboard watcher (`Option+Shift+V`, `Cmd+Shift+V`, or search `"clipboard"`) rotating the last 500 items under `~/Library/Logs/Launch/clipboard`, with fuzzy search, a type filter dropdown (All, Pinned, Text, Links, Images, Files), detail preview with Information metadata, `⌘K` actions (pin/unpin, copy/paste, delete), `Cmd+1..9` quick-copy, Finder file-copy dedupe, and concealed/password-manager exclusion.
+- **Snippets & Custom Shortcuts (100% Local):** Local `snippets.json` under `~/Library/Application Support/Launch` with fuzzy & keyword search, dynamic placeholders (`{date}`, `{time}`, `{clipboard}`, `{uuid}`, `{cursor}`, `{argument name="..." default="..."}`, `{link text="..." url="..."}`), demand-driven macOS keyword auto-expansion (starts only when ≥1 snippet defines a keyword, preserves user clipboard), per-snippet global shortcuts, and live shortcut recorders in Settings.
 - **Privacy & Footprint:** Zero cloud sync, zero telemetry, zero background network calls, single native process.
 
-## UI Blueprint & Architecture
+## UI Design & Architecture
 
-Launch uses a draft-table **Blueprint** aesthetic (`Blueprint` dark cyanotype default, `Vellum` light drafting paper, `System`, `Graphite`, `Paper`), with hairline vector grid lines, corner registration marks, and ASCII/monospace metadata badges:
+Launch uses a clean, Raycast-style interface (superseding the earlier Blueprint aesthetic) driven by a **Ghostty-compatible theme engine** — see [`docs/plan/10-ui-settings-themes.md`](./docs/plan/10-ui-settings-themes.md) for the full design specification.
+
+- **Ghostty-Compatible Themes:** Ships with bundled `Tokyo Night` (default), `Adventure`, `Graphite`, `Light`, and `Night City` themes, loads custom Ghostty `.conf` themes from `<data>/themes`, supports **Follow Ghostty** (`~/.config/ghostty/config`, including `light:X,dark:Y`), **Match system appearance** (independent light/dark pair), and configurable **accent slot (ANSI 1–6)** with contrast-guarded derived surfaces.
+- **Floating Launcher Panel (`750×474`):** Available in **Default** and **Compact** modes, with borderless rounded chrome, section headers, hover-filled rows with colored vector tiles, inline calculator & calendar answer cards, a footer action bar, and a searchable **`⌘K` action panel** popover.
+- **7-Screen Settings Window (`860×680`):** Separate standard window with a 210pt sidebar covering **General**, **Themes**, **Clipboard History**, **Snippets**, **Commands**, **Advanced**, and **About**.
 
 ```text
-+-----------------------------------------------------------------------+
-| >  2400 * 1.15                                            [BLUEPRINT] |
-+-----------------------------------------------------------------------+
-| +-------------------------------------------------------------------+ |
-| | [MATH] 2760                                        [Enter] Copy   | |
-| | Evaluation · f64                                                  | |
-| +-------------------------------------------------------------------+ |
-| >  [Theme] Theme: Vellum                             Light · Paper    |
-|    [App]   Calculator                                /System/Apps     |
-+-----------------------------------------------------------------------+
-| 167 / 167 apps | Cmd+Shift+T Cycle Theme · Cmd+, Settings · Enter Run |
-+-----------------------------------------------------------------------+
+╭───────────────────────────────────────────────────────────────────────╮
+│  2400 * 1.15                                              Calculator  │
+├───────────────────────────────────────────────────────────────────────┤
+│  ┌─────────────────────────────────────────────────────────────────┐  │
+│  │  2400 * 1.15                 →                    2,760         │  │
+│  │  Expression                                       Evaluation    │  │
+│  └─────────────────────────────────────────────────────────────────┘  │
+│  Suggestions                                                          │
+│  ╭─────────────────────────────────────────────────────────────────╮  │
+│  │  [■] Calculator  Utilities                         Application  │  │
+│  ╰─────────────────────────────────────────────────────────────────╯  │
+│     [■] Cycle Theme  Switch color theme                   Command     │
+├───────────────────────────────────────────────────────────────────────┤
+│  Launch · 167 apps                Copy Answer [↵]  │  Actions [⌘][K]  │
+╰───────────────────────────────────────────────────────────────────────╯
 
-  crates/core      Item / Action / AnswerCard / UserPrefs & DataDir
-  crates/search    macOS app catalog + nucleo + fend-core + jiff calendar
-  crates/app       Rune accessory launcher, live theme engine, Settings
+  crates/core       Item / Action / AnswerCard / Ghostty theme parser / UserPrefs & DataDir
+  crates/search     macOS app catalog + nucleo fuzzy matcher + fend-core + jiff calendar
+  crates/clipboard  Local pasteboard watcher, store, deduplication & privacy filters
+  crates/snippets   Local snippet store, template engine & macOS keyword expansion
+  crates/app        Rune accessory launcher, live Ghostty theme cache, 7-screen Settings
 ```
 
 ## Build & Run

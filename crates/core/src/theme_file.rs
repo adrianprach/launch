@@ -88,6 +88,20 @@ impl Rgb {
             t = (t + 0.04).min(1.0);
         }
     }
+
+    /// Derives a row hover/selection background from `selection_bg` toward `bg`, stepping `t`
+    /// down from `0.55` to `0.10` in `0.05` increments until `fg` achieves at least `4.5:1`
+    /// contrast. Falls back to `Rgb::mix(fg, bg, 0.10)` if no step passes.
+    pub fn derive_hover(selection_bg: Rgb, fg: Rgb, bg: Rgb) -> Rgb {
+        for step in (2..=11).rev() {
+            let t = step as f32 * 0.05;
+            let candidate = Rgb::mix(selection_bg, bg, t);
+            if Rgb::contrast_ratio(fg, candidate) >= 4.5 {
+                return candidate;
+            }
+        }
+        Rgb::mix(fg, bg, 0.10)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,7 +250,7 @@ impl GhosttyTheme {
             bg,
             text: fg,
             surface: Rgb::mix(fg, bg, 0.05),
-            hover: Rgb::mix(self.selection_background, bg, 0.55),
+            hover: Rgb::derive_hover(self.selection_background, fg, bg),
             separator: Rgb::mix(fg, bg, 0.08),
             border: Rgb::mix(fg, bg, 0.14),
             badge_bg: Rgb::mix(fg, bg, 0.11),
@@ -499,6 +513,35 @@ selection-foreground = #ffffff
         let imp = impossible.derive(4);
         assert_eq!(imp.text_muted, impossible.foreground);
         assert_eq!(imp.text_faint, impossible.foreground);
+    }
+
+    #[test]
+    fn hover_contrast_guard_protects_cyberpunk_and_terminates() {
+        let theme = GhosttyTheme::parse(
+            "background = #332a57\nforeground = #e5e5e5\nselection-background = #c1deff\n",
+        );
+        let raw_hover = Rgb::mix(theme.selection_background, theme.background, 0.55);
+        assert!(
+            Rgb::contrast_ratio(theme.foreground, raw_hover) < 4.5,
+            "expected raw hover contrast < 4.5, got {}",
+            Rgb::contrast_ratio(theme.foreground, raw_hover)
+        );
+
+        let p = theme.derive(4);
+        assert!(
+            Rgb::contrast_ratio(p.text, p.hover) >= 4.5,
+            "expected guarded hover contrast >= 4.5, got {}",
+            Rgb::contrast_ratio(p.text, p.hover)
+        );
+
+        let impossible = GhosttyTheme::parse(
+            "background = #444444\nforeground = #555555\nselection-background = #ffffff\n",
+        );
+        let imp = impossible.derive(4);
+        assert_eq!(
+            imp.hover,
+            Rgb::mix(impossible.foreground, impossible.background, 0.10)
+        );
     }
 
     #[test]

@@ -117,7 +117,11 @@ impl ClipboardWatcher {
                     if ClipboardOpGuard::is_suppressed() {
                         continue;
                     }
-                    let Some(capture) = read_pasteboard_capture() else {
+                    let skip_concealed = store
+                        .lock()
+                        .map(|s| s.config().skip_concealed)
+                        .unwrap_or(true);
+                    let Some(capture) = read_pasteboard_capture(skip_concealed) else {
                         continue;
                     };
 
@@ -211,7 +215,7 @@ mod imp {
         autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
     }
 
-    pub fn read_pasteboard_capture() -> Option<ClipboardCapture> {
+    pub fn read_pasteboard_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
         autoreleasepool(|_| {
             let pb = NSPasteboard::generalPasteboard();
             let types: Vec<String> = pb
@@ -223,7 +227,7 @@ mod imp {
                 })
                 .unwrap_or_default();
 
-            if types.is_empty() || has_concealed_marker(&types) {
+            if types.is_empty() || (skip_concealed && has_concealed_marker(&types)) {
                 return None;
             }
 
@@ -381,7 +385,7 @@ mod imp {
         0
     }
 
-    pub fn read_pasteboard_capture() -> Option<ClipboardCapture> {
+    pub fn read_pasteboard_capture(_skip_concealed: bool) -> Option<ClipboardCapture> {
         None
     }
 
@@ -398,6 +402,6 @@ mod imp {
 
 pub use imp::{current_change_count, post_cmd_v_delayed, write_gif_to_pasteboard};
 
-fn read_pasteboard_capture() -> Option<ClipboardCapture> {
-    imp::read_pasteboard_capture()
+fn read_pasteboard_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
+    imp::read_pasteboard_capture(skip_concealed)
 }

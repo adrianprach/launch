@@ -216,16 +216,61 @@ fn is_modifier_key(key: PhysicalKeyCode) -> bool {
 type ShortcutAccessFn<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderModel>;
 type ShortcutChangeFn<S> = Rc<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), String>>;
 
+/// Smallest recorder width; also the width every Settings recorder starts from.
+pub const RECORDER_MIN_WIDTH: f32 = 140.0;
+
+/// A shortcut recorder at a fixed `width` (at least [`RECORDER_MIN_WIDTH`]), for forms whose
+/// fields share one column width.
 pub fn render_shortcut_recorder<S: 'static>(
-    key: &'static str,
-    a11y_label: &'static str,
+    key: impl Into<String>,
+    a11y_label: impl Into<String>,
     state: &ShortcutRecorderModel,
     width: f32,
     p: &Palette,
     access: impl for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderModel + 'static,
     on_change: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), String> + 'static,
 ) -> El {
-    let pill_w = width.max(140.0);
+    recorder_impl(
+        key.into(),
+        a11y_label.into(),
+        state,
+        Some(width.max(RECORDER_MIN_WIDTH)),
+        p,
+        access,
+        on_change,
+    )
+}
+
+/// A shortcut recorder sized to its keycaps plus padding, never narrower than
+/// [`RECORDER_MIN_WIDTH`]. Settings rows use this so short chords don't leave an empty box.
+pub fn render_shortcut_recorder_hug<S: 'static>(
+    key: impl Into<String>,
+    a11y_label: impl Into<String>,
+    state: &ShortcutRecorderModel,
+    p: &Palette,
+    access: impl for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderModel + 'static,
+    on_change: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), String> + 'static,
+) -> El {
+    recorder_impl(
+        key.into(),
+        a11y_label.into(),
+        state,
+        None,
+        p,
+        access,
+        on_change,
+    )
+}
+
+fn recorder_impl<S: 'static>(
+    key: String,
+    a11y_label: String,
+    state: &ShortcutRecorderModel,
+    fixed_width: Option<f32>,
+    p: &Palette,
+    access: impl for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderModel + 'static,
+    on_change: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), String> + 'static,
+) -> El {
     let keycap_font = TextStyle::new(11.0, 500.0);
     let placeholder_font = TextStyle::new(12.0, 400.0);
     let rec_font = TextStyle::new(10.0, 600.0);
@@ -257,16 +302,15 @@ pub fn render_shortcut_recorder<S: 'static>(
     let change_input = Rc::clone(&change_rc);
 
     let mut btn = row()
-        .key(key)
+        .key(key.clone())
         .role("button")
         .label(format!("{a11y_label}: {display}"))
         .focusable(true)
-        .min_w(140.0)
-        .w(pill_w)
-        .h(30.0)
-        .px(8.0)
+        .min_w(RECORDER_MIN_WIDTH)
+        // Settings rows use 28pt controls; fixed-width form recorders keep their 30pt field.
+        .h(if fixed_width.is_some() { 30.0 } else { 28.0 })
+        .px(if fixed_width.is_some() { 8.0 } else { 6.0 })
         .gap(4.0)
-        .center_y()
         .radius(7.0)
         .fill(fill_color)
         .hover(p.hover)
@@ -291,6 +335,11 @@ pub fn render_shortcut_recorder<S: 'static>(
                 }
             }
         });
+    btn = match fixed_width {
+        Some(w) => btn.w(w).center_y(),
+        // Hugging recorders centre their keycaps so the minimum width never reads as a gap.
+        None => btn.center(),
+    };
 
     if keycaps.is_empty() {
         btn = btn.child(
@@ -321,25 +370,29 @@ pub fn render_shortcut_recorder<S: 'static>(
     }
 
     if state.recording {
-        btn = btn
-            .child(spacer())
-            .child(text("REC").font(rec_font).color(p.accent));
+        if fixed_width.is_some() {
+            btn = btn.child(spacer());
+        }
+        btn = btn.child(text("REC").font(rec_font).color(p.accent).ml(4.0));
     }
 
     let mut container = col()
         .key(format!("{key}-wrap"))
-        .min_w(140.0)
-        .w(pill_w)
+        .min_w(RECORDER_MIN_WIDTH)
         .gap(4.0)
         .child(btn);
+    if let Some(w) = fixed_width {
+        container = container.w(w);
+    } else {
+        container = container.items_end();
+    }
     if let Some(err) = &state.error {
-        container = container.child(
-            text(err.clone())
-                .font(err_font)
-                .color(p.danger)
-                .wrap()
-                .w_full(),
-        );
+        let mut err_text = text(err.clone()).font(err_font).color(p.danger).wrap();
+        err_text = match fixed_width {
+            Some(_) => err_text.w_full(),
+            None => err_text.max_w(220.0),
+        };
+        container = container.child(err_text);
     }
     container
 }
@@ -348,6 +401,7 @@ pub fn render_shortcut_recorder<S: 'static>(
 pub struct ShortcutRegistry {
     app_ids: HashMap<AppShortcutSlot, ShortcutId>,
     snippet_ids: HashMap<String, ShortcutId>,
+    command_ids: HashMap<String, ShortcutId>,
 }
 
 impl ShortcutRegistry {
@@ -433,6 +487,48 @@ impl ShortcutRegistry {
 
     pub fn unregister_snippet(&mut self, handle: &AppHandle<Launcher>, snippet_id: &str) {
         if let Some(old_id) = self.snippet_ids.remove(snippet_id) {
+            let _ = handle.unregister_shortcut(old_id);
+        }
+    }
+
+    pub fn rebind_command(
+        &mut self,
+        handle: &AppHandle<Launcher>,
+        command_id: &str,
+        next: Option<&Shortcut>,
+    ) -> Result<(), String> {
+        let new_id = if let Some(shortcut) = next {
+            let target_id = command_id.to_owned();
+            match handle.register_shortcut(shortcut.clone(), move |launcher, tx| {
+                launcher.trigger_command_by_shortcut(&target_id, tx);
+            }) {
+                Ok(id) => Some(id),
+                Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
+                Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
+            }
+        } else {
+            None
+        };
+
+        if let Some(old_id) = self.command_ids.remove(command_id)
+            && let Err(err) = handle.unregister_shortcut(old_id)
+        {
+            if let Some(new_id) = new_id {
+                let _ = handle.unregister_shortcut(new_id);
+            }
+            if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
+                return Err(format_register_error(handle, &err, next));
+            }
+        }
+
+        if let Some(id) = new_id {
+            self.command_ids.insert(command_id.to_owned(), id);
+        }
+        Ok(())
+    }
+
+    pub fn unregister_command(&mut self, handle: &AppHandle<Launcher>, command_id: &str) {
+        if let Some(old_id) = self.command_ids.remove(command_id) {
             let _ = handle.unregister_shortcut(old_id);
         }
     }

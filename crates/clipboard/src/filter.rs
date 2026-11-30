@@ -70,7 +70,7 @@ pub fn normalize_capture(
     if !config.enabled || ClipboardOpGuard::is_suppressed() {
         return None;
     }
-    if has_concealed_marker(&capture.pasteboard_types) {
+    if config.skip_concealed && has_concealed_marker(&capture.pasteboard_types) {
         return None;
     }
     if is_blacklisted(capture.source_bundle_id.as_deref(), &config.app_blacklist) {

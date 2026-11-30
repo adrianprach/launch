@@ -6,6 +6,7 @@ use rune::{
     el, row, spacer, text, text_input,
 };
 
+use crate::icons::{Glyph, render_tile_glyph};
 use crate::shortcut_ui::{ShortcutRecorderModel, format_shortcut_hint, render_shortcut_recorder};
 use crate::theme::{MONO_FAMILY, Palette};
 use crate::{Launcher, is_cmd_char, is_cmd_shift_char};
@@ -178,10 +179,11 @@ fn arg_field_key(idx: usize) -> String {
 }
 
 pub fn render_snippets_view(s: &Launcher, _system_dark: bool, p: &Palette) -> El {
+    let scale = s.prefs.text_scale.factor();
     let body = match &s.snippet_subview {
-        SnippetSubview::Browse => render_browse(s, p),
-        SnippetSubview::Edit(ed) => render_editor(s, ed, p),
-        SnippetSubview::PromptArgs(prompt) => render_arg_prompt(s, prompt, p),
+        SnippetSubview::Browse => render_browse(s, scale, p),
+        SnippetSubview::Edit(ed) => render_editor(s, ed, scale, p),
+        SnippetSubview::PromptArgs(prompt) => render_arg_prompt(s, prompt, scale, p),
     };
 
     let mut panel = col()
@@ -195,7 +197,7 @@ pub fn render_snippets_view(s: &Launcher, _system_dark: bool, p: &Palette) -> El
         .child(body);
 
     if matches!(s.snippet_subview, SnippetSubview::Browse) && s.snippet_filter_open {
-        panel = panel.child(render_filter_popover(s.snippet_filter, p));
+        panel = panel.child(render_filter_popover(s.snippet_filter, scale, p));
     }
 
     panel
@@ -210,12 +212,13 @@ fn snippet_filter_label(filter: SnippetFilter) -> &'static str {
     }
 }
 
-fn render_filter_popover(current: SnippetFilter, p: &Palette) -> El {
+fn render_filter_popover(current: SnippetFilter, scale: f32, p: &Palette) -> El {
     let shadow_color = Color::BLACK.alpha(if p.dark { 0.45 } else { 0.16 });
+    let top_pin = (56.0 * scale).round() - 4.0;
     let mut popover = col()
         .key("snip-filter-popover")
         .w(168.0)
-        .pin(None, Some(52.0), Some(18.0), None)
+        .pin(None, Some(top_pin), Some(18.0), None)
         .paint_order(90)
         .radius(8.0)
         .padding(4.0)
@@ -235,7 +238,7 @@ fn render_filter_popover(current: SnippetFilter, p: &Palette) -> El {
             .role("option")
             .label(label)
             .w_full()
-            .h(30.0)
+            .h((30.0 * scale).round())
             .px(10.0)
             .radius(6.0)
             .center_y()
@@ -248,12 +251,19 @@ fn render_filter_popover(current: SnippetFilter, p: &Palette) -> El {
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(13.0, if active { 500.0 } else { 400.0 }))
+                    .font(TextStyle::new(
+                        13.0 * scale,
+                        if active { 500.0 } else { 400.0 },
+                    ))
                     .color(p.text),
             );
 
         if active {
-            option = option.child(text("✓").font(TextStyle::new(12.5, 600.0)).color(p.accent));
+            option = option.child(
+                text("✓")
+                    .font(TextStyle::new(12.5 * scale, 600.0))
+                    .color(p.accent),
+            );
         }
 
         popover = popover.child(option);
@@ -262,26 +272,32 @@ fn render_filter_popover(current: SnippetFilter, p: &Palette) -> El {
     popover
 }
 
-fn render_browse(s: &Launcher, p: &Palette) -> El {
-    let query_input = text_input(&s.snippet_query, TextStyle::new(17.0, 400.0).lh(24.0))
-        .key("snip-query")
-        .label("Search snippets")
-        .single_line()
-        .grow(1.0)
-        .color(p.text)
-        .placeholder("Search snippets, ;keywords, or tags…", p.text_faint)
-        .on_edit(|s: &mut Launcher| &mut s.snippet_query)
-        .on_input_change(|s: &mut Launcher, _| s.recompute_snippet_filter())
-        .on_input_key(crate::handle_snippet_browse_key)
-        .on_submit(|s: &mut Launcher, tx| {
-            crate::run_selected_snippet(s, tx, false);
-        });
+fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
+    let header_h = (56.0 * scale).round();
+    let row_h = (SNIP_ROW_HEIGHT * scale).round();
+
+    let query_input = text_input(
+        &s.snippet_query,
+        TextStyle::new(17.0 * scale, 400.0).lh(24.0 * scale),
+    )
+    .key("snip-query")
+    .label("Search snippets")
+    .single_line()
+    .grow(1.0)
+    .color(p.text)
+    .placeholder("Search snippets, ;keywords, or tags…", p.text_faint)
+    .on_edit(|s: &mut Launcher| &mut s.snippet_query)
+    .on_input_change(|s: &mut Launcher, _| s.recompute_snippet_filter())
+    .on_input_key(crate::handle_snippet_browse_key)
+    .on_submit(|s: &mut Launcher, tx| {
+        crate::run_selected_snippet(s, tx, false);
+    });
 
     let new_btn = row()
         .key("snip-new-btn")
         .role("button")
         .label("New snippet")
-        .h(28.0)
+        .h((28.0 * scale).round())
         .px(10.0)
         .radius(6.0)
         .center_y()
@@ -291,7 +307,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         .on_press_tx(|s: &mut Launcher, tx| s.open_new_snippet_editor(Some(tx)))
         .child(
             text("+ New")
-                .font(TextStyle::new(12.5, 500.0))
+                .font(TextStyle::new(12.5 * scale, 500.0))
                 .color(p.text),
         );
 
@@ -300,7 +316,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         .key("snip-filter-dropdown")
         .role("button")
         .label(format!("Filter: {active_filter_label}"))
-        .h(28.0)
+        .h((28.0 * scale).round())
         .px(10.0)
         .gap(6.0)
         .radius(6.0)
@@ -320,18 +336,18 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         })
         .child(
             text(active_filter_label)
-                .font(TextStyle::new(12.5, 500.0))
+                .font(TextStyle::new(12.5 * scale, 500.0))
                 .color(p.text),
         )
         .child(
             text("▾")
-                .font(TextStyle::new(11.0, 500.0))
+                .font(TextStyle::new(11.0 * scale, 500.0))
                 .color(p.text_muted),
         );
 
     let header = row()
         .key("snip-header")
-        .h(56.0)
+        .h(header_h)
         .px(18.0)
         .gap(10.0)
         .center_y()
@@ -339,6 +355,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         .child(crate::render_back_button(
             "snip-back",
             "Back to launcher",
+            scale,
             p,
             |s: &mut Launcher, tx| s.exit_snippets_mode(Some(tx)),
         ))
@@ -372,7 +389,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
             .px(18.0)
             .child(
                 text(msg)
-                    .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                    .font(TextStyle::new(13.0 * scale, 400.0).lh(19.0 * scale))
                     .color(p.text_muted)
                     .wrap(),
             )
@@ -396,7 +413,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         s.snippet_filtered.len(),
-                        SNIP_ROW_HEIGHT,
+                        row_h,
                         |s: &Launcher, i| {
                             let store = s.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
                             let idx = s.snippet_filtered[i];
@@ -410,7 +427,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
                                 store.items()[idx].clone()
                             };
                             let on = i == s.snippet_picked;
-                            render_snippet_row(item, i, on, &p_row)
+                            render_snippet_row(item, i, on, scale, &p_row)
                         },
                     )
                     .virtual_rows_version(s.snippet_filter_version),
@@ -421,11 +438,11 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         .w(290.0)
         .h_full()
         .min_h(0.0)
-        .child(crate::render_section_header(section_title, p))
+        .child(crate::render_section_header(section_title, scale, p))
         .child(list_body);
 
     let selected = s.selected_snippet();
-    let preview_pane = render_preview_pane(s, selected.as_ref(), p);
+    let preview_pane = render_preview_pane(s, selected.as_ref(), scale, p);
 
     let split_body = row()
         .key("snip-body")
@@ -441,6 +458,7 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         |s, tx| {
             crate::run_selected_snippet(s, tx, false);
         },
+        scale,
         p,
     );
 
@@ -453,32 +471,18 @@ fn render_browse(s: &Launcher, p: &Palette) -> El {
         .child(footer)
 }
 
-fn render_snippet_row(item: Snippet, row_index: usize, on: bool, p: &Palette) -> El {
+fn render_snippet_row(item: Snippet, row_index: usize, on: bool, scale: f32, p: &Palette) -> El {
     let item_id = item.id.clone();
+    let row_h = (SNIP_ROW_HEIGHT * scale).round();
+    let tile_size = (22.0 * scale).round();
 
     let tile_idx = item
         .title
         .bytes()
         .fold(0usize, |acc, b| acc.wrapping_add(usize::from(b)))
         % 6;
-    let tile_glyph = item
-        .title
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .unwrap_or('S')
-        .to_uppercase()
-        .to_string();
 
-    let tile = el()
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .fill(p.tile(tile_idx))
-        .center()
-        .child(
-            text(tile_glyph)
-                .font(TextStyle::new(11.0, 600.0))
-                .color(p.accent_text),
-        );
+    let tile = render_tile_glyph(Glyph::Code, tile_size, 6.0, p.tile(tile_idx), p.accent_text);
 
     let shortcut_hint = item
         .shortcut
@@ -494,7 +498,7 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, p: &Palette) ->
         .role("option")
         .label(item.title.clone())
         .w_full()
-        .h(SNIP_ROW_HEIGHT)
+        .h(row_h)
         .px(10.0)
         .radius(8.0)
         .gap(10.0)
@@ -516,7 +520,7 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, p: &Palette) ->
         .child(tile)
         .child(
             text(item.title)
-                .font(TextStyle::new(13.5, 500.0))
+                .font(TextStyle::new(13.5 * scale, 500.0))
                 .color(p.text)
                 .grow(1.0)
                 .min_w(0.0)
@@ -526,17 +530,21 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, p: &Palette) ->
     if !item.keyword.is_empty() {
         row_el = row_el.child(
             text(item.keyword)
-                .font(TextStyle::new(11.5, 400.0).family(MONO_FAMILY))
+                .font(TextStyle::new(11.5 * scale, 400.0).family(MONO_FAMILY))
                 .color(p.text_faint),
         );
     }
 
     if item.pinned {
-        row_el = row_el.child(text("●").font(TextStyle::new(9.0, 600.0)).color(p.accent));
+        row_el = row_el.child(
+            text("●")
+                .font(TextStyle::new(9.0 * scale, 600.0))
+                .color(p.accent),
+        );
     } else if let Some(hint) = shortcut_hint {
         row_el = row_el.child(
             text(hint)
-                .font(TextStyle::new(11.5, 500.0))
+                .font(TextStyle::new(11.5 * scale, 500.0))
                 .color(p.text_faint),
         );
     }
@@ -544,8 +552,10 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, p: &Palette) ->
     row_el
 }
 
-fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, p: &Palette) -> El {
-    let mono_body = TextStyle::new(12.5, 400.0).lh(18.5).family(MONO_FAMILY);
+fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, scale: f32, p: &Palette) -> El {
+    let mono_body = TextStyle::new(12.5 * scale, 400.0)
+        .lh(18.5 * scale)
+        .family(MONO_FAMILY);
 
     let container = col()
         .key("snip-preview")
@@ -557,7 +567,7 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, p: &Palette) -> El 
     let Some(item) = item else {
         return container.center().px(18.0).child(
             text("Select a snippet or press ⌘N to create one")
-                .font(TextStyle::new(13.0, 400.0))
+                .font(TextStyle::new(13.0 * scale, 400.0))
                 .color(p.text_muted),
         );
     };
@@ -591,7 +601,7 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, p: &Palette) -> El 
         })
         .child(
             text(item.title.clone())
-                .font(TextStyle::new(15.0, 600.0))
+                .font(TextStyle::new(15.0 * scale, 600.0))
                 .color(p.text)
                 .wrap(),
         )
@@ -613,7 +623,7 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, p: &Palette) -> El 
                 .border(1.0, p.border)
                 .child(
                     text("Resolved Preview")
-                        .font(TextStyle::new(12.0, 600.0))
+                        .font(TextStyle::new(12.0 * scale, 600.0))
                         .color(p.text_muted),
                 )
                 .child(
@@ -649,18 +659,36 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, p: &Palette) -> El 
         .gap(6.0)
         .child(
             text("Information")
-                .font(TextStyle::new(12.0, 600.0))
+                .font(TextStyle::new(12.0 * scale, 600.0))
                 .color(p.text_muted),
         )
-        .child(info_row_mono("Keyword", keyword_display.as_deref(), p))
+        .child(info_row_mono(
+            "Keyword",
+            keyword_display.as_deref(),
+            scale,
+            p,
+        ))
         .child(info_row(
             "Shortcut",
             shortcut_display.unwrap_or_else(|| "None".to_owned()),
             item.shortcut.as_deref().is_none_or(str::is_empty),
+            scale,
             p,
         ))
-        .child(info_row("Tags", tags_display, item.tags.is_empty(), p))
-        .child(info_row("Uses", item.use_count.to_string(), false, p));
+        .child(info_row(
+            "Tags",
+            tags_display,
+            item.tags.is_empty(),
+            scale,
+            p,
+        ))
+        .child(info_row(
+            "Uses",
+            item.use_count.to_string(),
+            false,
+            scale,
+            p,
+        ));
 
     container
         .child(body_col)
@@ -668,7 +696,7 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, p: &Palette) -> El 
         .child(info_block)
 }
 
-fn info_row(label: &'static str, value: String, muted: bool, p: &Palette) -> El {
+fn info_row(label: &'static str, value: String, muted: bool, scale: f32, p: &Palette) -> El {
     row()
         .w_full()
         .gap(12.0)
@@ -676,25 +704,28 @@ fn info_row(label: &'static str, value: String, muted: bool, p: &Palette) -> El 
         .justify_between()
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_faint),
         )
         .child(
             text(value)
-                .font(TextStyle::new(12.0, if muted { 400.0 } else { 500.0 }))
+                .font(TextStyle::new(
+                    12.0 * scale,
+                    if muted { 400.0 } else { 500.0 },
+                ))
                 .color(if muted { p.text_faint } else { p.text })
                 .truncate(),
         )
 }
 
-fn info_row_mono(label: &'static str, value: Option<&str>, p: &Palette) -> El {
+fn info_row_mono(label: &'static str, value: Option<&str>, scale: f32, p: &Palette) -> El {
     let val_el = match value {
         Some(v) => text(v.to_owned())
-            .font(TextStyle::new(12.0, 500.0).family(MONO_FAMILY))
+            .font(TextStyle::new(12.0 * scale, 500.0).family(MONO_FAMILY))
             .color(p.text)
             .truncate(),
         None => text("None")
-            .font(TextStyle::new(12.0, 400.0))
+            .font(TextStyle::new(12.0 * scale, 400.0))
             .color(p.text_faint),
     };
     row()
@@ -704,15 +735,17 @@ fn info_row_mono(label: &'static str, value: Option<&str>, p: &Palette) -> El {
         .justify_between()
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_faint),
         )
         .child(val_el)
 }
 
-fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
-    let sans_input = TextStyle::new(13.5, 400.0).lh(19.0);
-    let mono_input = TextStyle::new(12.5, 400.0).lh(18.5).family(MONO_FAMILY);
+fn render_editor(s: &Launcher, ed: &SnippetEditorState, scale: f32, p: &Palette) -> El {
+    let sans_input = TextStyle::new(13.5 * scale, 400.0).lh(19.0 * scale);
+    let mono_input = TextStyle::new(12.5 * scale, 400.0)
+        .lh(18.5 * scale)
+        .family(MONO_FAMILY);
     let title_label = if ed.editing_id.is_some() {
         "Edit Snippet"
     } else {
@@ -721,7 +754,7 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
 
     let header = row()
         .key("snip-edit-header")
-        .h(56.0)
+        .h((56.0 * scale).round())
         .px(18.0)
         .gap(10.0)
         .center_y()
@@ -729,17 +762,19 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
         .child(crate::render_back_button(
             "snip-edit-back",
             "Cancel edit",
+            scale,
             p,
             |s: &mut Launcher, tx| s.cancel_snippet_subview(Some(tx)),
         ))
         .child(
             text(title_label)
-                .font(TextStyle::new(16.0, 600.0))
+                .font(TextStyle::new(16.0 * scale, 600.0))
                 .color(p.text),
         );
 
     let title_box = labeled_input_box(
         "Title",
+        scale,
         p,
         ed.active_field == SnippetEditorField::Title,
         text_input(&ed.title, sans_input)
@@ -759,6 +794,7 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
 
     let keyword_box = labeled_input_box(
         "Keyword (auto-expand trigger)",
+        scale,
         p,
         ed.active_field == SnippetEditorField::Keyword,
         text_input(&ed.keyword, mono_input)
@@ -794,13 +830,14 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
         .gap(5.0)
         .child(
             text("Shortcut (optional)")
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(12.0 * scale, 500.0))
                 .color(p.text_muted),
         )
         .child(shortcut_recorder);
 
     let tags_box = labeled_input_box(
         "Tags (comma-separated)",
+        scale,
         p,
         ed.active_field == SnippetEditorField::Tags,
         text_input(&ed.tags, sans_input)
@@ -842,7 +879,7 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
         .line_home_end(true)
         .reveal_caret_on_focus(true)
         .w_full()
-        .min_h(104.0)
+        .min_h(96.0)
         .color(p.text)
         .placeholder(
             "Type snippet body… Supports {date}, {time}, {clipboard}, {cursor}, {argument name=\"topic\"}",
@@ -870,13 +907,13 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
                 .center_y()
                 .child(
                     text("Content")
-                        .font(TextStyle::new(12.0, 500.0))
+                        .font(TextStyle::new(12.0 * scale, 500.0))
                         .color(p.text_muted),
                 )
                 .child(spacer())
                 .child(
                     text("{date} · {time} · {clipboard} · {cursor} · {argument} · {link}")
-                        .font(TextStyle::new(11.0, 400.0).family(MONO_FAMILY))
+                        .font(TextStyle::new(11.0 * scale, 400.0).family(MONO_FAMILY))
                         .color(p.text_faint),
                 ),
         )
@@ -925,7 +962,7 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
                 .border(1.0, p.danger)
                 .child(
                     text(err.clone())
-                        .font(TextStyle::new(12.0, 500.0))
+                        .font(TextStyle::new(12.0 * scale, 500.0))
                         .color(p.danger)
                         .wrap(),
                 ),
@@ -935,19 +972,20 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
     let _ = s;
     let footer = row()
         .key("snip-edit-footer")
-        .h(40.0)
+        .h((40.0 * scale).round())
         .px(18.0)
         .gap(10.0)
         .center_y()
         .fill(p.surface)
-        .child(keycap_hint("Tab", "Next", p))
-        .child(keycap_pair_hint("⌘", "S", "Save", p))
-        .child(keycap_hint("Esc", "Cancel", p))
+        .child(keycap_hint("Tab", "Next", scale, p))
+        .child(keycap_pair_hint("⌘", "S", "Save", scale, p))
+        .child(keycap_hint("Esc", "Cancel", scale, p))
         .child(spacer())
         .child(footer_btn(
             "snip-edit-cancel-btn",
             "Cancel",
             false,
+            scale,
             p,
             |s, tx| s.cancel_snippet_subview(Some(tx)),
         ))
@@ -955,6 +993,7 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
             "snip-edit-save-btn",
             "Save Snippet",
             true,
+            scale,
             p,
             |s, tx| s.save_snippet_editor(tx),
         ));
@@ -969,13 +1008,15 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, p: &Palette) -> El {
         .child(footer)
 }
 
-fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, p: &Palette) -> El {
-    let sans_input = TextStyle::new(13.5, 400.0).lh(19.0);
-    let mono_body = TextStyle::new(12.5, 400.0).lh(18.5).family(MONO_FAMILY);
+fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, scale: f32, p: &Palette) -> El {
+    let sans_input = TextStyle::new(13.5 * scale, 400.0).lh(19.0 * scale);
+    let mono_body = TextStyle::new(12.5 * scale, 400.0)
+        .lh(18.5 * scale)
+        .family(MONO_FAMILY);
 
     let header = row()
         .key("snip-arg-header")
-        .h(56.0)
+        .h((56.0 * scale).round())
         .px(18.0)
         .gap(10.0)
         .center_y()
@@ -983,12 +1024,13 @@ fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, p: &Palette) -> El
         .child(crate::render_back_button(
             "snip-arg-back",
             "Back to snippets",
+            scale,
             p,
             |s: &mut Launcher, tx| s.cancel_snippet_subview(Some(tx)),
         ))
         .child(
             text(prompt.title.clone())
-                .font(TextStyle::new(16.0, 600.0))
+                .font(TextStyle::new(16.0 * scale, 600.0))
                 .color(p.text)
                 .truncate(),
         );
@@ -1003,12 +1045,12 @@ fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, p: &Palette) -> El
                 .gap(5.0)
                 .child(
                     text(spec.name.clone())
-                        .font(TextStyle::new(12.0, 500.0))
+                        .font(TextStyle::new(12.0 * scale, 500.0))
                         .color(p.text_muted),
                 )
                 .child(
                     el().w_full()
-                        .h(34.0)
+                        .h((34.0 * scale).round())
                         .px(10.0)
                         .center_y()
                         .radius(8.0)
@@ -1071,7 +1113,7 @@ fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, p: &Palette) -> El
                 .border(1.0, p.border)
                 .child(
                     text("Live Preview")
-                        .font(TextStyle::new(12.0, 600.0))
+                        .font(TextStyle::new(12.0 * scale, 600.0))
                         .color(p.text_muted),
                 )
                 .child(
@@ -1089,27 +1131,35 @@ fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, p: &Palette) -> El
     };
     let footer = row()
         .key("snip-arg-footer")
-        .h(40.0)
+        .h((40.0 * scale).round())
         .px(18.0)
         .gap(10.0)
         .center_y()
         .fill(p.surface)
-        .child(keycap_hint("Tab", "Next", p))
-        .child(keycap_hint("↵", "Run", p))
-        .child(keycap_hint("Esc", "Cancel", p))
+        .child(keycap_hint("Tab", "Next", scale, p))
+        .child(keycap_hint("↵", "Run", scale, p))
+        .child(keycap_hint("Esc", "Cancel", scale, p))
         .child(spacer())
         .child(footer_btn(
             "snip-arg-cancel",
             "Cancel",
             false,
+            scale,
             p,
             |s, tx| {
                 s.cancel_snippet_subview(Some(tx));
             },
         ))
-        .child(footer_btn("snip-arg-run", run_label, true, p, |s, tx| {
-            s.confirm_snippet_arg_prompt(tx);
-        }));
+        .child(footer_btn(
+            "snip-arg-run",
+            run_label,
+            true,
+            scale,
+            p,
+            |s, tx| {
+                s.confirm_snippet_arg_prompt(tx);
+            },
+        ));
 
     col()
         .w_full()
@@ -1191,17 +1241,17 @@ fn handle_arg_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -> b
     false
 }
 
-fn labeled_input_box(label: &str, p: &Palette, focused: bool, input: El) -> El {
+fn labeled_input_box(label: &str, scale: f32, p: &Palette, focused: bool, input: El) -> El {
     col()
         .gap(5.0)
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(12.0 * scale, 500.0))
                 .color(p.text_muted),
         )
         .child(
             el().w_full()
-                .h(32.0)
+                .h((32.0 * scale).round())
                 .px(10.0)
                 .center_y()
                 .radius(8.0)
@@ -1211,27 +1261,27 @@ fn labeled_input_box(label: &str, p: &Palette, focused: bool, input: El) -> El {
         )
 }
 
-fn keycap_hint(key: &str, label: &str, p: &Palette) -> El {
+fn keycap_hint(key: &str, label: &str, scale: f32, p: &Palette) -> El {
     row()
         .gap(5.0)
         .center_y()
-        .child(crate::render_keycap(key, p))
+        .child(crate::render_keycap(key, scale, p))
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_muted),
         )
 }
 
-fn keycap_pair_hint(k1: &str, k2: &str, label: &str, p: &Palette) -> El {
+fn keycap_pair_hint(k1: &str, k2: &str, label: &str, scale: f32, p: &Palette) -> El {
     row()
         .gap(4.0)
         .center_y()
-        .child(crate::render_keycap(k1, p))
-        .child(crate::render_keycap(k2, p))
+        .child(crate::render_keycap(k1, scale, p))
+        .child(crate::render_keycap(k2, scale, p))
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_muted),
         )
 }
@@ -1240,6 +1290,7 @@ fn footer_btn(
     key: &'static str,
     label: &str,
     primary: bool,
+    scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut Launcher, &mut Tx) + 'static,
 ) -> El {
@@ -1247,7 +1298,7 @@ fn footer_btn(
         .key(key)
         .role("button")
         .label(label)
-        .h(28.0)
+        .h((28.0 * scale).round())
         .px(12.0)
         .radius(6.0)
         .center_y()
@@ -1255,7 +1306,10 @@ fn footer_btn(
         .on_press_tx(on_press)
         .child(
             text(label)
-                .font(TextStyle::new(12.5, if primary { 600.0 } else { 500.0 }))
+                .font(TextStyle::new(
+                    12.5 * scale,
+                    if primary { 600.0 } else { 500.0 },
+                ))
                 .color(if primary { p.accent_text } else { p.text }),
         );
 

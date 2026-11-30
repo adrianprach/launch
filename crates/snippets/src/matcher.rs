@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use launch_core::SnippetExpandTrigger;
+
 use crate::Snippet;
 
 const MAX_BUFFER_CHARS: usize = 64;
@@ -93,13 +95,28 @@ impl KeywordEngine {
     }
 
     pub fn feed(&mut self, input: KeyInput, table: &KeywordTable) -> Option<ExpansionMatch> {
-        self.feed_at(input, table, Instant::now())
+        self.feed_with_trigger(
+            input,
+            table,
+            SnippetExpandTrigger::AfterDelimiter,
+            Instant::now(),
+        )
     }
 
     pub fn feed_at(
         &mut self,
         input: KeyInput,
         table: &KeywordTable,
+        now: Instant,
+    ) -> Option<ExpansionMatch> {
+        self.feed_with_trigger(input, table, SnippetExpandTrigger::AfterDelimiter, now)
+    }
+
+    pub fn feed_with_trigger(
+        &mut self,
+        input: KeyInput,
+        table: &KeywordTable,
+        trigger: SnippetExpandTrigger,
         now: Instant,
     ) -> Option<ExpansionMatch> {
         match input {
@@ -116,6 +133,25 @@ impl KeywordEngine {
                 {
                     self.buffer.drain(..byte_idx);
                 }
+                if trigger == SnippetExpandTrigger::AsTyped
+                    && !table.is_empty()
+                    && let Some(matched) = match_candidate(&self.buffer, table)
+                {
+                    self.buffer.clear();
+                    if let Some((prev_id, prev_at)) = &self.last_fired
+                        && prev_id == &matched.snippet_id
+                        && now.saturating_duration_since(*prev_at) < DEDUPE_WINDOW
+                    {
+                        return None;
+                    }
+                    self.last_fired = Some((matched.snippet_id.clone(), now));
+                    return Some(ExpansionMatch {
+                        snippet_id: matched.snippet_id.clone(),
+                        keyword: matched.keyword.clone(),
+                        content: matched.content.clone(),
+                        backspaces: matched.keyword_chars,
+                    });
+                }
                 None
             }
             KeyInput::Backspace => {
@@ -127,6 +163,10 @@ impl KeywordEngine {
                 None
             }
             KeyInput::Delimiter(_) => {
+                if trigger == SnippetExpandTrigger::AsTyped {
+                    self.buffer.clear();
+                    return None;
+                }
                 let candidate = self.buffer.clone();
                 self.buffer.clear();
                 if candidate.is_empty() || table.is_empty() {

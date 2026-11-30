@@ -1,38 +1,48 @@
 use launch_clipboard::{
     ClipboardFilter, ClipboardItem, ClipboardKind, format_bytes, format_relative_age,
 };
+use launch_core::ClipboardPrimaryAction;
 use rune::{
     Color, El, Family, GrowthSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text,
     text_input,
 };
 
 use crate::Launcher;
+use crate::icons::{Glyph, render_tile_glyph};
 use crate::theme::{MONO_FAMILY, Palette};
 
 const CLIP_ROW_HEIGHT: f32 = 40.0;
 const PREVIEW_TEXT_MAX_CHARS: usize = 4_000;
 
 pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> El {
-    let query_input = text_input(&s.clipboard_query, TextStyle::new(17.0, 400.0).lh(24.0))
-        .key("clip-query")
-        .label("Search clipboard history")
-        .single_line()
-        .grow(1.0)
-        .color(p.text)
-        .placeholder("Search copied text, links, images, files…", p.text_faint)
-        .on_edit(|s: &mut Launcher| &mut s.clipboard_query)
-        .on_input_change(|s: &mut Launcher, _| s.recompute_clipboard_filter())
-        .on_input_key(crate::handle_clipboard_key)
-        .on_submit(|s: &mut Launcher, tx| {
-            crate::copy_or_paste_clipboard_picked(s, tx, false);
-        });
+    let scale = s.prefs.text_scale.factor();
+    let header_h = (56.0 * scale).round();
+    let row_h = (CLIP_ROW_HEIGHT * scale).round();
+
+    let query_input = text_input(
+        &s.clipboard_query,
+        TextStyle::new(17.0 * scale, 400.0).lh(24.0 * scale),
+    )
+    .key("clip-query")
+    .label("Search clipboard history")
+    .single_line()
+    .grow(1.0)
+    .color(p.text)
+    .placeholder("Search copied text, links, images, files…", p.text_faint)
+    .on_edit(|s: &mut Launcher| &mut s.clipboard_query)
+    .on_input_change(|s: &mut Launcher, _| s.recompute_clipboard_filter())
+    .on_input_key(crate::handle_clipboard_key)
+    .on_submit(|s: &mut Launcher, tx| {
+        let paste = crate::clipboard_paste_on_enter(s, false);
+        crate::copy_or_paste_clipboard_picked(s, tx, paste);
+    });
 
     let active_filter_label = clipboard_filter_label(s.clipboard_filter);
     let filter_trigger = row()
         .key("clip-filter-dropdown")
         .role("button")
         .label(format!("Filter: {active_filter_label}"))
-        .h(28.0)
+        .h((28.0 * scale).round())
         .px(10.0)
         .gap(6.0)
         .radius(6.0)
@@ -52,18 +62,18 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         })
         .child(
             text(active_filter_label)
-                .font(TextStyle::new(12.5, 500.0))
+                .font(TextStyle::new(12.5 * scale, 500.0))
                 .color(p.text),
         )
         .child(
             text("▾")
-                .font(TextStyle::new(11.0, 500.0))
+                .font(TextStyle::new(11.0 * scale, 500.0))
                 .color(p.text_muted),
         );
 
     let header = row()
         .key("clip-header")
-        .h(56.0)
+        .h(header_h)
         .px(18.0)
         .gap(10.0)
         .center_y()
@@ -71,6 +81,7 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         .child(crate::render_back_button(
             "clip-back",
             "Back to launcher",
+            scale,
             p,
             |s: &mut Launcher, tx| s.exit_clipboard_mode(Some(tx)),
         ))
@@ -113,7 +124,7 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
             .px(18.0)
             .child(
                 text(empty_msg)
-                    .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                    .font(TextStyle::new(13.0 * scale, 400.0).lh(19.0 * scale))
                     .color(p.text_muted)
                     .wrap(),
             )
@@ -137,7 +148,7 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         s.clipboard_filtered.len(),
-                        CLIP_ROW_HEIGHT,
+                        row_h,
                         |s: &Launcher, i| {
                             let store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
                             let idx = s.clipboard_filtered[i];
@@ -151,7 +162,7 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
                                 store.items()[idx].clone()
                             };
                             let on = i == s.clipboard_picked;
-                            render_clip_row(item, i, on, &p_row)
+                            render_clip_row(item, i, on, scale, &p_row)
                         },
                     )
                     .virtual_rows_version(s.clipboard_filter_version),
@@ -162,11 +173,11 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         .w(290.0)
         .h_full()
         .min_h(0.0)
-        .child(crate::render_section_header(section_title, p))
+        .child(crate::render_section_header(section_title, scale, p))
         .child(list_body);
 
     let selected_item = s.selected_clipboard_item();
-    let preview_pane = render_preview_pane(s, selected_item.as_ref(), now_secs, p);
+    let preview_pane = render_preview_pane(s, selected_item.as_ref(), now_secs, scale, p);
 
     let split_body = row()
         .key("clip-body")
@@ -182,12 +193,19 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         format!("Clipboard Paused · {total_count} items")
     };
 
+    let primary_label = match s.prefs.clipboard_primary {
+        ClipboardPrimaryAction::Paste => "Paste to Active App",
+        ClipboardPrimaryAction::Copy => "Copy to Clipboard",
+    };
+
     let footer = crate::render_action_bar(
         context,
-        "Copy to Clipboard",
+        primary_label,
         |s, tx| {
-            crate::copy_or_paste_clipboard_picked(s, tx, false);
+            let paste = crate::clipboard_paste_on_enter(s, false);
+            crate::copy_or_paste_clipboard_picked(s, tx, paste);
         },
+        scale,
         p,
     );
 
@@ -205,7 +223,7 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         .child(footer);
 
     if s.clipboard_filter_open {
-        panel = panel.child(render_filter_popover(s.clipboard_filter, p));
+        panel = panel.child(render_filter_popover(s.clipboard_filter, scale, p));
     }
 
     panel
@@ -222,12 +240,13 @@ fn clipboard_filter_label(filter: ClipboardFilter) -> &'static str {
     }
 }
 
-fn render_filter_popover(current: ClipboardFilter, p: &Palette) -> El {
+fn render_filter_popover(current: ClipboardFilter, scale: f32, p: &Palette) -> El {
     let shadow_color = Color::BLACK.alpha(if p.dark { 0.45 } else { 0.16 });
+    let top_pin = (56.0 * scale).round() - 4.0;
     let mut popover = col()
         .key("clip-filter-popover")
         .w(168.0)
-        .pin(None, Some(52.0), Some(18.0), None)
+        .pin(None, Some(top_pin), Some(18.0), None)
         .paint_order(90)
         .radius(8.0)
         .padding(4.0)
@@ -247,7 +266,7 @@ fn render_filter_popover(current: ClipboardFilter, p: &Palette) -> El {
             .role("option")
             .label(label)
             .w_full()
-            .h(30.0)
+            .h((30.0 * scale).round())
             .px(10.0)
             .radius(6.0)
             .center_y()
@@ -260,12 +279,19 @@ fn render_filter_popover(current: ClipboardFilter, p: &Palette) -> El {
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(13.0, if active { 500.0 } else { 400.0 }))
+                    .font(TextStyle::new(
+                        13.0 * scale,
+                        if active { 500.0 } else { 400.0 },
+                    ))
                     .color(p.text),
             );
 
         if active {
-            option = option.child(text("✓").font(TextStyle::new(12.5, 600.0)).color(p.accent));
+            option = option.child(
+                text("✓")
+                    .font(TextStyle::new(12.5 * scale, 600.0))
+                    .color(p.accent),
+            );
         }
 
         popover = popover.child(option);
@@ -274,32 +300,25 @@ fn render_filter_popover(current: ClipboardFilter, p: &Palette) -> El {
     popover
 }
 
-fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, p: &Palette) -> El {
+fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, scale: f32, p: &Palette) -> El {
     let item_id = item.id.clone();
-    let (tile_idx, kind_glyph) = match item.kind {
-        ClipboardKind::Text => (0, "T"),
-        ClipboardKind::Link => (2, "L"),
-        ClipboardKind::Image => (4, "I"),
-        ClipboardKind::File => (1, "F"),
+    let row_h = (CLIP_ROW_HEIGHT * scale).round();
+    let tile_size = (22.0 * scale).round();
+    let (tile_idx, glyph) = match item.kind {
+        ClipboardKind::Text => (0, Glyph::TextLines),
+        ClipboardKind::Link => (2, Glyph::Link),
+        ClipboardKind::Image => (4, Glyph::Image),
+        ClipboardKind::File => (1, Glyph::Document),
     };
 
-    let tile = el()
-        .size(22.0, 22.0)
-        .radius(6.0)
-        .fill(p.tile(tile_idx))
-        .center()
-        .child(
-            text(kind_glyph)
-                .font(TextStyle::new(11.0, 600.0))
-                .color(p.accent_text),
-        );
+    let tile = render_tile_glyph(glyph, tile_size, 6.0, p.tile(tile_idx), p.accent_text);
 
     let mut row_el = row()
         .key(item.id.as_str())
         .role("option")
         .label(item.preview.clone())
         .w_full()
-        .h(CLIP_ROW_HEIGHT)
+        .h(row_h)
         .px(10.0)
         .radius(8.0)
         .gap(10.0)
@@ -315,13 +334,14 @@ fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, p: &Palette)
             };
             if let Some(pos) = target_pos {
                 s.clipboard_picked = pos;
-                crate::copy_or_paste_clipboard_picked(s, tx, false);
+                let paste = crate::clipboard_paste_on_enter(s, false);
+                crate::copy_or_paste_clipboard_picked(s, tx, paste);
             }
         })
         .child(tile)
         .child(
             text(item.preview)
-                .font(TextStyle::new(13.5, 500.0))
+                .font(TextStyle::new(13.5 * scale, 500.0))
                 .color(p.text)
                 .grow(1.0)
                 .min_w(0.0)
@@ -329,11 +349,15 @@ fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, p: &Palette)
         );
 
     if item.pinned {
-        row_el = row_el.child(text("●").font(TextStyle::new(9.0, 600.0)).color(p.accent));
+        row_el = row_el.child(
+            text("●")
+                .font(TextStyle::new(9.0 * scale, 600.0))
+                .color(p.accent),
+        );
     } else if row_index < 9 {
         row_el = row_el.child(
             text(format!("⌘{}", row_index + 1))
-                .font(TextStyle::new(11.0, 500.0))
+                .font(TextStyle::new(11.0 * scale, 500.0))
                 .color(p.text_faint),
         );
     }
@@ -345,6 +369,7 @@ fn render_preview_pane(
     s: &Launcher,
     item: Option<&ClipboardItem>,
     now_secs: i64,
+    scale: f32,
     p: &Palette,
 ) -> El {
     let container = col()
@@ -357,13 +382,17 @@ fn render_preview_pane(
     let Some(item) = item else {
         return container.center().px(18.0).child(
             text("Select a clipboard item to preview")
-                .font(TextStyle::new(13.0, 400.0))
+                .font(TextStyle::new(13.0 * scale, 400.0))
                 .color(p.text_muted),
         );
     };
 
-    let mono_body = TextStyle::new(12.5, 400.0).lh(19.0).family(MONO_FAMILY);
-    let prose_body = TextStyle::new(13.5, 400.0).lh(20.0).family(Family::Sans);
+    let mono_body = TextStyle::new(12.5 * scale, 400.0)
+        .lh(19.0 * scale)
+        .family(MONO_FAMILY);
+    let prose_body = TextStyle::new(13.5 * scale, 400.0)
+        .lh(20.0 * scale)
+        .family(Family::Sans);
 
     let preview_area = match item.kind {
         ClipboardKind::Image => {
@@ -399,7 +428,7 @@ fn render_preview_pane(
                     .center()
                     .child(
                         text(item.preview.clone())
-                            .font(TextStyle::new(13.0, 400.0))
+                            .font(TextStyle::new(13.0 * scale, 400.0))
                             .color(p.text_muted),
                     )
             }
@@ -493,13 +522,13 @@ fn render_preview_pane(
         .gap(6.0)
         .child(
             text("Information")
-                .font(TextStyle::new(12.0, 600.0))
+                .font(TextStyle::new(12.0 * scale, 600.0))
                 .color(p.text_muted),
         )
-        .child(info_row("Application", source_name, p))
-        .child(info_row("Content type", content_type.to_owned(), p))
-        .child(info_row(metric_label, metric_value, p))
-        .child(info_row("Copied", copied_age, p));
+        .child(info_row("Application", source_name, scale, p))
+        .child(info_row("Content type", content_type.to_owned(), scale, p))
+        .child(info_row(metric_label, metric_value, scale, p))
+        .child(info_row("Copied", copied_age, scale, p));
 
     container
         .child(preview_area)
@@ -507,7 +536,7 @@ fn render_preview_pane(
         .child(info_block)
 }
 
-fn info_row(label: &'static str, value: String, p: &Palette) -> El {
+fn info_row(label: &'static str, value: String, scale: f32, p: &Palette) -> El {
     row()
         .w_full()
         .gap(12.0)
@@ -515,12 +544,12 @@ fn info_row(label: &'static str, value: String, p: &Palette) -> El {
         .justify_between()
         .child(
             text(label)
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_faint),
         )
         .child(
             text(value)
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(12.0 * scale, 500.0))
                 .color(p.text)
                 .truncate(),
         )

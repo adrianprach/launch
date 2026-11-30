@@ -16,9 +16,15 @@ launch-core = { workspace = true }
 launch-search = { workspace = true }
 launch-clipboard = { workspace = true }
 launch-snippets = { workspace = true }
+launch-notes = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
 rune = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-app-kit = { workspace = true }
 
 [lints]
 workspace = true

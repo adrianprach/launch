@@ -233,6 +233,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use jiff::ZonedDateTime;
+    use launch_core::SnippetExpandTrigger;
     use nucleo_matcher::{Config, Matcher};
 
     use super::*;
@@ -511,6 +512,163 @@ mod tests {
     }
 
     #[test]
+    fn keyword_engine_as_typed_expands_immediately_without_delimiter() {
+        let snippets = vec![Snippet {
+            id: "s1".to_owned(),
+            title: "Email".to_owned(),
+            keyword: ";email".to_owned(),
+            content: "alex@launch.dev".to_owned(),
+            shortcut: None,
+            tags: vec![],
+            pinned: false,
+            use_count: 0,
+            created_at_secs: 100,
+            updated_at_secs: 100,
+        }];
+        let table = KeywordTable::build_from_snippets(&snippets);
+        let mut engine = KeywordEngine::new();
+        let t0 = Instant::now();
+
+        // Typing ";email" fires immediately on the final 'l' with backspaces == 6 (no delimiter).
+        for ch in ";emai".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t0
+                    )
+                    .is_none()
+            );
+        }
+        let hit = engine
+            .feed_with_trigger(
+                KeyInput::Char('l'),
+                &table,
+                SnippetExpandTrigger::AsTyped,
+                t0,
+            )
+            .expect("expected immediate AsTyped expansion");
+        assert_eq!(hit.snippet_id, "s1");
+        assert_eq!(hit.keyword, ";email");
+        assert_eq!(hit.backspaces, ";email".chars().count());
+
+        // Within 400ms dedupe window -> suppressed.
+        let t_dedupe = t0 + Duration::from_millis(150);
+        for ch in ";email".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t_dedupe
+                    )
+                    .is_none()
+            );
+        }
+
+        // After 400ms dedupe window, wrapped "(;email" triggers immediately on 'l'.
+        let t_later = t0 + Duration::from_millis(500);
+        for ch in "(;emai".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t_later
+                    )
+                    .is_none()
+            );
+        }
+        let wrapped_hit = engine
+            .feed_with_trigger(
+                KeyInput::Char('l'),
+                &table,
+                SnippetExpandTrigger::AsTyped,
+                t_later,
+            )
+            .expect("expected wrapped AsTyped expansion");
+        assert_eq!(wrapped_hit.snippet_id, "s1");
+        assert_eq!(wrapped_hit.backspaces, ";email".chars().count());
+
+        // Whitespace resets the buffer.
+        let t_ws = t_later + Duration::from_millis(500);
+        for ch in ";ema".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t_ws
+                    )
+                    .is_none()
+            );
+        }
+        assert!(
+            engine
+                .feed_with_trigger(
+                    KeyInput::Char(' '),
+                    &table,
+                    SnippetExpandTrigger::AsTyped,
+                    t_ws
+                )
+                .is_none()
+        );
+        for ch in "il".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t_ws
+                    )
+                    .is_none()
+            );
+        }
+
+        // Delimiter resets the buffer and never triggers expansion in AsTyped mode.
+        for ch in ";ema".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t_ws
+                    )
+                    .is_none()
+            );
+        }
+        assert!(
+            engine
+                .feed_with_trigger(
+                    KeyInput::Delimiter(DelimiterKind::Space),
+                    &table,
+                    SnippetExpandTrigger::AsTyped,
+                    t_ws
+                )
+                .is_none()
+        );
+        for ch in "il".chars() {
+            assert!(
+                engine
+                    .feed_with_trigger(
+                        KeyInput::Char(ch),
+                        &table,
+                        SnippetExpandTrigger::AsTyped,
+                        t_ws
+                    )
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn expander_does_not_start_when_zero_snippets_have_keywords() {
         let mut expander = KeywordExpander::new();
         let no_kw = vec![Snippet {
@@ -525,7 +683,13 @@ mod tests {
             created_at_secs: 100,
             updated_at_secs: 100,
         }];
-        expander.sync(&no_kw, true, Arc::new(|_| {}));
+        expander.sync(
+            &no_kw,
+            true,
+            SnippetExpandTrigger::AfterDelimiter,
+            true,
+            Arc::new(|_| {}),
+        );
         assert!(!expander.is_running());
         assert_eq!(expander.status(), ExpansionStatus::IdleNoKeywords);
     }

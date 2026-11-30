@@ -1,6 +1,9 @@
 pub mod theme_file;
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ItemId(pub String);
@@ -34,11 +37,13 @@ impl ThemeRef {
     pub const ADVENTURE: &'static str = "Adventure";
     pub const GRAPHITE: &'static str = "Graphite";
     pub const LIGHT: &'static str = "Light";
-    pub const BUNDLED: [&'static str; 4] = [
+    pub const NIGHT_CITY: &'static str = "NightCity";
+    pub const BUNDLED: [&'static str; 5] = [
         Self::TOKYO_NIGHT,
         Self::ADVENTURE,
         Self::GRAPHITE,
         Self::LIGHT,
+        Self::NIGHT_CITY,
     ];
 
     pub fn new(name: impl Into<String>) -> Self {
@@ -61,15 +66,19 @@ impl ThemeRef {
         Self(Self::LIGHT.to_owned())
     }
 
+    pub fn night_city() -> Self {
+        Self(Self::NIGHT_CITY.to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
     pub fn display_name(&self) -> &str {
-        if self.0 == Self::TOKYO_NIGHT {
-            "Tokyo Night"
-        } else {
-            self.0.as_str()
+        match self.0.as_str() {
+            Self::TOKYO_NIGHT => "Tokyo Night",
+            Self::NIGHT_CITY => "Night City",
+            other => other,
         }
     }
 
@@ -88,6 +97,7 @@ impl ThemeRef {
             "tokyonight" | "tokyo night" | "tokyo-night" => Some((Self::tokyo_night(), false)),
             "adventure" => Some((Self::adventure(), false)),
             "light" => Some((Self::light(), false)),
+            "nightcity" | "night city" | "night-city" => Some((Self::night_city(), false)),
             _ => Some((Self(trimmed.to_owned()), false)),
         }
     }
@@ -131,10 +141,14 @@ pub enum Action {
     RevealInFinder(PathBuf),
     OpenSettings,
     SetTheme(ThemeRef),
+    CycleTheme,
     OpenClipboardHistory,
     OpenSnippets,
     CreateSnippet,
     RunSnippet(String),
+    OpenNotes,
+    CreateNote,
+    SearchNotes,
 }
 
 static CLIPBOARD_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
@@ -185,7 +199,32 @@ pub enum AnswerKind {
     CalendarMonth,
 }
 
-/// Compact 7-column Mon–Sun month preview attached to date/calendar answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeekStart {
+    #[default]
+    Monday,
+    Sunday,
+}
+
+impl WeekStart {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            WeekStart::Monday => "monday",
+            WeekStart::Sunday => "sunday",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "monday" | "mon" => Some(WeekStart::Monday),
+            "sunday" | "sun" => Some(WeekStart::Sunday),
+            _ => None,
+        }
+    }
+}
+
+/// Compact 7-column month preview attached to date/calendar answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalendarPreview {
     pub year: i16,
@@ -193,11 +232,21 @@ pub struct CalendarPreview {
     pub month_label: String,
     /// Weekday offset of day 1 of `month`, where Monday = 0 .. Sunday = 6.
     pub first_weekday_mon0: u8,
+    pub week_start: WeekStart,
     pub days_in_month: u8,
     pub today_day: Option<u8>,
     pub highlight_start: Option<u8>,
     pub highlight_end: Option<u8>,
     pub week_numbers: Vec<i8>,
+}
+
+impl CalendarPreview {
+    pub fn first_weekday_col0(&self) -> u8 {
+        match self.week_start {
+            WeekStart::Monday => self.first_weekday_mon0,
+            WeekStart::Sunday => (self.first_weekday_mon0 + 1) % 7,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +266,268 @@ pub trait SyncSearchProvider: Send + Sync {
     fn search(&self, query: &str) -> Vec<SearchItem>;
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextScale {
+    #[default]
+    Default,
+    Large,
+}
+
+impl TextScale {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            TextScale::Default => "default",
+            TextScale::Large => "large",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(TextScale::Default),
+            "large" => Some(TextScale::Large),
+            _ => None,
+        }
+    }
+
+    pub const fn factor(self) -> f32 {
+        match self {
+            TextScale::Default => 1.0,
+            TextScale::Large => 1.15,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    #[default]
+    Default,
+    Compact,
+}
+
+impl WindowMode {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            WindowMode::Default => "default",
+            WindowMode::Compact => "compact",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(WindowMode::Default),
+            "compact" => Some(WindowMode::Compact),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPosition {
+    #[default]
+    Cursor,
+    Center,
+    Top,
+}
+
+impl WindowPosition {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            WindowPosition::Cursor => "cursor",
+            WindowPosition::Center => "center",
+            WindowPosition::Top => "top",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cursor" => Some(WindowPosition::Cursor),
+            "center" => Some(WindowPosition::Center),
+            "top" => Some(WindowPosition::Top),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavStyle {
+    #[default]
+    Arrows,
+    Vim,
+}
+
+impl NavStyle {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            NavStyle::Arrows => "arrows",
+            NavStyle::Vim => "vim",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "arrows" => Some(NavStyle::Arrows),
+            "vim" => Some(NavStyle::Vim),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardPrimaryAction {
+    #[default]
+    Copy,
+    Paste,
+}
+
+impl ClipboardPrimaryAction {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            ClipboardPrimaryAction::Copy => "copy",
+            ClipboardPrimaryAction::Paste => "paste",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "copy" => Some(ClipboardPrimaryAction::Copy),
+            "paste" => Some(ClipboardPrimaryAction::Paste),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnippetExpandTrigger {
+    AsTyped,
+    #[default]
+    AfterDelimiter,
+}
+
+impl SnippetExpandTrigger {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            SnippetExpandTrigger::AsTyped => "as_typed",
+            SnippetExpandTrigger::AfterDelimiter => "after_delimiter",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "as_typed" => Some(SnippetExpandTrigger::AsTyped),
+            "after_delimiter" => Some(SnippetExpandTrigger::AfterDelimiter),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSensitivity {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl SearchSensitivity {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            SearchSensitivity::Low => "low",
+            SearchSensitivity::Medium => "medium",
+            SearchSensitivity::High => "high",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(SearchSensitivity::Low),
+            "medium" => Some(SearchSensitivity::Medium),
+            "high" => Some(SearchSensitivity::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeFormat {
+    #[default]
+    H24,
+    H12,
+}
+
+impl TimeFormat {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            TimeFormat::H24 => "h24",
+            TimeFormat::H12 => "h12",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "h24" | "24h" => Some(TimeFormat::H24),
+            "h12" | "12h" => Some(TimeFormat::H12),
+            _ => None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CommandPref {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub hotkey: String,
+}
+
+impl Default for CommandPref {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            alias: String::new(),
+            hotkey: String::new(),
+        }
+    }
+}
+
+pub fn default_clipboard_blacklist() -> Vec<String> {
+    vec![
+        "com.apple.keychainaccess".to_owned(),
+        "com.apple.Passwords".to_owned(),
+    ]
+}
+
+pub fn default_app_search_paths() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/Applications/Utilities"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+        PathBuf::from("/System/Library/CoreServices/Applications"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed).join("Applications"));
+        }
+    }
+    paths
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserPrefs {
     pub theme: ThemeRef,
@@ -232,6 +543,36 @@ pub struct UserPrefs {
     pub clipboard_shortcut: String,
     pub snippets_shortcut: String,
     pub snippets_expansion_enabled: bool,
+    // General
+    pub show_menu_bar: bool,
+    pub text_scale: TextScale,
+    pub window_mode: WindowMode,
+    pub window_position: WindowPosition,
+    pub pop_to_root_secs: u32,
+    pub nav_style: NavStyle,
+    // Clipboard
+    pub clipboard_primary: ClipboardPrimaryAction,
+    pub clipboard_bump_on_use: bool,
+    pub clipboard_skip_concealed: bool,
+    pub clipboard_blacklist: Vec<String>,
+    // Snippets
+    pub snippets_expand_trigger: SnippetExpandTrigger,
+    pub snippets_restore_clipboard: bool,
+    // Commands
+    pub commands: BTreeMap<String, CommandPref>,
+    pub app_search_paths: Vec<PathBuf>,
+    // Advanced
+    pub search_sensitivity: SearchSensitivity,
+    pub show_suggestions: bool,
+    pub answer_cards: bool,
+    pub week_start: WeekStart,
+    pub time_format: TimeFormat,
+}
+
+impl UserPrefs {
+    pub fn command_pref(&self, id: &str) -> CommandPref {
+        self.commands.get(id).cloned().unwrap_or_default()
+    }
 }
 
 impl Default for UserPrefs {
@@ -250,31 +591,68 @@ impl Default for UserPrefs {
             clipboard_shortcut: "alt+shift+v".to_owned(),
             snippets_shortcut: "alt+shift+s".to_owned(),
             snippets_expansion_enabled: true,
+            show_menu_bar: true,
+            text_scale: TextScale::Default,
+            window_mode: WindowMode::Default,
+            window_position: WindowPosition::Cursor,
+            pop_to_root_secs: 60,
+            nav_style: NavStyle::Arrows,
+            clipboard_primary: ClipboardPrimaryAction::Copy,
+            clipboard_bump_on_use: true,
+            clipboard_skip_concealed: true,
+            clipboard_blacklist: default_clipboard_blacklist(),
+            snippets_expand_trigger: SnippetExpandTrigger::AfterDelimiter,
+            snippets_restore_clipboard: true,
+            commands: BTreeMap::new(),
+            app_search_paths: default_app_search_paths(),
+            search_sensitivity: SearchSensitivity::Medium,
+            show_suggestions: true,
+            answer_cards: true,
+            week_start: WeekStart::Monday,
+            time_format: TimeFormat::H24,
         }
     }
 }
 
-fn parse_bool_scalar(v: String) -> Option<bool> {
-    match v.as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+fn json_str<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(serde_json::Value::as_str)
 }
 
-fn escape_json_str(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
+fn json_bool(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<bool> {
+    obj.get(key).and_then(serde_json::Value::as_bool)
+}
+
+fn json_u64(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<u64> {
+    obj.get(key).and_then(serde_json::Value::as_u64)
+}
+
+fn json_string_vec(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Vec<String>> {
+    let arr = obj.get(key)?.as_array()?;
+    arr.iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+}
+
+fn json_commands_map(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<BTreeMap<String, CommandPref>> {
+    let map = obj.get(key)?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (id, value) in map {
+        if let Some(entry) = value.as_object() {
+            let pref = CommandPref {
+                enabled: json_bool(entry, "enabled").unwrap_or(true),
+                alias: json_str(entry, "alias").unwrap_or_default().to_owned(),
+                hotkey: json_str(entry, "hotkey").unwrap_or_default().to_owned(),
+            };
+            out.insert(id.clone(), pref);
         }
     }
-    out
+    Some(out)
 }
 
 /// Loads persisted user preferences from `<dir>/settings.json`, falling back to defaults if
@@ -285,51 +663,110 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return defaults;
     };
-    let (theme, legacy_system) = extract_json_string_field(&raw, "theme")
-        .and_then(|v| ThemeRef::from_id_or_legacy(&v))
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return defaults;
+    };
+    let Some(obj) = value.as_object() else {
+        return defaults;
+    };
+
+    let (theme, legacy_system) = json_str(obj, "theme")
+        .and_then(ThemeRef::from_id_or_legacy)
         .unwrap_or((defaults.theme, false));
-    let theme_source = extract_json_string_field(&raw, "theme_source")
-        .and_then(|v| ThemeSource::from_id(&v))
+    let theme_source = json_str(obj, "theme_source")
+        .and_then(ThemeSource::from_id)
         .unwrap_or(defaults.theme_source);
-    let match_system_appearance = extract_json_scalar_field(&raw, "match_system_appearance")
-        .and_then(parse_bool_scalar)
-        .unwrap_or(if legacy_system {
+    let match_system_appearance =
+        json_bool(obj, "match_system_appearance").unwrap_or(if legacy_system {
             true
         } else {
             defaults.match_system_appearance
         });
-    let theme_dark = extract_json_string_field(&raw, "theme_dark")
-        .and_then(|v| ThemeRef::from_id_or_legacy(&v))
+    let theme_dark = json_str(obj, "theme_dark")
+        .and_then(ThemeRef::from_id_or_legacy)
         .map(|(t, is_sys)| if is_sys { ThemeRef::tokyo_night() } else { t })
         .unwrap_or(defaults.theme_dark);
-    let theme_light = extract_json_string_field(&raw, "theme_light")
-        .and_then(|v| ThemeRef::from_id_or_legacy(&v))
+    let theme_light = json_str(obj, "theme_light")
+        .and_then(ThemeRef::from_id_or_legacy)
         .map(|(t, is_sys)| if is_sys { ThemeRef::light() } else { t })
         .unwrap_or(defaults.theme_light);
-    let accent_slot = extract_json_scalar_field(&raw, "accent_slot")
-        .and_then(|v| v.parse::<u8>().ok())
+    let accent_slot = json_u64(obj, "accent_slot")
+        .and_then(|v| u8::try_from(v).ok())
         .map(|slot| slot.clamp(1, 6))
         .unwrap_or(defaults.accent_slot);
-    let clipboard_enabled = extract_json_scalar_field(&raw, "clipboard_enabled")
-        .and_then(parse_bool_scalar)
-        .unwrap_or(defaults.clipboard_enabled);
-    let clipboard_max_items = extract_json_scalar_field(&raw, "clipboard_max_items")
-        .and_then(|v| v.parse::<usize>().ok())
+    let clipboard_enabled =
+        json_bool(obj, "clipboard_enabled").unwrap_or(defaults.clipboard_enabled);
+    let clipboard_max_items = json_u64(obj, "clipboard_max_items")
+        .and_then(|v| usize::try_from(v).ok())
         .map(|n| n.clamp(50, 500))
         .unwrap_or(defaults.clipboard_max_items);
-    let clipboard_retention_days = extract_json_scalar_field(&raw, "clipboard_retention_days")
-        .and_then(|v| v.parse::<u32>().ok())
+    let clipboard_retention_days = json_u64(obj, "clipboard_retention_days")
+        .and_then(|v| u32::try_from(v).ok())
         .map(|d| d.min(3_650))
         .unwrap_or(defaults.clipboard_retention_days);
-    let launcher_shortcut =
-        extract_json_string_field(&raw, "launcher_shortcut").unwrap_or(defaults.launcher_shortcut);
-    let clipboard_shortcut = extract_json_string_field(&raw, "clipboard_shortcut")
+    let launcher_shortcut = json_str(obj, "launcher_shortcut")
+        .map(str::to_owned)
+        .unwrap_or(defaults.launcher_shortcut);
+    let clipboard_shortcut = json_str(obj, "clipboard_shortcut")
+        .map(str::to_owned)
         .unwrap_or(defaults.clipboard_shortcut);
-    let snippets_shortcut =
-        extract_json_string_field(&raw, "snippets_shortcut").unwrap_or(defaults.snippets_shortcut);
-    let snippets_expansion_enabled = extract_json_scalar_field(&raw, "snippets_expansion_enabled")
-        .and_then(parse_bool_scalar)
-        .unwrap_or(defaults.snippets_expansion_enabled);
+    let snippets_shortcut = json_str(obj, "snippets_shortcut")
+        .map(str::to_owned)
+        .unwrap_or(defaults.snippets_shortcut);
+    let snippets_expansion_enabled =
+        json_bool(obj, "snippets_expansion_enabled").unwrap_or(defaults.snippets_expansion_enabled);
+
+    let show_menu_bar = json_bool(obj, "show_menu_bar").unwrap_or(defaults.show_menu_bar);
+    let text_scale = json_str(obj, "text_scale")
+        .and_then(TextScale::from_id)
+        .unwrap_or(defaults.text_scale);
+    let window_mode = json_str(obj, "window_mode")
+        .and_then(WindowMode::from_id)
+        .unwrap_or(defaults.window_mode);
+    let window_position = json_str(obj, "window_position")
+        .and_then(WindowPosition::from_id)
+        .unwrap_or(defaults.window_position);
+    let pop_to_root_secs = json_u64(obj, "pop_to_root_secs")
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|s| s.min(86_400))
+        .unwrap_or(defaults.pop_to_root_secs);
+    let nav_style = json_str(obj, "nav_style")
+        .and_then(NavStyle::from_id)
+        .unwrap_or(defaults.nav_style);
+
+    let clipboard_primary = json_str(obj, "clipboard_primary")
+        .and_then(ClipboardPrimaryAction::from_id)
+        .unwrap_or(defaults.clipboard_primary);
+    let clipboard_bump_on_use =
+        json_bool(obj, "clipboard_bump_on_use").unwrap_or(defaults.clipboard_bump_on_use);
+    let clipboard_skip_concealed =
+        json_bool(obj, "clipboard_skip_concealed").unwrap_or(defaults.clipboard_skip_concealed);
+    let clipboard_blacklist =
+        json_string_vec(obj, "clipboard_blacklist").unwrap_or(defaults.clipboard_blacklist);
+
+    let snippets_expand_trigger = json_str(obj, "snippets_expand_trigger")
+        .and_then(SnippetExpandTrigger::from_id)
+        .unwrap_or(defaults.snippets_expand_trigger);
+    let snippets_restore_clipboard =
+        json_bool(obj, "snippets_restore_clipboard").unwrap_or(defaults.snippets_restore_clipboard);
+
+    let commands = json_commands_map(obj, "commands").unwrap_or(defaults.commands);
+    let app_search_paths = json_string_vec(obj, "app_search_paths")
+        .map(|v| v.into_iter().map(PathBuf::from).collect())
+        .unwrap_or(defaults.app_search_paths);
+
+    let search_sensitivity = json_str(obj, "search_sensitivity")
+        .and_then(SearchSensitivity::from_id)
+        .unwrap_or(defaults.search_sensitivity);
+    let show_suggestions = json_bool(obj, "show_suggestions").unwrap_or(defaults.show_suggestions);
+    let answer_cards = json_bool(obj, "answer_cards").unwrap_or(defaults.answer_cards);
+    let week_start = json_str(obj, "week_start")
+        .and_then(WeekStart::from_id)
+        .unwrap_or(defaults.week_start);
+    let time_format = json_str(obj, "time_format")
+        .and_then(TimeFormat::from_id)
+        .unwrap_or(defaults.time_format);
+
     UserPrefs {
         theme,
         theme_source,
@@ -344,7 +781,63 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         clipboard_shortcut,
         snippets_shortcut,
         snippets_expansion_enabled,
+        show_menu_bar,
+        text_scale,
+        window_mode,
+        window_position,
+        pop_to_root_secs,
+        nav_style,
+        clipboard_primary,
+        clipboard_bump_on_use,
+        clipboard_skip_concealed,
+        clipboard_blacklist,
+        snippets_expand_trigger,
+        snippets_restore_clipboard,
+        commands,
+        app_search_paths,
+        search_sensitivity,
+        show_suggestions,
+        answer_cards,
+        week_start,
+        time_format,
     }
+}
+
+#[derive(Serialize)]
+struct SettingsFile<'a> {
+    schema_version: u32,
+    theme: &'a str,
+    theme_source: &'a str,
+    match_system_appearance: bool,
+    theme_dark: &'a str,
+    theme_light: &'a str,
+    accent_slot: u8,
+    clipboard_enabled: bool,
+    clipboard_max_items: usize,
+    clipboard_retention_days: u32,
+    launcher_shortcut: &'a str,
+    clipboard_shortcut: &'a str,
+    snippets_shortcut: &'a str,
+    snippets_expansion_enabled: bool,
+    show_menu_bar: bool,
+    text_scale: TextScale,
+    window_mode: WindowMode,
+    window_position: WindowPosition,
+    pop_to_root_secs: u32,
+    nav_style: NavStyle,
+    clipboard_primary: ClipboardPrimaryAction,
+    clipboard_bump_on_use: bool,
+    clipboard_skip_concealed: bool,
+    clipboard_blacklist: &'a [String],
+    snippets_expand_trigger: SnippetExpandTrigger,
+    snippets_restore_clipboard: bool,
+    commands: &'a BTreeMap<String, CommandPref>,
+    app_search_paths: Vec<String>,
+    search_sensitivity: SearchSensitivity,
+    show_suggestions: bool,
+    answer_cards: bool,
+    week_start: WeekStart,
+    time_format: TimeFormat,
 }
 
 /// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
@@ -354,22 +847,47 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
     std::fs::create_dir_all(dir)?;
     let path = dir.join("settings.json");
     let tmp = dir.join("settings.json.tmp");
-    let body = format!(
-        "{{\n  \"schema_version\": 1,\n  \"theme\": \"{}\",\n  \"theme_source\": \"{}\",\n  \"match_system_appearance\": {},\n  \"theme_dark\": \"{}\",\n  \"theme_light\": \"{}\",\n  \"accent_slot\": {},\n  \"clipboard_enabled\": {},\n  \"clipboard_max_items\": {},\n  \"clipboard_retention_days\": {},\n  \"launcher_shortcut\": \"{}\",\n  \"clipboard_shortcut\": \"{}\",\n  \"snippets_shortcut\": \"{}\",\n  \"snippets_expansion_enabled\": {}\n}}\n",
-        escape_json_str(prefs.theme.as_str()),
-        escape_json_str(prefs.theme_source.id()),
-        prefs.match_system_appearance,
-        escape_json_str(prefs.theme_dark.as_str()),
-        escape_json_str(prefs.theme_light.as_str()),
-        prefs.accent_slot.clamp(1, 6),
-        prefs.clipboard_enabled,
-        prefs.clipboard_max_items.clamp(50, 500),
-        prefs.clipboard_retention_days.min(3_650),
-        escape_json_str(&prefs.launcher_shortcut),
-        escape_json_str(&prefs.clipboard_shortcut),
-        escape_json_str(&prefs.snippets_shortcut),
-        prefs.snippets_expansion_enabled,
-    );
+    let payload = SettingsFile {
+        schema_version: 1,
+        theme: prefs.theme.as_str(),
+        theme_source: prefs.theme_source.id(),
+        match_system_appearance: prefs.match_system_appearance,
+        theme_dark: prefs.theme_dark.as_str(),
+        theme_light: prefs.theme_light.as_str(),
+        accent_slot: prefs.accent_slot.clamp(1, 6),
+        clipboard_enabled: prefs.clipboard_enabled,
+        clipboard_max_items: prefs.clipboard_max_items.clamp(50, 500),
+        clipboard_retention_days: prefs.clipboard_retention_days.min(3_650),
+        launcher_shortcut: &prefs.launcher_shortcut,
+        clipboard_shortcut: &prefs.clipboard_shortcut,
+        snippets_shortcut: &prefs.snippets_shortcut,
+        snippets_expansion_enabled: prefs.snippets_expansion_enabled,
+        show_menu_bar: prefs.show_menu_bar,
+        text_scale: prefs.text_scale,
+        window_mode: prefs.window_mode,
+        window_position: prefs.window_position,
+        pop_to_root_secs: prefs.pop_to_root_secs.min(86_400),
+        nav_style: prefs.nav_style,
+        clipboard_primary: prefs.clipboard_primary,
+        clipboard_bump_on_use: prefs.clipboard_bump_on_use,
+        clipboard_skip_concealed: prefs.clipboard_skip_concealed,
+        clipboard_blacklist: &prefs.clipboard_blacklist,
+        snippets_expand_trigger: prefs.snippets_expand_trigger,
+        snippets_restore_clipboard: prefs.snippets_restore_clipboard,
+        commands: &prefs.commands,
+        app_search_paths: prefs
+            .app_search_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        search_sensitivity: prefs.search_sensitivity,
+        show_suggestions: prefs.show_suggestions,
+        answer_cards: prefs.answer_cards,
+        week_start: prefs.week_start,
+        time_format: prefs.time_format,
+    };
+    let mut body = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
+    body.push('\n');
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(body.as_bytes())?;
     file.sync_all()?;
@@ -377,115 +895,102 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
     std::fs::rename(tmp, path)
 }
 
-enum JsonField {
-    Str(String),
-    Scalar(String),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentEntry {
+    pub id: String,
+    pub count: u64,
+    pub last_used_secs: i64,
 }
 
-fn extract_json_string_field(raw: &str, target_key: &str) -> Option<String> {
-    match extract_json_field(raw, target_key)? {
-        JsonField::Str(s) => Some(s),
-        JsonField::Scalar(_) => None,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentsStore {
+    pub entries: Vec<RecentEntry>,
+}
+
+impl RecentsStore {
+    pub const MAX_ENTRIES: usize = 64;
+
+    pub fn record_use(&mut self, id: &str, now_secs: i64) {
+        if let Some(existing) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            existing.count = existing.count.saturating_add(1);
+            existing.last_used_secs = now_secs;
+        } else {
+            self.entries.push(RecentEntry {
+                id: id.to_owned(),
+                count: 1,
+                last_used_secs: now_secs,
+            });
+        }
+        self.entries.sort_by(|a, b| {
+            b.last_used_secs
+                .cmp(&a.last_used_secs)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.entries.truncate(Self::MAX_ENTRIES);
     }
-}
 
-fn extract_json_scalar_field(raw: &str, target_key: &str) -> Option<String> {
-    match extract_json_field(raw, target_key)? {
-        JsonField::Scalar(s) => Some(s),
-        JsonField::Str(_) => None,
-    }
-}
+    pub fn rank_indices(&self, items: &[SearchItem], app_count: usize) -> Vec<usize> {
+        let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            id_to_idx.entry(item.id.0.as_str()).or_insert(idx);
+        }
 
-fn extract_json_field(raw: &str, target_key: &str) -> Option<JsonField> {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    let mut depth: usize = 0;
-    let mut expecting_key = false;
+        let mut sorted_entries: Vec<&RecentEntry> = self.entries.iter().collect();
+        sorted_entries.sort_by(|a, b| {
+            b.last_used_secs
+                .cmp(&a.last_used_secs)
+                .then_with(|| b.count.cmp(&a.count))
+        });
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b' ' | b'\t' | b'\r' | b'\n' => {
-                i += 1;
-            }
-            b'{' => {
-                depth += 1;
-                expecting_key = depth == 1;
-                i += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                expecting_key = false;
-                i += 1;
-            }
-            b',' => {
-                expecting_key = depth == 1;
-                i += 1;
-            }
-            b'"' => {
-                let (s, next) = parse_json_string(raw, i)?;
-                i = next;
-                if depth == 1 && expecting_key {
-                    expecting_key = false;
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if bytes.get(i) == Some(&b':') {
-                        i += 1;
-                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        if s == target_key {
-                            if bytes.get(i) == Some(&b'"') {
-                                let (val, _) = parse_json_string(raw, i)?;
-                                return Some(JsonField::Str(val));
-                            }
-                            let start = i;
-                            while i < bytes.len()
-                                && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
-                            {
-                                i += 1;
-                            }
-                            if i > start {
-                                return Some(JsonField::Scalar(raw[start..i].to_owned()));
-                            }
-                            return None;
-                        }
-                    }
-                }
-            }
-            _ => {
-                expecting_key = false;
-                i += 1;
+        let mut included = vec![false; items.len()];
+        let limit = app_count.min(items.len());
+        let mut out = Vec::with_capacity(limit.saturating_add(sorted_entries.len()));
+
+        for entry in sorted_entries {
+            if let Some(&idx) = id_to_idx.get(entry.id.as_str())
+                && !included[idx]
+            {
+                included[idx] = true;
+                out.push(idx);
             }
         }
+
+        for (idx, flag) in included.iter_mut().enumerate().take(limit) {
+            if !*flag {
+                *flag = true;
+                out.push(idx);
+            }
+        }
+
+        out
     }
-    None
 }
 
-fn parse_json_string(raw: &str, start_quote: usize) -> Option<(String, usize)> {
-    let rest = raw.get(start_quote + 1..)?;
-    let mut out = String::new();
-    let mut chars = rest.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, start_quote + 1 + idx + 1)),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                out.push(match esc {
-                    '"' => '"',
-                    '\\' => '\\',
-                    '/' => '/',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    other => other,
-                });
-            }
-            other => out.push(other),
-        }
-    }
-    None
+/// Loads persisted recent item usage from `<dir>/recents.json`, falling back to an empty store
+/// if the file does not exist or cannot be parsed.
+pub fn load_recents(dir: &std::path::Path) -> RecentsStore {
+    let path = dir.join("recents.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return RecentsStore::default();
+    };
+    serde_json::from_str::<RecentsStore>(&raw).unwrap_or_default()
+}
+
+/// Atomically writes `store` to `<dir>/recents.json` using a temporary sibling file and rename.
+pub fn save_recents(dir: &std::path::Path, store: &RecentsStore) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("recents.json");
+    let tmp = dir.join("recents.json.tmp");
+    let mut body = serde_json::to_string_pretty(store).map_err(std::io::Error::other)?;
+    body.push('\n');
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -498,6 +1003,36 @@ mod prefs_tests {
     fn temp_dir(label: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("launch-core-{label}-{}-{n}", std::process::id()))
+    }
+
+    fn make_item(id: &str, kind: ItemKind) -> SearchItem {
+        SearchItem {
+            id: ItemId(id.to_owned()),
+            kind,
+            title: id.to_owned(),
+            subtitle: String::new(),
+            icon: IconRef::Symbol("app"),
+            keywords: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn theme_ref_registers_night_city() {
+        assert_eq!(ThemeRef::BUNDLED.len(), 5);
+        assert!(ThemeRef::BUNDLED.contains(&ThemeRef::NIGHT_CITY));
+        assert_eq!(ThemeRef::night_city().as_str(), "NightCity");
+        assert_eq!(ThemeRef::night_city().display_name(), "Night City");
+        assert_eq!(ThemeRef::tokyo_night().display_name(), "Tokyo Night");
+        assert_eq!(ThemeRef::graphite().display_name(), "Graphite");
+
+        for raw in ["nightcity", "night city", "night-city", "Night City"] {
+            assert_eq!(
+                ThemeRef::from_id_or_legacy(raw),
+                Some((ThemeRef::night_city(), false)),
+                "raw={raw}"
+            );
+        }
     }
 
     #[test]
@@ -531,11 +1066,165 @@ mod prefs_tests {
                 clipboard_shortcut: String::new(),
                 snippets_shortcut: "ctrl+opt+s".to_owned(),
                 snippets_expansion_enabled: false,
+                ..UserPrefs::default()
             };
             save_prefs(&dir, &prefs).unwrap();
             assert!(!dir.join("settings.json.tmp").exists());
             assert_eq!(load_prefs(&dir), prefs);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_load_round_trips_all_p2_fields() {
+        let dir = temp_dir("p2-roundtrip");
+        let mut commands = BTreeMap::new();
+        commands.insert(
+            "builtin.clipboard".to_owned(),
+            CommandPref {
+                enabled: false,
+                alias: "cb".to_owned(),
+                hotkey: "cmd+opt+v".to_owned(),
+            },
+        );
+        commands.insert(
+            "builtin.snippets".to_owned(),
+            CommandPref {
+                enabled: true,
+                alias: "sn".to_owned(),
+                hotkey: String::new(),
+            },
+        );
+
+        let prefs = UserPrefs {
+            theme: ThemeRef::night_city(),
+            theme_source: ThemeSource::Ghostty,
+            match_system_appearance: true,
+            theme_dark: ThemeRef::night_city(),
+            theme_light: ThemeRef::light(),
+            accent_slot: 6,
+            clipboard_enabled: false,
+            clipboard_max_items: 250,
+            clipboard_retention_days: 90,
+            launcher_shortcut: "cmd+space".to_owned(),
+            clipboard_shortcut: "cmd+shift+v".to_owned(),
+            snippets_shortcut: "cmd+shift+s".to_owned(),
+            snippets_expansion_enabled: false,
+            show_menu_bar: false,
+            text_scale: TextScale::Large,
+            window_mode: WindowMode::Compact,
+            window_position: WindowPosition::Top,
+            pop_to_root_secs: 300,
+            nav_style: NavStyle::Vim,
+            clipboard_primary: ClipboardPrimaryAction::Paste,
+            clipboard_bump_on_use: false,
+            clipboard_skip_concealed: false,
+            clipboard_blacklist: vec!["com.1password.1password".to_owned()],
+            snippets_expand_trigger: SnippetExpandTrigger::AsTyped,
+            snippets_restore_clipboard: false,
+            commands,
+            app_search_paths: vec![PathBuf::from("/Applications"), PathBuf::from("/opt/apps")],
+            search_sensitivity: SearchSensitivity::High,
+            show_suggestions: false,
+            answer_cards: false,
+            week_start: WeekStart::Sunday,
+            time_format: TimeFormat::H12,
+        };
+
+        save_prefs(&dir, &prefs).unwrap();
+        assert!(!dir.join("settings.json.tmp").exists());
+        let loaded = load_prefs(&dir);
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.command_pref("builtin.clipboard").alias, "cb");
+        assert!(!loaded.command_pref("builtin.clipboard").enabled);
+        assert_eq!(loaded.command_pref("unknown.cmd"), CommandPref::default());
+        assert_eq!(loaded.text_scale.factor(), 1.15);
+        assert_eq!(TextScale::Default.factor(), 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prefs_legacy_phase1_file_fills_p2_defaults() {
+        let dir = temp_dir("legacy-phase1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{
+                "schema_version": 1,
+                "theme": "Adventure",
+                "theme_source": "launch",
+                "match_system_appearance": false,
+                "theme_dark": "TokyoNight",
+                "theme_light": "Light",
+                "accent_slot": 3,
+                "clipboard_enabled": true,
+                "clipboard_max_items": 300,
+                "clipboard_retention_days": 15,
+                "launcher_shortcut": "alt+space",
+                "clipboard_shortcut": "alt+shift+v",
+                "snippets_shortcut": "alt+shift+s",
+                "snippets_expansion_enabled": true
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_prefs(&dir);
+        let defaults = UserPrefs::default();
+        assert_eq!(loaded.theme, ThemeRef::adventure());
+        assert_eq!(loaded.accent_slot, 3);
+        assert_eq!(loaded.clipboard_max_items, 300);
+        assert_eq!(loaded.clipboard_retention_days, 15);
+        assert!(loaded.show_menu_bar);
+        assert_eq!(loaded.text_scale, TextScale::Default);
+        assert_eq!(loaded.window_mode, WindowMode::Default);
+        assert_eq!(loaded.window_position, WindowPosition::Cursor);
+        assert_eq!(loaded.pop_to_root_secs, 60);
+        assert_eq!(loaded.nav_style, NavStyle::Arrows);
+        assert_eq!(loaded.clipboard_primary, ClipboardPrimaryAction::Copy);
+        assert!(loaded.clipboard_bump_on_use);
+        assert!(loaded.clipboard_skip_concealed);
+        assert_eq!(loaded.clipboard_blacklist, default_clipboard_blacklist());
+        assert_eq!(
+            loaded.snippets_expand_trigger,
+            SnippetExpandTrigger::AfterDelimiter
+        );
+        assert!(loaded.snippets_restore_clipboard);
+        assert!(loaded.commands.is_empty());
+        assert_eq!(loaded.app_search_paths, defaults.app_search_paths);
+        assert_eq!(loaded.search_sensitivity, SearchSensitivity::Medium);
+        assert!(loaded.show_suggestions);
+        assert!(loaded.answer_cards);
+        assert_eq!(loaded.week_start, WeekStart::Monday);
+        assert_eq!(loaded.time_format, TimeFormat::H24);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prefs_preserves_explicit_empty_arrays_over_defaults() {
+        let dir = temp_dir("empty-arrays");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":1,"clipboard_blacklist":[],"app_search_paths":[]}"#,
+        )
+        .unwrap();
+
+        let loaded = load_prefs(&dir);
+        assert!(loaded.clipboard_blacklist.is_empty());
+        assert!(loaded.app_search_paths.is_empty());
+
+        // Non-string array elements fall back to defaults.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":1,"clipboard_blacklist":[123],"app_search_paths":["/Applications", 42]}"#,
+        )
+        .unwrap();
+        let fallback = load_prefs(&dir);
+        assert_eq!(fallback.clipboard_blacklist, default_clipboard_blacklist());
+        assert_eq!(fallback.app_search_paths, default_app_search_paths());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -627,11 +1316,84 @@ mod prefs_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"schema_version":1,"clipboard_max_items":1000}"#,
+            r#"{"schema_version":1,"clipboard_max_items":1000,"pop_to_root_secs":999999}"#,
         )
         .unwrap();
-        assert_eq!(load_prefs(&dir).clipboard_max_items, 500);
+        let loaded = load_prefs(&dir);
+        assert_eq!(loaded.clipboard_max_items, 500);
+        assert_eq!(loaded.pop_to_root_secs, 86_400);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recents_store_round_trips_caps_at_64_and_ranks_indices() {
+        let dir = temp_dir("recents");
+        assert_eq!(load_recents(&dir), RecentsStore::default());
+
+        let mut store = RecentsStore::default();
+        for i in 0..80_i64 {
+            store.record_use(&format!("item.{i}"), 1_000 + i);
+        }
+        assert_eq!(store.entries.len(), 64);
+        assert_eq!(store.entries[0].id, "item.79");
+        assert_eq!(store.entries[63].id, "item.16");
+
+        save_recents(&dir, &store).unwrap();
+        assert!(!dir.join("recents.json.tmp").exists());
+        assert_eq!(load_recents(&dir), store);
+
+        // Ranking test with apps (indices 0..3) and a builtin command (index 3).
+        let items = vec![
+            make_item("app.safari", ItemKind::App),
+            make_item("app.notes", ItemKind::App),
+            make_item("app.terminal", ItemKind::App),
+            make_item("builtin.settings", ItemKind::Builtin),
+        ];
+        let mut rank_store = RecentsStore::default();
+        rank_store.record_use("app.terminal", 100);
+        rank_store.record_use("builtin.settings", 200);
+        rank_store.record_use("missing.item", 300);
+        // Same timestamp tie-break by count desc:
+        rank_store.record_use("app.notes", 200);
+        rank_store.record_use("app.notes", 200);
+
+        // Expected order:
+        // 1. app.notes (idx 1, ts=200, count=2)
+        // 2. builtin.settings (idx 3, ts=200, count=1)
+        // 3. app.terminal (idx 2, ts=100, count=1)
+        // 4. remaining apps from 0..3: app.safari (idx 0)
+        assert_eq!(rank_store.rank_indices(&items, 3), vec![1, 3, 2, 0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calendar_preview_first_weekday_col0_handles_monday_and_sunday() {
+        let mut cal = CalendarPreview {
+            year: 2026,
+            month: 11,
+            month_label: "November 2026".to_owned(),
+            first_weekday_mon0: 6, // Sunday
+            week_start: WeekStart::Monday,
+            days_in_month: 30,
+            today_day: Some(29),
+            highlight_start: None,
+            highlight_end: None,
+            week_numbers: Vec::new(),
+        };
+        assert_eq!(cal.first_weekday_col0(), 6);
+        cal.week_start = WeekStart::Sunday;
+        assert_eq!(cal.first_weekday_col0(), 0);
+
+        cal.first_weekday_mon0 = 0; // Monday
+        cal.week_start = WeekStart::Monday;
+        assert_eq!(cal.first_weekday_col0(), 0);
+        cal.week_start = WeekStart::Sunday;
+        assert_eq!(cal.first_weekday_col0(), 1);
+
+        cal.first_weekday_mon0 = 5; // Saturday
+        cal.week_start = WeekStart::Sunday;
+        assert_eq!(cal.first_weekday_col0(), 6);
     }
 }
 

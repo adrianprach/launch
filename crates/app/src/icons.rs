@@ -1,0 +1,248 @@
+use rune::{Color, El, LineCap, Shape, el};
+
+const VIEW_BOX: f32 = 24.0;
+const BASE_STROKE_24: f32 = 1.7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Gear,        // Settings General & Launch Settings
+    Palette,     // Themes & Cycle Theme
+    Clipboard,   // Clipboard History
+    Code,        // Snippets
+    Terminal,    // Commands
+    Sliders,     // Advanced
+    Info,        // About
+    Plus,        // New Snippet / Add
+    Document,    // File clipboard item
+    Link,        // Link clipboard item
+    Image,       // Image clipboard item
+    TextLines,   // Text clipboard item
+    ChevronLeft, // Back button
+    Check,       // About privacy guarantees
+    Search,      // Settings sidebar search field
+}
+
+impl Glyph {
+    #[cfg(test)]
+    const ALL: [Glyph; 15] = [
+        Glyph::Gear,
+        Glyph::Palette,
+        Glyph::Clipboard,
+        Glyph::Code,
+        Glyph::Terminal,
+        Glyph::Sliders,
+        Glyph::Info,
+        Glyph::Plus,
+        Glyph::Document,
+        Glyph::Link,
+        Glyph::Image,
+        Glyph::TextLines,
+        Glyph::ChevronLeft,
+        Glyph::Check,
+        Glyph::Search,
+    ];
+}
+
+/// Builds a crisp 24×24 vector [`Shape`] for `glyph`.
+///
+/// Rune's `Shape::view_box` stretches path coordinates to the element size while keeping stroke
+/// widths in screen points, so `stroke_w` scales with `size` (matching `1.7` at `24×24` and
+/// staying legible without smudging at `12–14pt`).
+fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
+    let stroke_w = (size * (BASE_STROKE_24 / VIEW_BOX)).clamp(1.15, 2.2);
+    let shape = Shape::new().view_box(VIEW_BOX, VIEW_BOX);
+
+    match glyph {
+        Glyph::Gear => shape.stroke_svg(
+            "M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12 Z \
+             M 18.2 12 A 6.2 6.2 0 1 0 5.8 12 A 6.2 6.2 0 1 0 18.2 12 Z \
+             M 12 3.2 V 5.8 \
+             M 12 18.2 V 20.8 \
+             M 3.2 12 H 5.8 \
+             M 18.2 12 H 20.8 \
+             M 5.8 5.8 L 7.6 7.6 \
+             M 18.2 5.8 L 16.4 7.6 \
+             M 18.2 18.2 L 16.4 16.4 \
+             M 5.8 18.2 L 7.6 16.4",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Palette => shape
+            .stroke_svg(
+                "M 12 3.5 A 8.5 8.5 0 0 0 3.5 12 A 8.5 8.5 0 0 0 12 20.5 \
+                 C 13.6 20.5 14.5 19.6 14.5 18.4 \
+                 C 14.5 17.7 14.2 17.2 13.9 16.8 \
+                 C 13.6 16.3 13.9 15.5 14.8 15.5 \
+                 H 16.8 A 3.7 3.7 0 0 0 20.5 11.8 \
+                 C 20.5 7.1 16.7 3.5 12 3.5 Z",
+                stroke_w,
+                LineCap::Round,
+                color,
+            )
+            .fill_svg(&circle_svg(8.2, 10.5, 1.15), color)
+            .fill_svg(&circle_svg(11.4, 7.6, 1.15), color)
+            .fill_svg(&circle_svg(15.4, 9.5, 1.15), color),
+        Glyph::Clipboard => shape.stroke_svg(
+            "M 9.2 4.8 C 9.2 3.9 9.9 3.2 10.8 3.2 H 13.2 \
+             C 14.1 3.2 14.8 3.9 14.8 4.8 V 5.6 \
+             C 14.8 6.4 14.1 7 13.2 7 H 10.8 \
+             C 9.9 7 9.2 6.4 9.2 5.6 Z \
+             M 14.8 5.2 H 17 C 18 5.2 18.8 6 18.8 7 V 18.8 \
+             C 18.8 19.8 18 20.6 17 20.6 H 7 \
+             C 6 20.6 5.2 19.8 5.2 18.8 V 7 \
+             C 5.2 6 6 5.2 7 5.2 H 9.2 \
+             M 8.6 11.5 H 15.4 \
+             M 8.6 15.5 H 13.4",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Code => shape.stroke_svg(
+            "M 8.2 7.5 L 3.8 12 L 8.2 16.5 \
+             M 15.8 7.5 L 20.2 12 L 15.8 16.5 \
+             M 13.6 5.5 L 10.4 18.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Terminal => shape.stroke_svg(
+            "M 5.5 4.5 H 18.5 C 19.6 4.5 20.5 5.4 20.5 6.5 V 17.5 \
+             C 20.5 18.6 19.6 19.5 18.5 19.5 H 5.5 \
+             C 4.4 19.5 3.5 18.6 3.5 17.5 V 6.5 \
+             C 3.5 5.4 4.4 4.5 5.5 4.5 Z \
+             M 7.2 9.5 L 10.2 12 L 7.2 14.5 \
+             M 12.2 14.8 H 16.6",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Sliders => shape.stroke_svg(
+            "M 4 6.5 H 7.5 M 11.5 6.5 H 20 \
+             M 11.5 6.5 A 2 2 0 1 0 7.5 6.5 A 2 2 0 1 0 11.5 6.5 Z \
+             M 4 12 H 13 M 17 12 H 20 \
+             M 17 12 A 2 2 0 1 0 13 12 A 2 2 0 1 0 17 12 Z \
+             M 4 17.5 H 8.5 M 12.5 17.5 H 20 \
+             M 12.5 17.5 A 2 2 0 1 0 8.5 17.5 A 2 2 0 1 0 12.5 17.5 Z",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Info => shape
+            .stroke_svg(
+                "M 20.4 12 A 8.4 8.4 0 1 0 3.6 12 A 8.4 8.4 0 1 0 20.4 12 Z \
+                 M 12 11.4 V 16.4",
+                stroke_w,
+                LineCap::Round,
+                color,
+            )
+            .fill_svg(&circle_svg(12.0, 8.0, 1.15), color),
+        Glyph::Plus => shape.stroke_svg(
+            "M 12 5.5 V 18.5 M 5.5 12 H 18.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Document => shape.stroke_svg(
+            "M 7.2 3.5 H 13.8 L 18.5 8.2 V 18.8 \
+             C 18.5 19.7 17.7 20.5 16.8 20.5 H 7.2 \
+             C 6.3 20.5 5.5 19.7 5.5 18.8 V 5.2 \
+             C 5.5 4.3 6.3 3.5 7.2 3.5 Z \
+             M 13.8 3.5 V 8.2 H 18.5 \
+             M 8.8 13 H 15.2 \
+             M 8.8 16.5 H 13.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Link => shape.stroke_svg(
+            "M 9.8 8 H 7.5 A 4 4 0 0 0 7.5 16 H 9.8 \
+             M 14.2 8 H 16.5 A 4 4 0 0 1 16.5 16 H 14.2 \
+             M 8.5 12 H 15.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Image => shape
+            .stroke_svg(
+                "M 6 4.5 H 18 C 19.1 4.5 20 5.4 20 6.5 V 17.5 \
+                 C 20 18.6 19.1 19.5 18 19.5 H 6 \
+                 C 4.9 19.5 4 18.6 4 17.5 V 6.5 \
+                 C 4 5.4 4.9 4.5 6 4.5 Z \
+                 M 4.4 16.4 L 9.2 11.6 L 13 15.4 L 15.6 12.8 L 19.6 16.8",
+                stroke_w,
+                LineCap::Round,
+                color,
+            )
+            .fill_svg(&circle_svg(8.6, 8.8, 1.3), color),
+        Glyph::TextLines => shape.stroke_svg(
+            "M 4.5 7 H 19.5 M 4.5 12 H 19.5 M 4.5 17 H 14",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::ChevronLeft => shape.stroke_svg(
+            "M 14.8 5.8 L 8.6 12 L 14.8 18.2",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Check => shape.stroke_svg(
+            "M 5.5 12.5 L 10 17 L 18.5 7.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Search => shape.stroke_svg(
+            "M 17 10.5 A 6.5 6.5 0 1 0 4 10.5 A 6.5 6.5 0 1 0 17 10.5 Z \
+             M 15.3 15.3 L 20 20",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+    }
+}
+
+fn circle_svg(cx: f32, cy: f32, r: f32) -> String {
+    let x0 = cx - r;
+    let x1 = cx + r;
+    format!("M {x0} {cy} A {r} {r} 0 1 0 {x1} {cy} A {r} {r} 0 1 0 {x0} {cy} Z")
+}
+
+/// Renders a standalone vector icon at `size × size` points.
+pub fn render_glyph(glyph: Glyph, size: f32, color: Color) -> El {
+    el().size(size, size)
+        .shrink()
+        .shape(glyph_shape(glyph, size, color))
+}
+
+/// Renders a rounded icon tile filled with `bg` and a centered `glyph` in `fg`.
+pub fn render_tile_glyph(glyph: Glyph, tile_size: f32, radius: f32, bg: Color, fg: Color) -> El {
+    let icon_size = (tile_size * 0.62).round().max(8.0);
+    el().size(tile_size, tile_size)
+        .shrink()
+        .radius(radius)
+        .fill(bg)
+        .center()
+        .child(render_glyph(glyph, icon_size, fg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_glyph_produces_non_empty_shape_and_elements() {
+        for glyph in Glyph::ALL {
+            let shape = glyph_shape(glyph, 14.0, Color::WHITE);
+            assert!(
+                !shape.is_empty(),
+                "expected non-empty vector shape for {glyph:?}"
+            );
+            assert_eq!(shape.view_box, Some([VIEW_BOX, VIEW_BOX]));
+
+            let _standalone = render_glyph(glyph, 14.0, Color::WHITE);
+            let _tile = render_tile_glyph(glyph, 22.0, 6.0, Color::BLACK, Color::WHITE);
+        }
+    }
+}

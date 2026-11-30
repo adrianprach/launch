@@ -1,25 +1,34 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use launch_clipboard::{ClipboardStore, now_unix_secs};
-use launch_core::{DataDir, ThemeRef, ThemeSource, UserPrefs, save_prefs};
+use launch_core::{
+    ClipboardPrimaryAction, DataDir, NavStyle, SearchSensitivity, SnippetExpandTrigger, TextScale,
+    ThemeRef, ThemeSource, TimeFormat, UserPrefs, WeekStart, WindowMode, WindowPosition,
+    save_prefs,
+};
 use launch_snippets::{
     ExpansionStatus, SnippetStore, has_input_monitoring_access, has_post_event_access,
     request_input_monitoring_access, request_post_event_access,
 };
 use rune::tok;
 use rune::{
-    Align, AppHandle, Color, Cx, DisplayTarget, El, OverlayPlacement, ScrollSpec, Shortcut, Side,
-    TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, Cx, El, Image, ImageCache, ScrollSpec, Shortcut, Side, SurfaceFit,
+    TextEdit, TextStyle, Tx, col, edit_access, el, row, spacer, text, text_input,
 };
 
 use crate::Launcher;
+use crate::icons::{self, Glyph};
 use crate::shortcut_ui::{
-    AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, render_shortcut_recorder,
+    AppShortcutSlot, RECORDER_MIN_WIDTH, ShortcutRecorderModel, ShortcutRegistry,
+    render_shortcut_recorder_hug,
 };
 use crate::theme::{
-    MONO_FAMILY, Palette, ThemeCache, ThemeEntry, ghostty_detected_theme, list_available_themes,
+    MONO_FAMILY, Palette, ThemeCache, ThemeEntry, ghostty_detected_theme, import_theme_file,
+    list_available_themes,
 };
 
 const RETENTION_OPTIONS: &[(u32, &str)] = &[
@@ -37,6 +46,27 @@ const MAX_ITEMS_OPTIONS: &[(usize, &str)] = &[
     (500, "500 items"),
 ];
 
+const POP_TO_ROOT_OPTIONS: &[(u32, &str)] = &[
+    (0, "Never"),
+    (15, "15 seconds"),
+    (60, "1 minute"),
+    (300, "5 minutes"),
+    (600, "10 minutes"),
+];
+
+/// Theme library cards: the 593pt card minus 14pt padding each side leaves 565pt, so five 104pt
+/// cards plus four 8pt gaps (552pt) fit cleanly in one row with room for the scroll gutter.
+const THEME_CARD_WIDTH: f32 = 104.0;
+
+/// Row geometry shared by every settings group.
+const ROW_MIN_H: f32 = 44.0;
+const ROW_PAD_X: f32 = 14.0;
+const GROUP_RADIUS: f32 = 10.0;
+const HINT_COMING_SOON: &str = "Coming soon";
+
+/// Width of the alias column in the Built-in Commands table.
+const ALIAS_FIELD_W: f32 = 80.0;
+
 const ACCENT_SLOT_LABELS: [(u8, &str); 6] = [
     (1, "Red"),
     (2, "Green"),
@@ -53,17 +83,19 @@ pub enum SettingsSection {
     Themes,
     Clipboard,
     Snippets,
+    Notes,
     Commands,
     Advanced,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
         SettingsSection::Snippets,
+        SettingsSection::Notes,
         SettingsSection::Commands,
         SettingsSection::Advanced,
         SettingsSection::About,
@@ -75,6 +107,7 @@ impl SettingsSection {
             SettingsSection::Themes => "settings-nav-themes",
             SettingsSection::Clipboard => "settings-nav-clipboard",
             SettingsSection::Snippets => "settings-nav-snippets",
+            SettingsSection::Notes => "settings-nav-notes",
             SettingsSection::Commands => "settings-nav-commands",
             SettingsSection::Advanced => "settings-nav-advanced",
             SettingsSection::About => "settings-nav-about",
@@ -87,6 +120,7 @@ impl SettingsSection {
             SettingsSection::Themes => "Themes",
             SettingsSection::Clipboard => "Clipboard History",
             SettingsSection::Snippets => "Snippets",
+            SettingsSection::Notes => "Notes",
             SettingsSection::Commands => "Commands",
             SettingsSection::Advanced => "Advanced",
             SettingsSection::About => "About",
@@ -95,19 +129,18 @@ impl SettingsSection {
 
     pub const fn description(self) -> &'static str {
         match self {
-            SettingsSection::General => "Startup, global launcher hotkey, and window behavior.",
+            SettingsSection::General => "Startup, launcher hotkey and window behaviour.",
             SettingsSection::Themes => {
-                "Ghostty-compatible color themes, system appearance, and accent."
+                "Ghostty-compatible colour themes, system appearance and accent."
             }
-            SettingsSection::Clipboard => "Local clipboard capture, retention limits, and storage.",
-            SettingsSection::Snippets => "Text expansion, keyword triggers, and shortcut bindings.",
-            SettingsSection::Commands => "Application search scope, command aliases, and hotkeys.",
-            SettingsSection::Advanced => {
-                "Search tuning, formatting preferences, and data management."
+            SettingsSection::Clipboard => "Local clipboard capture, retention and storage.",
+            SettingsSection::Snippets => "Text expansion, keyword triggers and shortcuts.",
+            SettingsSection::Notes => "Floating sticky notes, toggle hotkey and local storage.",
+            SettingsSection::Commands => {
+                "Built-in commands, aliases, hotkeys and app search scope."
             }
-            SettingsSection::About => {
-                "Version details, local-only privacy guarantees, and theme credits."
-            }
+            SettingsSection::Advanced => "Search tuning, formatting and data management.",
+            SettingsSection::About => "Version, privacy guarantees and theme credits.",
         }
     }
 
@@ -117,21 +150,23 @@ impl SettingsSection {
             SettingsSection::Themes => 2,
             SettingsSection::Clipboard => 1,
             SettingsSection::Snippets => 4,
+            SettingsSection::Notes => crate::notes_view::NOTES_TILE,
             SettingsSection::Commands => 3,
             SettingsSection::Advanced => 5,
             SettingsSection::About => 0,
         }
     }
 
-    pub const fn glyph(self) -> &'static str {
+    pub const fn icon(self) -> Glyph {
         match self {
-            SettingsSection::General => "⚙",
-            SettingsSection::Themes => "T",
-            SettingsSection::Clipboard => "C",
-            SettingsSection::Snippets => "S",
-            SettingsSection::Commands => "⌘",
-            SettingsSection::Advanced => "≡",
-            SettingsSection::About => "i",
+            SettingsSection::General => Glyph::Gear,
+            SettingsSection::Themes => Glyph::Palette,
+            SettingsSection::Clipboard => Glyph::Clipboard,
+            SettingsSection::Snippets => Glyph::Code,
+            SettingsSection::Notes => Glyph::TextLines,
+            SettingsSection::Commands => Glyph::Terminal,
+            SettingsSection::Advanced => Glyph::Sliders,
+            SettingsSection::About => Glyph::Info,
         }
     }
 
@@ -163,6 +198,8 @@ impl SettingsSection {
                 "tokyo night",
                 "adventure",
                 "graphite",
+                "night city",
+                "import",
             ],
             SettingsSection::Clipboard => &[
                 "clipboard",
@@ -175,6 +212,8 @@ impl SettingsSection {
                 "pinned",
                 "concealed",
                 "clear",
+                "disabled applications",
+                "blacklist",
             ],
             SettingsSection::Snippets => &[
                 "snippets",
@@ -184,6 +223,9 @@ impl SettingsSection {
                 "delimiter",
                 "input monitoring",
                 "shortcut",
+            ],
+            SettingsSection::Notes => &[
+                "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
             ],
             SettingsSection::Commands => &[
                 "commands",
@@ -214,16 +256,232 @@ impl SettingsSection {
         }
     }
 
-    fn matches_query(self, query: &str) -> bool {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return true;
+    /// Labels of the rows and groups on this screen, as rendered, for the sidebar search.
+    /// Built-in command names are added separately (see [`search_settings`]).
+    const fn row_labels(self) -> &'static [&'static str] {
+        match self {
+            SettingsSection::General => &[
+                "Launch hotkey",
+                "Launch at login",
+                "Show in menu bar",
+                "Text size",
+                "Window mode",
+                "Window position",
+                "Pop to root search after",
+                "Navigation keys",
+            ],
+            SettingsSection::Themes => &[
+                "Theme source",
+                "Match system appearance",
+                "Accent colour",
+                "Theme library",
+                "Themes folder",
+            ],
+            SettingsSection::Clipboard => &[
+                "Hotkey",
+                "Keep history for",
+                "Maximum items",
+                "Primary action",
+                "Move item to top after use",
+                "Skip concealed & transient items",
+                "Disabled applications",
+                "Local history",
+            ],
+            SettingsSection::Snippets => &[
+                "Hotkey",
+                "Keyword expansion",
+                "Expansion status",
+                "Expand when",
+                "Restore clipboard after expanding",
+            ],
+            SettingsSection::Notes => &[
+                "Hotkey",
+                "Float above all windows",
+                "Font size",
+                "Location",
+                "Saved notes",
+            ],
+            SettingsSection::Commands => &["Built-in commands", "Application search scope"],
+            SettingsSection::Advanced => &[
+                "Search sensitivity",
+                "Suggestions on empty search",
+                "Answer cards",
+                "Week starts on",
+                "Time format",
+                "Decimal separator",
+                "Settings backup",
+            ],
+            SettingsSection::About => &[
+                "No network requests",
+                "No telemetry",
+                "No cloud sync",
+                "One native process",
+                "Theme credits & licences",
+            ],
         }
-        if self.title().to_ascii_lowercase().contains(&q) {
-            return true;
-        }
-        self.keywords().iter().any(|kw| kw.contains(&q))
     }
+
+    fn title_or_keyword_matches(self, q: &str) -> bool {
+        self.title().to_ascii_lowercase().contains(q)
+            || self.keywords().iter().any(|kw| kw.contains(q))
+    }
+}
+
+/// One sidebar search result: a section plus the rows on it whose labels match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsSearchHit {
+    pub section: SettingsSection,
+    /// `(label, element key)` for each matching row, in screen order.
+    pub rows: Vec<(String, String)>,
+}
+
+/// Matches `query` (case-insensitive substring) against section titles, section keywords and
+/// row labels. Sections come back in sidebar order; an empty query matches every section.
+pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
+    let q = query.trim().to_ascii_lowercase();
+    SettingsSection::ALL
+        .into_iter()
+        .filter_map(|section| {
+            if q.is_empty() {
+                return Some(SettingsSearchHit {
+                    section,
+                    rows: Vec::new(),
+                });
+            }
+            let mut rows: Vec<(String, String)> = Vec::new();
+            if section == SettingsSection::Commands {
+                for cmd in crate::BUILTIN_COMMANDS {
+                    if cmd.title.to_ascii_lowercase().contains(&q) {
+                        rows.push((cmd.title.to_owned(), command_row_key(cmd.id)));
+                    }
+                }
+            }
+            for label in section.row_labels() {
+                if label.to_ascii_lowercase().contains(&q) {
+                    rows.push(((*label).to_owned(), row_key(label)));
+                }
+            }
+            (section.title_or_keyword_matches(&q) || !rows.is_empty())
+                .then_some(SettingsSearchHit { section, rows })
+        })
+        .collect()
+}
+
+/// Stable element key for a settings row or group, derived from its label
+/// ("Keep history for" → `row-keep-history-for`). Search jumps scroll to it.
+pub(crate) fn row_key(label: &str) -> String {
+    let mut key = String::from("row-");
+    let mut pending_dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash {
+                key.push('-');
+                pending_dash = false;
+            }
+            key.push(ch.to_ascii_lowercase());
+        } else if key.len() > 4 {
+            pending_dash = true;
+        }
+    }
+    key
+}
+
+fn command_row_key(cmd_id: &str) -> String {
+    format!("cmd-row-{cmd_id}")
+}
+
+thread_local! {
+    /// Lowercased sidebar query for the frame being built, so rows can mark matches without
+    /// threading the query through every section renderer. Set by [`settings_view`].
+    static ROW_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn label_matches_query(label: &str) -> bool {
+    ROW_QUERY.with(|q| {
+        let q = q.borrow();
+        !q.is_empty() && label.to_ascii_lowercase().contains(q.as_str())
+    })
+}
+
+/// Jumps to the first sidebar search result: selects its section and scrolls to its first
+/// matching row, if any.
+fn jump_to_first_search_hit(st: &mut SettingsState, tx: &mut Tx) {
+    let Some(hit) = search_settings(&st.ui.sidebar_query.text)
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    st.ui.section = hit.section;
+    st.ui.open_dropdown = None;
+    if let Some((_, key)) = hit.rows.first() {
+        tx.scroll_into_view(key.clone());
+    }
+}
+
+/// Theme library filter above the theme cards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeFilter {
+    #[default]
+    All,
+    Dark,
+    Light,
+}
+
+/// Display name and bundle location for a bundle id in the Disabled applications list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppInfo {
+    pub name: String,
+    pub path: Option<PathBuf>,
+}
+
+/// Friendly names for bundle ids Launch ships in its defaults, used when the app can't be
+/// located (headless runs, other machines).
+const KNOWN_APP_NAMES: &[(&str, &str)] = &[
+    ("com.apple.keychainaccess", "Keychain Access"),
+    ("com.apple.Passwords", "Passwords"),
+    ("com.1password.1password", "1Password"),
+    ("com.bitwarden.desktop", "Bitwarden"),
+];
+
+fn resolve_app_info(bundle_id: &str) -> AppInfo {
+    let path = crate::platform_dialogs::locate_application(bundle_id);
+    let from_path = path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty());
+    let name = from_path
+        .or_else(|| {
+            KNOWN_APP_NAMES
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(bundle_id))
+                .map(|(_, name)| (*name).to_owned())
+        })
+        .unwrap_or_else(|| {
+            let tail = bundle_id.rsplit('.').next().unwrap_or(bundle_id);
+            let mut chars = tail.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().collect::<String>() + chars.as_str()
+            })
+        });
+    AppInfo { name, path }
+}
+
+/// Replaces the user's home directory prefix with `~` for display.
+fn abbreviate_home(path: &std::path::Path) -> String {
+    let shown = path.display().to_string();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && !home.as_os_str().is_empty()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{}", rest.display())
+        };
+    }
+    shown
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,12 +490,27 @@ pub enum SettingsDropdown {
     ThemeLight,
     Retention,
     MaxItems,
+    PopToRoot,
 }
 
 pub struct SettingsUiState {
     pub section: SettingsSection,
     pub sidebar_query: TextEdit,
     pub open_dropdown: Option<SettingsDropdown>,
+    /// Theme library filter (All / Dark / Light).
+    pub theme_filter: ThemeFilter,
+    /// App icon loader, created in the settings app's setup hook (None in unit tests).
+    pub icon_cache: Option<ImageCache>,
+    /// Resolved names and bundle paths for Disabled applications rows, keyed by bundle id.
+    pub app_info: RefCell<HashMap<String, AppInfo>>,
+    /// Live icon handles for those rows, kept so icons aren't re-rasterised every frame.
+    pub app_icons: RefCell<HashMap<PathBuf, Image>>,
+    /// Lazily created per-command alias editors, keyed by command id.
+    pub command_alias_edits: HashMap<String, TextEdit>,
+    /// Lazily created per-command hotkey recorders, keyed by command id.
+    pub command_recorders: HashMap<String, ShortcutRecorderModel>,
+    /// Last theme import result: status text and whether it is an error.
+    pub theme_import_status: Option<(String, bool)>,
 }
 
 impl Default for SettingsUiState {
@@ -246,6 +519,13 @@ impl Default for SettingsUiState {
             section: SettingsSection::default(),
             sidebar_query: TextEdit::new(""),
             open_dropdown: None,
+            theme_filter: ThemeFilter::default(),
+            icon_cache: None,
+            app_info: RefCell::new(HashMap::new()),
+            app_icons: RefCell::new(HashMap::new()),
+            command_alias_edits: HashMap::new(),
+            command_recorders: HashMap::new(),
+            theme_import_status: None,
         }
     }
 }
@@ -254,7 +534,6 @@ pub struct SettingsState {
     pub app_count: usize,
     pub discovery_ms: f64,
     pub launcher: AppHandle<Launcher>,
-    pub launcher_placement: OverlayPlacement,
     pub prefs: UserPrefs,
     pub data_dir: std::path::PathBuf,
     pub persist_prefs: bool,
@@ -270,6 +549,9 @@ pub struct SettingsState {
     pub launcher_recorder: ShortcutRecorderModel,
     pub clipboard_recorder: ShortcutRecorderModel,
     pub snippets_recorder: ShortcutRecorderModel,
+    /// Notes window link (None in unit tests that don't build the notes app).
+    pub notes: Option<crate::notes_view::NotesLink>,
+    pub notes_recorder: ShortcutRecorderModel,
 }
 
 fn persist_settings_prefs(st: &SettingsState) {
@@ -294,6 +576,8 @@ fn update_clipboard_store_config(st: &mut SettingsState, tx: &mut Tx) {
         cfg.enabled = st.prefs.clipboard_enabled;
         cfg.max_items = st.prefs.clipboard_max_items;
         cfg.retention_days = st.prefs.clipboard_retention_days;
+        cfg.skip_concealed = st.prefs.clipboard_skip_concealed;
+        cfg.app_blacklist = st.prefs.clipboard_blacklist.clone();
         store.update_config(cfg, now_unix_secs());
     }
     st.clipboard_revision.fetch_add(1, Ordering::AcqRel);
@@ -303,28 +587,130 @@ fn update_clipboard_store_config(st: &mut SettingsState, tx: &mut Tx) {
     });
 }
 
-fn check_app_shortcut_collision(
+/// Saves prefs, pushes them to the launcher and rebuilds the launcher's item list so changes
+/// to commands, aliases, themes and answer settings show up immediately.
+fn sync_prefs_and_refresh_items(st: &mut SettingsState, tx: &mut Tx) {
+    sync_prefs_and_launcher(st, tx);
+    st.launcher
+        .update(|launcher, _| launcher.refresh_items_from_prefs());
+}
+
+/// Pushes prefs and rescans the application catalog with the current search scope.
+fn sync_prefs_and_rescan(st: &mut SettingsState, tx: &mut Tx) {
+    sync_prefs_and_launcher(st, tx);
+    st.launcher.update(|launcher, _| launcher.rescan_apps());
+}
+
+/// Opens the launcher at the user's chosen window position.
+fn open_launcher_at_pref_position(st: &SettingsState) {
+    let (target, placement) =
+        crate::launcher_placement_for(st.prefs.window_position, crate::LAUNCHER_HEIGHT);
+    st.launcher.place(target, placement);
+    st.launcher.open();
+}
+
+/// Adds `bundle_id` to the clipboard blacklist unless it is empty or already present
+/// (case-insensitive). Returns whether the list changed.
+fn add_blacklist_entry(prefs: &mut UserPrefs, bundle_id: &str) -> bool {
+    let trimmed = bundle_id.trim();
+    if trimmed.is_empty()
+        || prefs
+            .clipboard_blacklist
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
+    prefs.clipboard_blacklist.push(trimmed.to_owned());
+    true
+}
+
+/// Removes every case-insensitive match of `bundle_id` from the clipboard blacklist.
+fn remove_blacklist_entry(prefs: &mut UserPrefs, bundle_id: &str) -> bool {
+    let before = prefs.clipboard_blacklist.len();
+    prefs
+        .clipboard_blacklist
+        .retain(|b| !b.eq_ignore_ascii_case(bundle_id));
+    prefs.clipboard_blacklist.len() != before
+}
+
+/// Adds `path` to the application search scope unless it is empty or already present.
+fn add_search_path(prefs: &mut UserPrefs, path: PathBuf) -> bool {
+    if path.as_os_str().is_empty() || prefs.app_search_paths.contains(&path) {
+        return false;
+    }
+    prefs.app_search_paths.push(path);
+    true
+}
+
+/// Which hotkey a recorder is rebinding, so collision checks skip the slot itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutSlot<'a> {
+    App(AppShortcutSlot),
+    Command(&'a str),
+}
+
+/// Whether the stored accelerator `raw` names the same chord as `next`.
+fn same_shortcut(raw: &str, next: &Shortcut) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed == next.to_string() || trimmed.parse::<Shortcut>().is_ok_and(|sc| &sc == next)
+}
+
+fn builtin_command_title(id: &str) -> &str {
+    crate::BUILTIN_COMMANDS
+        .iter()
+        .find(|meta| meta.id == id)
+        .map_or(id, |meta| meta.title)
+}
+
+fn check_shortcut_collision(
     st: &SettingsState,
-    slot: AppShortcutSlot,
+    slot: ShortcutSlot<'_>,
     next: &Shortcut,
 ) -> Result<(), String> {
-    let next_canon = next.to_string();
     let caps = next.keycaps().join("");
-    if slot != AppShortcutSlot::Launcher && st.prefs.launcher_shortcut == next_canon {
-        return Err(format!("{caps} is already used by Open Launcher."));
+    let app_slots = [
+        (
+            AppShortcutSlot::Launcher,
+            st.prefs.launcher_shortcut.as_str(),
+            "Open Launcher",
+        ),
+        (
+            AppShortcutSlot::Clipboard,
+            st.prefs.clipboard_shortcut.as_str(),
+            "Clipboard History",
+        ),
+        (
+            AppShortcutSlot::Snippets,
+            st.prefs.snippets_shortcut.as_str(),
+            "Snippets",
+        ),
+    ];
+    for (app_slot, raw, owner) in app_slots {
+        if slot != ShortcutSlot::App(app_slot) && same_shortcut(raw, next) {
+            return Err(format!("{caps} is already used by {owner}."));
+        }
     }
-    if slot != AppShortcutSlot::Clipboard && st.prefs.clipboard_shortcut == next_canon {
-        return Err(format!("{caps} is already used by Clipboard History."));
-    }
-    if slot != AppShortcutSlot::Snippets && st.prefs.snippets_shortcut == next_canon {
-        return Err(format!("{caps} is already used by Snippets."));
+    for (cmd_id, pref) in &st.prefs.commands {
+        if !pref.enabled || slot == ShortcutSlot::Command(cmd_id.as_str()) {
+            continue;
+        }
+        if same_shortcut(&pref.hotkey, next) {
+            return Err(format!(
+                "{caps} is already used by {}.",
+                builtin_command_title(cmd_id)
+            ));
+        }
     }
     let store = st.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(conflict) = store
-        .items()
-        .iter()
-        .find(|s| s.shortcut.as_deref() == Some(next_canon.as_str()))
-    {
+    if let Some(conflict) = store.items().iter().find(|s| {
+        s.shortcut
+            .as_deref()
+            .is_some_and(|raw| same_shortcut(raw, next))
+    }) {
         return Err(format!(
             "{caps} is already used by snippet \"{}\".",
             conflict.title
@@ -340,7 +726,7 @@ fn handle_app_shortcut_change(
     tx: &mut Tx,
 ) -> Result<(), String> {
     if let Some(sc) = next {
-        check_app_shortcut_collision(st, slot, sc)?;
+        check_shortcut_collision(st, ShortcutSlot::App(slot), sc)?;
     }
     {
         let mut reg = st
@@ -360,18 +746,141 @@ fn handle_app_shortcut_change(
     Ok(())
 }
 
+fn handle_command_shortcut_change(
+    st: &mut SettingsState,
+    cmd_id: &str,
+    next: Option<&Shortcut>,
+    tx: &mut Tx,
+) -> Result<(), String> {
+    if let Some(sc) = next {
+        check_shortcut_collision(st, ShortcutSlot::Command(cmd_id), sc)?;
+    }
+    let enabled = st.prefs.command_pref(cmd_id).enabled;
+    {
+        let mut reg = st
+            .shortcut_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            reg.rebind_command(&st.launcher, cmd_id, next)?;
+        } else {
+            // Disabled commands keep their saved hotkey but hold no OS registration.
+            reg.unregister_command(&st.launcher, cmd_id);
+        }
+    }
+    let canon = next.map(ToString::to_string).unwrap_or_default();
+    st.prefs
+        .commands
+        .entry(cmd_id.to_owned())
+        .or_default()
+        .hotkey = canon;
+    sync_prefs_and_refresh_items(st, tx);
+    Ok(())
+}
+
+/// Flips a command's `enabled` flag and registers or releases its global hotkey to match.
+fn toggle_command_enabled(st: &mut SettingsState, cmd_id: &str, tx: &mut Tx) {
+    let entry = st.prefs.commands.entry(cmd_id.to_owned()).or_default();
+    entry.enabled = !entry.enabled;
+    let enabled = entry.enabled;
+    let hotkey = entry.hotkey.trim().parse::<Shortcut>().ok();
+    let result = {
+        let mut reg = st
+            .shortcut_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match (&hotkey, enabled) {
+            (Some(sc), true) => reg.rebind_command(&st.launcher, cmd_id, Some(sc)),
+            _ => {
+                reg.unregister_command(&st.launcher, cmd_id);
+                Ok(())
+            }
+        }
+    };
+    if let Some(recorder) = st.ui.command_recorders.get_mut(cmd_id) {
+        match result {
+            Ok(()) => {
+                recorder.error = None;
+                recorder.unregistered = false;
+            }
+            Err(err) => {
+                recorder.error = Some(err);
+                recorder.unregistered = true;
+            }
+        }
+    }
+    sync_prefs_and_refresh_items(st, tx);
+}
+
+fn save_command_alias(st: &mut SettingsState, cmd_id: &str, tx: &mut Tx) {
+    let alias = st
+        .ui
+        .command_alias_edits
+        .get(cmd_id)
+        .map(|edit| edit.text.trim().to_owned())
+        .unwrap_or_default();
+    let entry = st.prefs.commands.entry(cmd_id.to_owned()).or_default();
+    if entry.alias == alias {
+        return;
+    }
+    entry.alias = alias;
+    sync_prefs_and_refresh_items(st, tx);
+}
+
 fn section_label(title: &'static str, p: &Palette) -> El {
     text(title)
         .font(TextStyle::new(12.0, 500.0))
         .color(p.text_muted)
+}
+
+/// A titled settings group: a sentence-case header (12/500 `text_muted`) over its card.
+fn group(title: &'static str, card: El, p: &Palette) -> El {
+    group_with(title, None, None, card, p)
+}
+
+/// [`group`] with an optional faint hint after the title and trailing header controls.
+fn group_with(
+    title: &'static str,
+    hint: Option<String>,
+    trailing: Option<El>,
+    card: El,
+    p: &Palette,
+) -> El {
+    let mut header = row()
+        .w_full()
+        .min_h(22.0)
         .px(2.0)
+        .gap(8.0)
+        .center_y()
+        .child(section_label(title, p));
+    if let Some(hint) = hint {
+        header = header.child(
+            text(hint)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(p.text_faint)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+    header = header.child(spacer());
+    if let Some(trailing) = trailing {
+        header = header.child(trailing);
+    }
+    col()
+        .key(row_key(title))
+        .w_full()
+        .gap(8.0)
+        .child(header)
+        .child(card)
 }
 
 fn settings_card(key: &'static str, rows: Vec<El>, p: &Palette) -> El {
     let mut card = col()
         .key(key)
         .w_full()
-        .radius(10.0)
+        .radius(GROUP_RADIUS)
+        .clip_rounded(GROUP_RADIUS)
         .fill(p.surface)
         .border(1.0, p.border);
     for (idx, row_el) in rows.into_iter().enumerate() {
@@ -401,50 +910,76 @@ fn setting_row_styled_hint(
     enabled: bool,
     p: &Palette,
 ) -> El {
-    let mut left = col().grow(1.0).min_w(0.0).gap(2.0).child(
-        text(label.into())
-            .font(TextStyle::new(13.5, 500.0))
-            .color(p.text),
-    );
+    let label = label.into();
+    let highlighted = label_matches_query(&label);
+    let key = row_key(&label);
+    let mut left = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(label).font(TextStyle::new(13.0, 400.0)).color(p.text));
     if let Some(hint_text) = hint {
         let mut style = TextStyle::new(11.5, 400.0);
         if mono_hint {
             style = style.family(MONO_FAMILY);
+            left = left.child(
+                text(hint_text)
+                    .font(style)
+                    .color(p.text_faint)
+                    .truncate_middle()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        } else {
+            left = left.child(text(hint_text).font(style).color(p.text_faint).wrap());
         }
-        left = left.child(text(hint_text).font(style).color(p.text_faint).wrap());
     }
 
-    let r = row()
+    // A disabled row dims its text only; the control draws its own neutral disabled look,
+    // so the two never compound into an unreadable control.
+    if !enabled {
+        left = left.dim(0.5);
+    }
+    let mut r = row()
+        .key(key)
         .w_full()
-        .min_h(44.0)
-        .px(16.0)
-        .py(10.0)
-        .gap(16.0)
+        .min_h(ROW_MIN_H)
+        .px(ROW_PAD_X)
+        .py(7.0)
+        .gap(12.0)
         .center_y()
         .child(left)
         .child(control);
-    if enabled { r } else { r.dim(0.45) }
+    if highlighted {
+        r = r.fill(p.hover);
+    }
+    r
 }
 
 fn toggle_switch(
-    key: &'static str,
-    a11y_label: &'static str,
+    key: impl Into<String>,
+    a11y_label: impl Into<String>,
     on: bool,
     enabled: bool,
     p: &Palette,
     on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
 ) -> El {
-    let knob = el()
-        .w(14.0)
-        .h(14.0)
-        .radius(7.0)
-        .fill(if on { p.accent_text } else { p.text });
+    // A disabled switch never reads as "on": it renders off and neutral.
+    let visual_on = on && enabled;
+    let knob = el().w(14.0).h(14.0).radius(7.0).fill(if visual_on {
+        p.accent_text
+    } else if enabled {
+        p.text
+    } else {
+        p.text_muted
+    });
 
     let mut sw = row()
-        .key(key)
+        .key(key.into())
         .role("switch")
-        .label(a11y_label)
-        .checked(on)
+        .label(a11y_label.into())
+        .checked(visual_on)
         .focusable(enabled)
         .disabled(!enabled)
         .w(32.0)
@@ -452,17 +987,20 @@ fn toggle_switch(
         .px(2.0)
         .center_y()
         .radius(9.0)
-        .fill(if on { p.accent } else { p.badge_bg })
-        .border(1.0, if on { p.accent } else { p.border });
+        .fill(if visual_on { p.accent } else { p.badge_bg })
+        .border(1.0, if visual_on { p.accent } else { p.border });
 
-    sw = if on {
+    sw = if visual_on {
         sw.child(spacer()).child(knob)
     } else {
         sw.child(knob).child(spacer())
     };
 
     if enabled {
-        sw.on_press_tx(on_press)
+        sw.on_press_tx(move |st: &mut SettingsState, tx| {
+            st.ui.open_dropdown = None;
+            on_press(st, tx);
+        })
     } else {
         sw
     }
@@ -499,11 +1037,22 @@ fn segmented_control(
             .px(10.0)
             .center()
             .radius(5.0)
-            .fill(if active { p.hover } else { Color::TRANSPARENT })
+            .fill(if active {
+                if enabled { p.hover } else { p.badge_bg }
+            } else {
+                Color::TRANSPARENT
+            })
             .child(
                 text(opt)
-                    .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }))
-                    .color(if active { p.text } else { p.text_muted }),
+                    .font(TextStyle::new(
+                        12.0,
+                        if active && enabled { 600.0 } else { 400.0 },
+                    ))
+                    .color(if active && enabled {
+                        p.text
+                    } else {
+                        p.text_muted
+                    }),
             );
         if enabled {
             let cb = std::rc::Rc::clone(&callback);
@@ -529,6 +1078,31 @@ fn dropdown_trigger(
     enabled: bool,
     p: &Palette,
 ) -> El {
+    dropdown_trigger_prefixed(
+        key,
+        a11y_label,
+        None,
+        value_text,
+        is_open,
+        dropdown_id,
+        enabled,
+        p,
+    )
+}
+
+/// [`dropdown_trigger`] with an optional muted `prefix` ("Dark:") before the value, used for
+/// compact inline pickers.
+#[allow(clippy::too_many_arguments)]
+fn dropdown_trigger_prefixed(
+    key: &'static str,
+    a11y_label: &'static str,
+    prefix: Option<&'static str>,
+    value_text: String,
+    is_open: bool,
+    dropdown_id: Option<SettingsDropdown>,
+    enabled: bool,
+    p: &Palette,
+) -> El {
     let mut btn = row()
         .key(key)
         .role("button")
@@ -536,24 +1110,28 @@ fn dropdown_trigger(
         .focusable(enabled)
         .disabled(!enabled)
         .h(28.0)
-        .min_w(130.0)
+        .min_w(if prefix.is_some() { 0.0 } else { 130.0 })
         .px(10.0)
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .radius(6.0)
         .fill(p.bg)
-        .border(1.0, if is_open { p.accent } else { p.border })
+        .border(1.0, if is_open { p.accent } else { p.border });
+    if let Some(prefix) = prefix {
+        btn = btn.child(
+            text(prefix)
+                .font(TextStyle::new(12.5, 400.0))
+                .color(p.text_muted),
+        );
+    }
+    btn = btn
         .child(
             text(value_text)
                 .font(TextStyle::new(12.5, 400.0))
                 .color(p.text)
-                .grow(1.0),
+                .grow(if prefix.is_some() { 0.0 } else { 1.0 }),
         )
-        .child(
-            text("▾")
-                .font(TextStyle::new(11.0, 500.0))
-                .color(p.text_muted),
-        );
+        .child(dropdown_chevron(p.text_muted));
 
     if enabled && let Some(id) = dropdown_id {
         btn = btn.hover(p.hover).on_press(move |st: &mut SettingsState| {
@@ -565,6 +1143,18 @@ fn dropdown_trigger(
         });
     }
     btn
+}
+
+/// Small vector "▾" chevron drawn with a stroked path so it stays crisp at any scale.
+fn dropdown_chevron(color: Color) -> El {
+    el().size(10.0, 10.0)
+        .shrink()
+        .shape(rune::Shape::new().view_box(10.0, 10.0).stroke_svg(
+            "M 2 3.5 L 5 6.5 L 8 3.5",
+            1.4,
+            rune::LineCap::Round,
+            color,
+        ))
 }
 
 fn dropdown_popover(
@@ -652,17 +1242,18 @@ fn dropdown_popover(
 }
 
 fn secondary_button(
-    key: &'static str,
-    label: &'static str,
+    key: impl Into<String>,
+    label: impl Into<String>,
     destructive: bool,
     enabled: bool,
     p: &Palette,
     on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
 ) -> El {
+    let label = label.into();
     let mut btn = row()
-        .key(key)
+        .key(key.into())
         .role("button")
-        .label(label)
+        .label(label.clone())
         .focusable(enabled)
         .disabled(!enabled)
         .h(28.0)
@@ -674,7 +1265,13 @@ fn secondary_button(
         .child(
             text(label)
                 .font(TextStyle::new(12.5, 500.0))
-                .color(if destructive { p.danger } else { p.text }),
+                .color(if !enabled {
+                    p.text_muted
+                } else if destructive {
+                    p.danger
+                } else {
+                    p.text
+                }),
         );
 
     if enabled {
@@ -683,6 +1280,58 @@ fn secondary_button(
         btn = btn.dim(0.45);
     }
     btn
+}
+
+/// Compact 24pt secondary button for group headers and list rows.
+fn small_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    p: &Palette,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let label = label.into();
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .h(24.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .hover(p.hover)
+        .on_press_tx(on_press)
+        .child(text(label).font(TextStyle::new(12.0, 500.0)).color(p.text))
+}
+
+/// Borderless text button ("Remove") that sits faint at rest and brightens while its row
+/// (the nearest `hover_group`) is hovered or focused.
+fn text_button(
+    key: impl Into<String>,
+    label: &'static str,
+    a11y_label: String,
+    p: &Palette,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .h(22.0)
+        .px(6.0)
+        .center()
+        .radius(5.0)
+        .hover(p.hover)
+        .on_press_tx(on_press)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_faint)
+                .group_color(p.danger),
+        )
 }
 
 fn status_pill(label: &'static str, color: Color, p: &Palette) -> El {
@@ -738,9 +1387,9 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
 
     let preview_box = col()
         .w_full()
-        .h(58.0)
-        .padding(7.0)
-        .gap(5.0)
+        .h(50.0)
+        .padding(6.0)
+        .gap(4.0)
         .radius(6.0)
         .fill(preview.bg)
         .border(1.0, preview.border)
@@ -791,9 +1440,9 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
 
     if active {
         meta_row = meta_row.child(
-            el().px(6.0).py(1.5).radius(4.0).fill(p.accent).child(
+            el().px(5.0).py(1.5).radius(4.0).fill(p.accent).child(
                 text("Active")
-                    .font(TextStyle::new(10.0, 600.0))
+                    .font(TextStyle::new(9.5, 600.0))
                     .color(p.accent_text),
             ),
         );
@@ -804,9 +1453,9 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
         .role("button")
         .label(entry.label.clone())
         .focusable(true)
-        .w(136.0)
-        .padding(10.0)
-        .gap(8.0)
+        .w(THEME_CARD_WIDTH)
+        .padding(8.0)
+        .gap(6.0)
         .radius(8.0)
         .fill(if active { p.hover } else { p.bg })
         .border(
@@ -828,7 +1477,7 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
                 .gap(3.0)
                 .child(
                     text(entry.label.clone())
-                        .font(TextStyle::new(12.5, 600.0))
+                        .font(TextStyle::new(11.5, 600.0))
                         .color(p.text),
                 )
                 .child(meta_row),
@@ -837,28 +1486,40 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
 
 fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
     let query = s.ui.sidebar_query.text.as_str();
+    let searching = !query.trim().is_empty();
     let search_box = row()
         .key("settings-search-box")
         .w_full()
-        .h(32.0)
-        .px(10.0)
+        .h(30.0)
+        .px(8.0)
+        .gap(6.0)
         .mb(8.0)
         .center_y()
         .radius(7.0)
         .fill(p.bg)
         .border(1.0, p.border)
+        .child(icons::render_glyph(Glyph::Search, 13.0, p.text_faint))
         .child(
             text_input(&s.ui.sidebar_query, TextStyle::new(12.5, 400.0))
                 .key("settings-search")
                 .label("Search settings")
                 .single_line()
-                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
                 .color(p.text)
-                .placeholder("Search settings…", p.text_faint)
+                .placeholder("Search settings", p.text_faint)
                 .on_edit(|st: &mut SettingsState| &mut st.ui.sidebar_query)
                 .on_input_change(|st: &mut SettingsState, _| {
                     st.ui.open_dropdown = None;
-                }),
+                    // Keep the content pane on a result while typing.
+                    let hits = search_settings(&st.ui.sidebar_query.text);
+                    if !hits.iter().any(|h| h.section == st.ui.section)
+                        && let Some(first) = hits.first()
+                    {
+                        st.ui.section = first.section;
+                    }
+                })
+                .on_submit(jump_to_first_search_hit),
         );
 
     let mut nav = col()
@@ -868,15 +1529,12 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
         .fill(p.surface)
         .px(10.0)
         .py(14.0)
-        .gap(4.0)
+        .gap(2.0)
         .child(search_box);
 
-    let mut matched = 0usize;
-    for section in SettingsSection::ALL {
-        if !section.matches_query(query) {
-            continue;
-        }
-        matched += 1;
+    let hits = search_settings(query);
+    for hit in &hits {
+        let section = hit.section;
         let selected = s.ui.section == section;
         nav = nav.child(
             row()
@@ -885,7 +1543,7 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
                 .label(section.title())
                 .focusable(true)
                 .w_full()
-                .h(34.0)
+                .h(32.0)
                 .px(8.0)
                 .gap(10.0)
                 .radius(7.0)
@@ -900,33 +1558,60 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
                     st.ui.section = section;
                     st.ui.open_dropdown = None;
                 })
-                .child(
-                    el().w(20.0)
-                        .h(20.0)
-                        .radius(5.0)
-                        .fill(p.tile(section.tile_index()))
-                        .center()
-                        .child(
-                            text(section.glyph())
-                                .font(TextStyle::new(11.0, 600.0))
-                                .color(p.accent_text),
-                        ),
-                )
+                .child(icons::render_tile_glyph(
+                    section.icon(),
+                    20.0,
+                    5.0,
+                    p.tile(section.tile_index()),
+                    p.accent_text,
+                ))
                 .child(
                     text(section.title())
-                        .font(TextStyle::new(13.0, if selected { 600.0 } else { 400.0 }))
+                        .font(TextStyle::new(13.0, if selected { 500.0 } else { 400.0 }))
                         .color(p.text),
                 ),
         );
+        if searching {
+            for (idx, (label, row_key)) in hit.rows.iter().take(4).enumerate() {
+                let target = row_key.clone();
+                nav = nav.child(
+                    row()
+                        .key(format!("{}-hit-{idx}", section.key()))
+                        .role("button")
+                        .label(format!("{} › {label}", section.title()))
+                        .focusable(true)
+                        .w_full()
+                        .h(24.0)
+                        .pl(38.0)
+                        .pr(8.0)
+                        .radius(6.0)
+                        .center_y()
+                        .hover(p.hover)
+                        .on_press_tx(move |st: &mut SettingsState, tx| {
+                            st.ui.section = section;
+                            st.ui.open_dropdown = None;
+                            tx.scroll_into_view(target.clone());
+                        })
+                        .child(
+                            text(label.clone())
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(p.text_muted)
+                                .truncate()
+                                .min_w(0.0),
+                        ),
+                );
+            }
+        }
     }
 
-    if matched == 0 {
+    if hits.is_empty() {
         nav = nav.child(
-            text("No matching settings")
-                .font(TextStyle::new(12.0, 400.0))
+            text("No settings found")
+                .key("settings-search-empty")
+                .font(TextStyle::new(12.5, 400.0))
                 .color(p.text_faint)
                 .px(8.0)
-                .py(6.0),
+                .py(8.0),
         );
     }
 
@@ -947,7 +1632,7 @@ fn render_header(section: SettingsSection, right_control: Option<El>, p: &Palett
         )
         .child(
             text(section.description())
-                .font(TextStyle::new(13.0, 400.0))
+                .font(TextStyle::new(12.5, 400.0))
                 .color(p.text_muted),
         );
 
@@ -958,6 +1643,19 @@ fn render_header(section: SettingsSection, right_control: Option<El>, p: &Palett
     header
 }
 
+fn format_pop_to_root_label(secs: u32) -> String {
+    for &(value, label) in POP_TO_ROOT_OPTIONS {
+        if value == secs {
+            return label.to_owned();
+        }
+    }
+    match secs {
+        0 => "Never".to_owned(),
+        s if s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
+}
+
 fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     let startup_card = settings_card(
         "general-startup-card",
@@ -965,11 +1663,10 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             setting_row(
                 "Launch hotkey",
                 Some("Global shortcut to toggle Launch anywhere".to_owned()),
-                render_shortcut_recorder(
+                render_shortcut_recorder_hug(
                     "shortcut-launcher",
                     "Launch hotkey",
                     &s.launcher_recorder,
-                    180.0,
                     p,
                     |st: &mut SettingsState| &mut st.launcher_recorder,
                     |st: &mut SettingsState, next, tx| {
@@ -981,7 +1678,7 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Launch at login",
-                Some("Available in a future update".to_owned()),
+                Some(HINT_COMING_SOON.to_owned()),
                 toggle_switch(
                     "toggle-launch-at-login",
                     "Launch at login",
@@ -995,37 +1692,56 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Show in menu bar",
-                Some("Hide menu bar icon; open via hotkey or ⌘,".to_owned()),
+                Some("When hidden, open Launch with the hotkey or ⌘,".to_owned()),
                 toggle_switch(
                     "toggle-show-menu-bar",
                     "Show in menu bar",
+                    s.prefs.show_menu_bar,
                     true,
-                    false,
                     p,
-                    |_, _| {},
+                    |st, tx| {
+                        st.prefs.show_menu_bar = !st.prefs.show_menu_bar;
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
         ],
         p,
     );
 
+    let text_size_idx = usize::from(s.prefs.text_scale == TextScale::Large);
+    let window_mode_idx = usize::from(s.prefs.window_mode == WindowMode::Compact);
+    let window_pos_idx = match s.prefs.window_position {
+        WindowPosition::Cursor => 0,
+        WindowPosition::Center => 1,
+        WindowPosition::Top => 2,
+    };
+    let nav_idx = usize::from(s.prefs.nav_style == NavStyle::Vim);
+
     let behavior_card = settings_card(
         "general-behavior-card",
         vec![
             setting_row(
                 "Text size",
-                Some("Adjust typography and row density".to_owned()),
+                Some("Adjust launcher typography and row density".to_owned()),
                 segmented_control(
                     "seg-text-size",
                     &["Default", "Large"],
-                    0,
-                    false,
+                    text_size_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.text_scale = if idx == 1 {
+                            TextScale::Large
+                        } else {
+                            TextScale::Default
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1034,12 +1750,19 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 segmented_control(
                     "seg-window-mode",
                     &["Default", "Compact"],
-                    0,
-                    false,
+                    window_mode_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.window_mode = if idx == 1 {
+                            WindowMode::Compact
+                        } else {
+                            WindowMode::Default
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1048,12 +1771,19 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 segmented_control(
                     "seg-window-position",
                     &["Cursor", "Center", "Top"],
-                    0,
-                    false,
+                    window_pos_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.window_position = match idx {
+                            1 => WindowPosition::Center,
+                            2 => WindowPosition::Top,
+                            _ => WindowPosition::Cursor,
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1062,13 +1792,13 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 dropdown_trigger(
                     "dropdown-pop-to-root",
                     "Pop to root search after",
-                    "Never".to_owned(),
-                    false,
-                    None,
-                    false,
+                    format_pop_to_root_label(s.prefs.pop_to_root_secs),
+                    s.ui.open_dropdown == Some(SettingsDropdown::PopToRoot),
+                    Some(SettingsDropdown::PopToRoot),
+                    true,
                     p,
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1077,43 +1807,28 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 segmented_control(
                     "seg-nav-keys",
                     &["Arrows", "+ Vim"],
-                    0,
-                    false,
+                    nav_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.nav_style = if idx == 1 {
+                            NavStyle::Vim
+                        } else {
+                            NavStyle::Arrows
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
         ],
         p,
     );
 
-    let utility_row = row().w_full().center_y().gap(8.0).child(secondary_button(
-        "open-launcher",
-        "Open Launcher",
-        false,
-        true,
-        p,
-        |st, _| {
-            st.launcher
-                .place(DisplayTarget::UnderPointer, st.launcher_placement);
-            st.launcher.open();
-        },
-    ));
-
     vec![
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Startup & Shortcut", p))
-            .child(startup_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Appearance & Behavior", p))
-            .child(behavior_card),
-        utility_row,
+        group("Startup & shortcut", startup_card, p),
+        group("Appearance & behaviour", behavior_card, p),
     ]
 }
 
@@ -1131,211 +1846,311 @@ fn render_themes_section(
     let source_hint = if s.prefs.theme_source == ThemeSource::Ghostty {
         match ghostty_detected_theme(system_dark) {
             Some(name) => format!("Detected: {name}"),
-            None => "No ~/.config/ghostty/config theme set".to_owned(),
+            None => "No theme set in ~/.config/ghostty/config".to_owned(),
         }
     } else {
-        "Use Launch's bundled and custom Ghostty-format themes".to_owned()
+        "Bundled and imported Ghostty-format themes".to_owned()
     };
 
     let active_slot = s.prefs.accent_slot.clamp(1, 6);
-    let mut swatches = row().key("accent-swatches").gap(6.0).center_y();
+    let mut swatches = row().key("accent-swatches").gap(4.0).center_y();
     for (slot, name) in ACCENT_SLOT_LABELS {
         let is_selected = slot == active_slot;
         let color = accent_swatch_color(slot, p);
+        // 22pt disc inside a 28pt hit target; the selected one gets a 2pt `text` ring.
         swatches = swatches.child(
             el().key(format!("accent-slot-{slot}"))
                 .role("button")
                 .label(format!("Accent {name}"))
+                .checked(is_selected)
                 .focusable(true)
-                .w(24.0)
-                .h(24.0)
-                .radius(12.0)
+                .w(28.0)
+                .h(28.0)
+                .radius(14.0)
                 .center()
                 .border(
-                    if is_selected { 1.5 } else { 0.0 },
+                    2.0,
                     if is_selected {
                         p.text
                     } else {
                         Color::TRANSPARENT
                     },
                 )
-                .hover(p.hover)
                 .on_press_tx(move |st: &mut SettingsState, tx| {
                     st.prefs.accent_slot = slot;
                     st.ui.open_dropdown = None;
                     sync_prefs_and_launcher(st, tx);
                 })
-                .child(el().w(18.0).h(18.0).radius(9.0).fill(color)),
+                .child(el().w(22.0).h(22.0).radius(11.0).fill(color)),
         );
     }
 
-    let mut source_rows = vec![
-        setting_row(
-            "Theme source",
-            Some(source_hint),
-            segmented_control(
-                "seg-theme-source",
-                &["Launch", "Ghostty"],
-                source_idx,
-                true,
-                p,
-                |st, idx, tx| {
-                    st.prefs.theme_source = if idx == 1 {
-                        ThemeSource::Ghostty
-                    } else {
-                        ThemeSource::Launch
-                    };
-                    sync_prefs_and_launcher(st, tx);
-                },
-            ),
-            true,
-            p,
-        ),
-        setting_row(
-            "Match system appearance",
-            Some("Switch automatically between your Dark and Light themes".to_owned()),
-            toggle_switch(
-                "toggle-match-system",
-                "Match system appearance",
-                s.prefs.match_system_appearance,
-                true,
-                p,
-                |st, tx| {
-                    st.prefs.match_system_appearance = !st.prefs.match_system_appearance;
-                    st.ui.open_dropdown = None;
-                    sync_prefs_and_launcher(st, tx);
-                },
-            ),
-            true,
-            p,
-        ),
-    ];
-
-    if s.prefs.match_system_appearance {
-        source_rows.push(setting_row(
-            "Dark appearance theme",
-            Some("Used when macOS is in Dark Mode".to_owned()),
-            dropdown_trigger(
+    let match_on = s.prefs.match_system_appearance;
+    let mut match_controls = row().gap(8.0).center_y();
+    if match_on {
+        match_controls = match_controls
+            .child(dropdown_trigger_prefixed(
                 "dropdown-theme-dark",
                 "Dark appearance theme",
-                s.prefs.theme_dark.display_name().to_owned(),
+                Some("Dark:"),
+                theme_label(available_themes, s.prefs.theme_dark.as_str()),
                 s.ui.open_dropdown == Some(SettingsDropdown::ThemeDark),
                 Some(SettingsDropdown::ThemeDark),
                 true,
                 p,
-            ),
-            true,
-            p,
-        ));
-        source_rows.push(setting_row(
-            "Light appearance theme",
-            Some("Used when macOS is in Light Mode".to_owned()),
-            dropdown_trigger(
+            ))
+            .child(dropdown_trigger_prefixed(
                 "dropdown-theme-light",
                 "Light appearance theme",
-                s.prefs.theme_light.display_name().to_owned(),
+                Some("Light:"),
+                theme_label(available_themes, s.prefs.theme_light.as_str()),
                 s.ui.open_dropdown == Some(SettingsDropdown::ThemeLight),
                 Some(SettingsDropdown::ThemeLight),
                 true,
                 p,
-            ),
-            true,
-            p,
-        ));
+            ));
     }
-
-    source_rows.push(setting_row(
-        "Accent colour",
-        Some("ANSI palette slot used for active highlights and controls".to_owned()),
-        swatches,
+    match_controls = match_controls.child(toggle_switch(
+        "toggle-match-system",
+        "Match system appearance",
+        match_on,
         true,
         p,
+        |st, tx| {
+            st.prefs.match_system_appearance = !st.prefs.match_system_appearance;
+            if st.prefs.match_system_appearance {
+                // Match system appearance only applies to Launch-sourced themes.
+                st.prefs.theme_source = ThemeSource::Launch;
+            } else {
+                st.ui.open_dropdown = None;
+            }
+            sync_prefs_and_launcher(st, tx);
+        },
     ));
 
-    let source_card = settings_card("themes-source-card", source_rows, p);
+    let source_card = settings_card(
+        "themes-source-card",
+        vec![
+            setting_row(
+                "Theme source",
+                Some(source_hint),
+                segmented_control(
+                    "seg-theme-source",
+                    &["Launch", "Ghostty"],
+                    source_idx,
+                    true,
+                    p,
+                    |st, idx, tx| {
+                        st.prefs.theme_source = if idx == 1 {
+                            ThemeSource::Ghostty
+                        } else {
+                            ThemeSource::Launch
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Match system appearance",
+                Some(if match_on {
+                    "Follows macOS Dark and Light mode".to_owned()
+                } else {
+                    "Switch themes with macOS Dark and Light mode".to_owned()
+                }),
+                match_controls,
+                true,
+                p,
+            ),
+            setting_row(
+                "Accent colour",
+                Some("Used for highlights and controls".to_owned()),
+                swatches,
+                true,
+                p,
+            ),
+        ],
+        p,
+    );
 
     let resolved_name =
         s.theme_cache
             .borrow_mut()
             .resolved_name(&s.prefs, &s.data_dir, system_dark);
-    let mut grid = row().key("theme-picker").w_full().flex_wrap().gap(10.0);
+    let mut grid = row().key("theme-picker").w_full().flex_wrap().gap(8.0);
+    let mut shown = 0usize;
     for entry in available_themes {
         let preview =
             s.theme_cache
                 .borrow_mut()
                 .preview_palette(&entry.id, &s.data_dir, s.prefs.accent_slot);
+        let visible = match s.ui.theme_filter {
+            ThemeFilter::All => true,
+            ThemeFilter::Dark => preview.dark,
+            ThemeFilter::Light => !preview.dark,
+        };
+        if !visible {
+            continue;
+        }
+        shown += 1;
         let active = resolved_name.eq_ignore_ascii_case(&entry.id);
         grid = grid.child(theme_card(entry, preview, active, p));
     }
+    if shown == 0 {
+        grid = grid.child(
+            text("No themes match this filter")
+                .font(TextStyle::new(12.5, 400.0))
+                .color(p.text_faint)
+                .py(8.0),
+        );
+    }
 
+    let filter_idx = match s.ui.theme_filter {
+        ThemeFilter::All => 0,
+        ThemeFilter::Dark => 1,
+        ThemeFilter::Light => 2,
+    };
     let library_card = col()
         .key("themes-library-card")
         .w_full()
-        .padding(16.0)
+        .padding(ROW_PAD_X)
         .gap(12.0)
-        .radius(10.0)
+        .radius(GROUP_RADIUS)
         .fill(p.surface)
         .border(1.0, p.border)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(
-                    text("Press ⌘⇧T anywhere or search \"theme\" to switch on the fly")
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(p.text_faint),
-                )
+                .child(segmented_control(
+                    "seg-theme-filter",
+                    &["All", "Dark", "Light"],
+                    filter_idx,
+                    true,
+                    p,
+                    |st, idx, _| {
+                        st.ui.theme_filter = match idx {
+                            1 => ThemeFilter::Dark,
+                            2 => ThemeFilter::Light,
+                            _ => ThemeFilter::All,
+                        };
+                    },
+                ))
                 .child(spacer())
                 .child(
-                    text(format!("{} available", available_themes.len()))
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(p.text_muted),
+                    text(format!(
+                        "{shown} {}",
+                        if shown == 1 { "theme" } else { "themes" }
+                    ))
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(p.text_faint),
                 ),
         )
         .child(grid);
 
-    let themes_dir_display = s.data_dir.join("themes").display().to_string();
-    let folder_card = settings_card(
-        "themes-folder-card",
-        vec![setting_row_styled_hint(
-            "Themes folder",
-            Some(themes_dir_display),
-            true,
-            secondary_button(
-                "reveal-themes-folder",
-                "Reveal Folder",
-                false,
-                true,
-                p,
-                |st, tx| {
-                    let dir = st.data_dir.join("themes");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = tx.reveal_path(dir);
-                },
-            ),
+    let themes_dir = s.data_dir.join("themes");
+    let folder_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(secondary_button(
+            "import-theme-btn",
+            "Import…",
+            false,
             true,
             p,
-        )],
+            |st, tx| {
+                let Some(src_path) = crate::platform_dialogs::pick_file("Import Ghostty Theme")
+                else {
+                    return;
+                };
+                import_theme_into_settings(st, &src_path, tx);
+            },
+        ))
+        .child(secondary_button(
+            "reveal-themes-folder",
+            "Reveal",
+            false,
+            true,
+            p,
+            |st, tx| {
+                let dir = st.data_dir.join("themes");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = tx.reveal_path(dir);
+            },
+        ));
+
+    let mut folder_rows = vec![setting_row_styled_hint(
+        "Themes folder",
+        Some(abbreviate_home(&themes_dir)),
+        true,
+        folder_controls,
+        true,
         p,
-    );
+    )];
+    if let Some((msg, is_err)) = &s.ui.theme_import_status {
+        let color = if *is_err { p.danger } else { p.success };
+        folder_rows.push(
+            row()
+                .key("theme-import-status")
+                .w_full()
+                .min_h(36.0)
+                .px(ROW_PAD_X)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(color))
+                .child(
+                    text(msg.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(color)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    let folder_card = settings_card("themes-folder-card", folder_rows, p);
 
     vec![
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Source & System Appearance", p))
-            .child(source_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Theme Library", p))
-            .child(library_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Custom Themes", p))
-            .child(folder_card),
+        group("Appearance", source_card, p),
+        group_with(
+            "Theme library",
+            Some("⌘⇧T cycles themes from anywhere".to_owned()),
+            None,
+            library_card,
+            p,
+        ),
+        group("Custom themes", folder_card, p),
     ]
+}
+
+/// Display label for a theme id, falling back to the id itself.
+fn theme_label(available_themes: &[ThemeEntry], id: &str) -> String {
+    available_themes
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(id))
+        .map_or_else(
+            || ThemeRef::new(id.to_owned()).display_name().to_owned(),
+            |e| e.label.clone(),
+        )
+}
+
+/// Copies a Ghostty theme into `<data>/themes`, activates it and reports the outcome inline.
+fn import_theme_into_settings(st: &mut SettingsState, src_path: &std::path::Path, tx: &mut Tx) {
+    match import_theme_file(src_path, &st.data_dir) {
+        Ok(entry) => {
+            st.theme_cache.borrow_mut().invalidate();
+            st.prefs.theme = ThemeRef::new(entry.id.clone());
+            st.prefs.theme_source = ThemeSource::Launch;
+            st.prefs.match_system_appearance = false;
+            st.ui.theme_import_status = Some((format!("Imported \"{}\"", entry.label), false));
+            sync_prefs_and_refresh_items(st, tx);
+        }
+        Err(err) => {
+            st.ui.theme_import_status = Some((err, true));
+        }
+    }
 }
 
 fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
@@ -1350,11 +2165,10 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             setting_row(
                 "Hotkey",
                 Some("Global shortcut to open Clipboard History".to_owned()),
-                render_shortcut_recorder(
+                render_shortcut_recorder_hug(
                     "shortcut-clipboard",
                     "Clipboard History hotkey",
                     &s.clipboard_recorder,
-                    180.0,
                     p,
                     |st: &mut SettingsState| &mut st.clipboard_recorder,
                     |st: &mut SettingsState, next, tx| {
@@ -1398,6 +2212,7 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
+    let primary_idx = usize::from(s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste);
     let behavior_card = settings_card(
         "clipboard-behavior-card",
         vec![
@@ -1407,12 +2222,19 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 segmented_control(
                     "seg-clip-primary",
                     &["Copy", "Paste"],
-                    0,
-                    false,
+                    primary_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.clipboard_primary = if idx == 1 {
+                            ClipboardPrimaryAction::Paste
+                        } else {
+                            ClipboardPrimaryAction::Copy
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1421,12 +2243,15 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 toggle_switch(
                     "toggle-clip-bump",
                     "Move item to top after use",
+                    s.prefs.clipboard_bump_on_use,
                     true,
-                    false,
                     p,
-                    |_, _| {},
+                    |st, tx| {
+                        st.prefs.clipboard_bump_on_use = !st.prefs.clipboard_bump_on_use;
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1435,17 +2260,56 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 toggle_switch(
                     "toggle-clip-concealed",
                     "Skip concealed & transient items",
+                    s.prefs.clipboard_skip_concealed,
                     true,
-                    false,
                     p,
-                    |_, _| {},
+                    |st, tx| {
+                        st.prefs.clipboard_skip_concealed = !st.prefs.clipboard_skip_concealed;
+                        update_clipboard_store_config(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
         ],
         p,
     );
+
+    let mut blacklist_rows: Vec<El> = Vec::new();
+    if s.prefs.clipboard_blacklist.is_empty() {
+        blacklist_rows.push(
+            row()
+                .key("clip-bl-empty")
+                .w_full()
+                .min_h(40.0)
+                .px(ROW_PAD_X)
+                .center_y()
+                .child(
+                    text("No disabled applications")
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(p.text_faint),
+                ),
+        );
+    }
+    for (idx, bundle_id) in s.prefs.clipboard_blacklist.iter().enumerate() {
+        blacklist_rows.push(render_disabled_app_row(s, idx, bundle_id, p));
+    }
+    let blacklist_card = settings_card("clipboard-blacklist-card", blacklist_rows, p);
+    let add_app_button = small_button("clip-bl-choose", "+ Add Application…", p, |st, tx| {
+        if let Some((bundle_id, name)) =
+            crate::platform_dialogs::pick_application("Choose Disabled Application")
+            && add_blacklist_entry(&mut st.prefs, &bundle_id)
+        {
+            st.ui.app_info.borrow_mut().insert(
+                bundle_id.clone(),
+                AppInfo {
+                    name,
+                    path: crate::platform_dialogs::locate_application(&bundle_id),
+                },
+            );
+            update_clipboard_store_config(st, tx);
+        }
+    });
 
     let storage_controls = row()
         .gap(8.0)
@@ -1460,14 +2324,12 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 st.launcher.update(|launcher, tx| {
                     launcher.enter_clipboard_mode(Some(tx));
                 });
-                st.launcher
-                    .place(DisplayTarget::UnderPointer, st.launcher_placement);
-                st.launcher.open();
+                open_launcher_at_pref_position(st);
             },
         ))
         .child(secondary_button(
             "reveal-clipboard-folder",
-            "Reveal Folder",
+            "Reveal",
             false,
             true,
             p,
@@ -1508,22 +2370,108 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     );
 
     vec![
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Capture & Limits", p))
-            .child(limits_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Behavior", p))
-            .child(behavior_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Storage & Actions", p))
-            .child(storage_card),
+        group("Capture & limits", limits_card, p),
+        group("Behaviour", behavior_card, p),
+        group_with(
+            "Disabled applications",
+            Some("Nothing copied in these apps is recorded".to_owned()),
+            Some(add_app_button),
+            blacklist_card,
+            p,
+        ),
+        group("Storage", storage_card, p),
     ]
+}
+
+/// One Disabled applications row: app icon (or a lettered tile), display name, bundle id in
+/// faint mono, and a Remove button.
+fn render_disabled_app_row(s: &SettingsState, idx: usize, bundle_id: &str, p: &Palette) -> El {
+    let info =
+        s.ui.app_info
+            .borrow_mut()
+            .entry(bundle_id.to_owned())
+            .or_insert_with(|| resolve_app_info(bundle_id))
+            .clone();
+    let icon = app_icon_el(s, &info, idx, p);
+    let target = bundle_id.to_owned();
+    row()
+        .key(format!("clip-bl-row-{idx}"))
+        .w_full()
+        .min_h(40.0)
+        .px(ROW_PAD_X)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .child(icon)
+        .child(
+            text(info.name.clone())
+                .font(TextStyle::new(13.0, 400.0))
+                .color(p.text)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(bundle_id.to_owned())
+                .font(TextStyle::new(11.5, 400.0).family(MONO_FAMILY))
+                .color(p.text_faint)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(small_button(
+            format!("clip-bl-rm-{idx}"),
+            "Remove",
+            p,
+            move |st, tx| {
+                if remove_blacklist_entry(&mut st.prefs, &target) {
+                    update_clipboard_store_config(st, tx);
+                }
+            },
+        ))
+}
+
+/// The Finder icon for a resolved app at 20pt, or a lettered tile when there is no bundle or
+/// no icon cache (unit tests).
+fn app_icon_el(s: &SettingsState, info: &AppInfo, idx: usize, p: &Palette) -> El {
+    const SIZE: f32 = 20.0;
+    if let (Some(cache), Some(path)) = (s.ui.icon_cache.as_ref(), info.path.as_ref()) {
+        let img =
+            s.ui.app_icons
+                .borrow_mut()
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let img = cache.app_icon_scaled(path, SIZE, 2.0);
+                    if rune::is_headless() {
+                        let _ = img.wait();
+                    }
+                    img
+                })
+                .clone();
+        if img.size().is_some() && !img.is_not_found() {
+            return el()
+                .size(SIZE, SIZE)
+                .shrink()
+                .pixels_fit(img.pixels(), SurfaceFit::Fit);
+        }
+    }
+    let initial = info
+        .name
+        .chars()
+        .next()
+        .unwrap_or('•')
+        .to_uppercase()
+        .to_string();
+    el().size(SIZE, SIZE)
+        .shrink()
+        .radius(5.0)
+        .fill(p.tile(idx))
+        .center()
+        .child(
+            text(initial)
+                .font(TextStyle::new(11.0, 600.0))
+                .color(p.accent_text),
+        )
 }
 
 fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
@@ -1561,9 +2509,7 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 st.launcher.update(|launcher, tx| {
                     launcher.enter_snippets_mode(Some(tx));
                 });
-                st.launcher
-                    .place(DisplayTarget::UnderPointer, st.launcher_placement);
-                st.launcher.open();
+                open_launcher_at_pref_position(st);
             },
         ));
 
@@ -1592,11 +2538,10 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             setting_row(
                 "Hotkey",
                 Some("Global shortcut to open Snippets".to_owned()),
-                render_shortcut_recorder(
+                render_shortcut_recorder_hug(
                     "shortcut-snippets",
                     "Snippets hotkey",
                     &s.snippets_recorder,
-                    180.0,
                     p,
                     |st: &mut SettingsState| &mut st.snippets_recorder,
                     |st: &mut SettingsState, next, tx| {
@@ -1608,7 +2553,7 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Keyword expansion",
-                Some("Automatically expand typed snippet keywords in any app".to_owned()),
+                Some("Expand typed snippet keywords in any app".to_owned()),
                 toggle_switch(
                     "toggle-snippet-expansion",
                     "Keyword expansion",
@@ -1630,7 +2575,18 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             setting_row(
                 "Expansion status",
                 Some(format!(
-                    "{snip_total} snippets · {snip_kw} keywords · {snip_sc} shortcuts"
+                    "{snip_total} {} · {snip_kw} {} · {snip_sc} {}",
+                    if snip_total == 1 {
+                        "snippet"
+                    } else {
+                        "snippets"
+                    },
+                    if snip_kw == 1 { "keyword" } else { "keywords" },
+                    if snip_sc == 1 {
+                        "shortcut"
+                    } else {
+                        "shortcuts"
+                    },
                 )),
                 status_controls,
                 true,
@@ -1640,37 +2596,47 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
+    let trigger_idx =
+        usize::from(s.prefs.snippets_expand_trigger == SnippetExpandTrigger::AfterDelimiter);
     let behavior_card = settings_card(
         "snippets-behavior-card",
         vec![
             setting_row(
                 "Expand when",
-                Some("Trigger expansion immediately or after whitespace/punctuation".to_owned()),
+                Some("Immediately, or after a space or punctuation".to_owned()),
                 segmented_control(
                     "seg-snip-trigger",
                     &["As typed", "After delimiter"],
-                    0,
-                    false,
+                    trigger_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.snippets_expand_trigger = if idx == 0 {
+                            SnippetExpandTrigger::AsTyped
+                        } else {
+                            SnippetExpandTrigger::AfterDelimiter
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
                 "Restore clipboard after expanding",
-                Some(
-                    "Put your previous clipboard contents back after pasting a snippet".to_owned(),
-                ),
+                Some("Put back what you had copied after pasting".to_owned()),
                 toggle_switch(
                     "toggle-snip-restore-clip",
                     "Restore clipboard after expanding",
+                    s.prefs.snippets_restore_clipboard,
                     true,
-                    false,
                     p,
-                    |_, _| {},
+                    |st, tx| {
+                        st.prefs.snippets_restore_clipboard = !st.prefs.snippets_restore_clipboard;
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
         ],
@@ -1678,112 +2644,257 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     );
 
     vec![
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Expansion & Shortcut", p))
-            .child(main_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Behavior", p))
-            .child(behavior_card),
+        group("Expansion & shortcut", main_card, p),
+        group("Behaviour", behavior_card, p),
     ]
 }
 
-fn render_commands_section(p: &Palette) -> Vec<El> {
-    let scope_card = settings_card(
-        "commands-scope-card",
-        vec![setting_row_styled_hint(
-            "Application search scope",
-            Some("/Applications · /System/Applications · ~/Applications".to_owned()),
+fn compact_input_box(width: f32, p: &Palette, input: El) -> El {
+    row()
+        .w(width)
+        .h(28.0)
+        .px(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .child(input)
+}
+
+fn render_command_row(s: &SettingsState, cmd: &crate::BuiltinCommandMeta, p: &Palette) -> El {
+    let pref = s.prefs.command_pref(cmd.id);
+    let fallback_alias = TextEdit::new(pref.alias.as_str());
+    let alias_edit =
+        s.ui.command_alias_edits
+            .get(cmd.id)
+            .unwrap_or(&fallback_alias);
+    let fallback_rec = ShortcutRecorderModel::from_accel(&pref.hotkey);
+    let recorder = s.ui.command_recorders.get(cmd.id).unwrap_or(&fallback_rec);
+
+    let id_edit = cmd.id.to_owned();
+    let id_change = cmd.id.to_owned();
+    let id_access = cmd.id.to_owned();
+    let id_hotkey = cmd.id.to_owned();
+    let id_toggle = cmd.id.to_owned();
+
+    let alias_input = text_input(alias_edit, TextStyle::new(11.5, 400.0).family(MONO_FAMILY))
+        .key(format!("cmd-alias-{}", cmd.id))
+        .label(format!("{} alias", cmd.title))
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("alias", p.text_faint)
+        .on_edit(edit_access(move |st: &mut SettingsState| {
+            let init = st.prefs.command_pref(&id_edit).alias;
+            st.ui
+                .command_alias_edits
+                .entry(id_edit.clone())
+                .or_insert_with(|| TextEdit::new(init))
+        }))
+        .on_input_change(move |st: &mut SettingsState, tx| {
+            save_command_alias(st, &id_change, tx);
+        });
+
+    let hotkey = render_shortcut_recorder_hug(
+        format!("cmd-hotkey-{}", cmd.id),
+        format!("{} hotkey", cmd.title),
+        recorder,
+        p,
+        move |st: &mut SettingsState| {
+            let init = st.prefs.command_pref(&id_access).hotkey;
+            st.ui
+                .command_recorders
+                .entry(id_access.clone())
+                .or_insert_with(|| ShortcutRecorderModel::from_accel(&init))
+        },
+        move |st: &mut SettingsState, next, tx| {
+            handle_command_shortcut_change(st, &id_hotkey, next, tx)
+        },
+    );
+
+    let mut r = row()
+        .key(command_row_key(cmd.id))
+        .w_full()
+        .min_h(40.0)
+        .px(ROW_PAD_X)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .child(icons::render_tile_glyph(
+            cmd.glyph,
+            18.0,
+            5.0,
+            p.tile(cmd.tile_idx),
+            p.accent_text,
+        ))
+        .child(
+            text(cmd.title)
+                .font(TextStyle::new(13.0, 400.0))
+                .color(p.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(compact_input_box(ALIAS_FIELD_W, p, alias_input))
+        .child(hotkey)
+        .child(toggle_switch(
+            format!("cmd-enable-{}", cmd.id),
+            format!("Enable {}", cmd.title),
+            pref.enabled,
             true,
-            secondary_button(
-                "commands-scope-edit",
-                "Manage Paths…",
-                false,
-                false,
-                p,
-                |_, _| {},
-            ),
-            false,
             p,
-        )],
-        p,
-    );
+            move |st, tx| toggle_command_enabled(st, &id_toggle, tx),
+        ));
+    if label_matches_query(cmd.title) {
+        r = r.fill(p.hover);
+    }
+    if pref.enabled { r } else { r.dim(0.6) }
+}
 
-    let aliases_card = settings_card(
-        "commands-aliases-card",
-        vec![
-            setting_row(
-                "Enable or disable commands",
-                Some("Toggle built-in commands individually from root search".to_owned()),
-                toggle_switch(
-                    "toggle-cmd-builtin",
-                    "Enable built-in commands",
-                    true,
-                    false,
-                    p,
-                    |_, _| {},
+fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let column_label = |label: &'static str| {
+        text(label)
+            .font(TextStyle::new(11.0, 500.0))
+            .color(p.text_faint)
+    };
+    let mut command_rows = vec![
+        row()
+            .key("cmd-list-header")
+            .w_full()
+            .h(28.0)
+            .px(ROW_PAD_X)
+            .gap(10.0)
+            .center_y()
+            .child(column_label("Command").grow(1.0).min_w(0.0))
+            .child(column_label("Alias").w(ALIAS_FIELD_W))
+            .child(column_label("Hotkey").w(RECORDER_MIN_WIDTH))
+            .child(column_label("On").w(32.0)),
+    ];
+    for cmd in crate::BUILTIN_COMMANDS {
+        command_rows.push(render_command_row(s, cmd, p));
+    }
+    let commands_card = settings_card("commands-builtin-card", command_rows, p);
+
+    let mut scope_rows: Vec<El> = Vec::new();
+    if s.prefs.app_search_paths.is_empty() {
+        scope_rows.push(
+            row()
+                .key("cmd-scope-empty")
+                .w_full()
+                .min_h(34.0)
+                .px(ROW_PAD_X)
+                .center_y()
+                .child(
+                    text("No folders — no applications will be indexed")
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(p.text_faint),
                 ),
-                false,
-                p,
-            ),
-            setting_row(
-                "Command aliases",
-                Some("Exact alias matches rank first in launcher results".to_owned()),
-                secondary_button("cmd-alias-btn", "Add Alias…", false, false, p, |_, _| {}),
-                false,
-                p,
-            ),
-            setting_row(
-                "Hotkey per command",
-                Some("Bind a direct global hotkey to any built-in command".to_owned()),
-                secondary_button(
-                    "cmd-hotkey-btn",
-                    "Record Hotkey…",
-                    false,
-                    false,
+        );
+    }
+    for (idx, path) in s.prefs.app_search_paths.iter().enumerate() {
+        let shown = abbreviate_home(path);
+        scope_rows.push(
+            row()
+                .key(format!("cmd-scope-row-{idx}"))
+                .w_full()
+                .h(34.0)
+                .pl(ROW_PAD_X)
+                .pr(8.0)
+                .gap(12.0)
+                .center_y()
+                .hover_group()
+                .child(
+                    text(shown.clone())
+                        .font(TextStyle::new(12.0, 400.0).family(MONO_FAMILY))
+                        .color(p.text)
+                        .truncate_middle()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(text_button(
+                    format!("cmd-scope-rm-{idx}"),
+                    "Remove",
+                    format!("Remove {shown}"),
                     p,
-                    |_, _| {},
-                ),
-                false,
-                p,
-            ),
-        ],
-        p,
-    );
+                    move |st, tx| {
+                        if idx < st.prefs.app_search_paths.len() {
+                            st.prefs.app_search_paths.remove(idx);
+                            sync_prefs_and_rescan(st, tx);
+                        }
+                    },
+                )),
+        );
+    }
+    let scope_card = settings_card("commands-scope-card", scope_rows, p);
+    let scope_controls = row()
+        .gap(6.0)
+        .center_y()
+        .child(small_button("cmd-scope-rescan", "Rescan", p, |st, _| {
+            st.launcher.update(|launcher, _| launcher.rescan_apps());
+        }))
+        .child(small_button(
+            "cmd-scope-add-folder",
+            "Add Folder…",
+            p,
+            |st, tx| {
+                if let Some(dir) =
+                    crate::platform_dialogs::pick_folder("Add Application Search Folder")
+                    && add_search_path(&mut st.prefs, dir)
+                {
+                    sync_prefs_and_rescan(st, tx);
+                }
+            },
+        ));
 
     vec![
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Application Catalog", p))
-            .child(scope_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Command Aliases & Hotkeys", p))
-            .child(aliases_card),
+        group_with(
+            "Built-in commands",
+            Some("Exact aliases rank first · hotkeys work globally".to_owned()),
+            None,
+            commands_card,
+            p,
+        ),
+        group_with(
+            "Application search scope",
+            Some(format!(
+                "{} apps · indexed in {:.1} ms",
+                s.app_count, s.discovery_ms
+            )),
+            Some(scope_controls),
+            scope_card,
+            p,
+        ),
     ]
 }
 
-fn render_advanced_section(p: &Palette) -> Vec<El> {
+fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let sensitivity_idx = match s.prefs.search_sensitivity {
+        SearchSensitivity::Low => 0,
+        SearchSensitivity::Medium => 1,
+        SearchSensitivity::High => 2,
+    };
     let search_card = settings_card(
         "advanced-search-card",
         vec![
             setting_row(
                 "Search sensitivity",
-                Some("Controls fuzzy matching strictness across apps and commands".to_owned()),
+                Some("How loosely fuzzy search matches apps and commands".to_owned()),
                 segmented_control(
                     "seg-search-sensitivity",
                     &["Low", "Medium", "High"],
-                    1,
-                    false,
+                    sensitivity_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.search_sensitivity = match idx {
+                            0 => SearchSensitivity::Low,
+                            2 => SearchSensitivity::High,
+                            _ => SearchSensitivity::Medium,
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1792,32 +2903,40 @@ fn render_advanced_section(p: &Palette) -> Vec<El> {
                 toggle_switch(
                     "toggle-suggestions",
                     "Suggestions on empty search",
+                    s.prefs.show_suggestions,
                     true,
-                    false,
                     p,
-                    |_, _| {},
+                    |st, tx| {
+                        st.prefs.show_suggestions = !st.prefs.show_suggestions;
+                        sync_prefs_and_refresh_items(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
                 "Answer cards",
-                Some("Inline calculator, unit conversions, and natural-language dates".to_owned()),
+                Some("Calculator, unit conversions and natural-language dates".to_owned()),
                 toggle_switch(
                     "toggle-answer-cards",
                     "Answer cards",
+                    s.prefs.answer_cards,
                     true,
-                    false,
                     p,
-                    |_, _| {},
+                    |st, tx| {
+                        st.prefs.answer_cards = !st.prefs.answer_cards;
+                        sync_prefs_and_refresh_items(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
         ],
         p,
     );
 
+    let week_idx = usize::from(s.prefs.week_start == WeekStart::Sunday);
+    let time_idx = usize::from(s.prefs.time_format == TimeFormat::H12);
     let locale_card = settings_card(
         "advanced-locale-card",
         vec![
@@ -1827,12 +2946,19 @@ fn render_advanced_section(p: &Palette) -> Vec<El> {
                 segmented_control(
                     "seg-week-start",
                     &["Monday", "Sunday"],
-                    0,
-                    false,
+                    week_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.week_start = if idx == 1 {
+                            WeekStart::Sunday
+                        } else {
+                            WeekStart::Monday
+                        };
+                        sync_prefs_and_refresh_items(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
@@ -1841,17 +2967,24 @@ fn render_advanced_section(p: &Palette) -> Vec<El> {
                 segmented_control(
                     "seg-time-format",
                     &["24-hour", "12-hour"],
-                    0,
-                    false,
+                    time_idx,
+                    true,
                     p,
-                    |_, _, _| {},
+                    |st, idx, tx| {
+                        st.prefs.time_format = if idx == 1 {
+                            TimeFormat::H12
+                        } else {
+                            TimeFormat::H24
+                        };
+                        sync_prefs_and_refresh_items(st, tx);
+                    },
                 ),
-                false,
+                true,
                 p,
             ),
             setting_row(
                 "Decimal separator",
-                Some("Character accepted and displayed by the calculator".to_owned()),
+                Some(HINT_COMING_SOON.to_owned()),
                 segmented_control("seg-decimal-sep", &[".", ","], 0, false, p, |_, _, _| {}),
                 false,
                 p,
@@ -1863,8 +2996,8 @@ fn render_advanced_section(p: &Palette) -> Vec<El> {
     let data_card = settings_card(
         "advanced-data-card",
         vec![setting_row(
-            "Settings & snippets backup",
-            Some("Import, export, or reset your local Launch configuration".to_owned()),
+            "Settings backup",
+            Some(HINT_COMING_SOON.to_owned()),
             row()
                 .gap(8.0)
                 .center_y()
@@ -1899,32 +3032,20 @@ fn render_advanced_section(p: &Palette) -> Vec<El> {
     );
 
     vec![
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Search & Answer Cards", p))
-            .child(search_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Calendar & Calculator", p))
-            .child(locale_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Import, Export & Reset", p))
-            .child(data_card),
+        group("Search & answer cards", search_card, p),
+        group("Calendar & calculator", locale_card, p),
+        group("Import, export & reset", data_card, p),
     ]
 }
 
-fn render_about_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+fn render_about_section(p: &Palette) -> Vec<El> {
     let app_card = row()
         .key("about-app-card")
         .w_full()
-        .padding(16.0)
+        .padding(ROW_PAD_X)
         .gap(14.0)
         .center_y()
-        .radius(10.0)
+        .radius(GROUP_RADIUS)
         .fill(p.surface)
         .border(1.0, p.border)
         .child(
@@ -1933,11 +3054,7 @@ fn render_about_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 .radius(10.0)
                 .fill(p.accent)
                 .center()
-                .child(
-                    text("⌘")
-                        .font(TextStyle::new(20.0, 600.0))
-                        .color(p.accent_text),
-                ),
+                .child(icons::render_glyph(Glyph::Terminal, 24.0, p.accent_text)),
         )
         .child(
             col()
@@ -1962,104 +3079,11 @@ fn render_about_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                         ),
                 )
                 .child(
-                    text("Pure-Rust + Rune macOS Launcher")
+                    text("A local-first launcher for macOS, written in Rust")
                         .font(TextStyle::new(12.5, 400.0))
                         .color(p.text_muted),
                 ),
-        );
-
-    let privacy_card = settings_card(
-        "about-privacy-card",
-        vec![
-            setting_row(
-                "Privacy guarantee",
-                Some(
-                    "100% local · Zero child processes · Zero telemetry · Zero cloud sync"
-                        .to_owned(),
-                ),
-                status_pill("Local Only", p.success, p),
-                true,
-                p,
-            ),
-            setting_row(
-                "Application catalog",
-                Some(format!(
-                    "{} apps indexed in {:.2} ms",
-                    s.app_count, s.discovery_ms
-                )),
-                secondary_button(
-                    "about-open-launcher",
-                    "Open Launcher",
-                    false,
-                    true,
-                    p,
-                    |st, _| {
-                        st.launcher
-                            .place(DisplayTarget::UnderPointer, st.launcher_placement);
-                        st.launcher.open();
-                    },
-                ),
-                true,
-                p,
-            ),
-        ],
-        p,
-    );
-
-    let license_tag = |license: &'static str| {
-        el().px(7.0).py(2.5).radius(5.0).fill(p.badge_bg).child(
-            text(license)
-                .font(TextStyle::new(11.0, 500.0).family(MONO_FAMILY))
-                .color(p.text_muted),
         )
-    };
-
-    let credits_card = settings_card(
-        "about-credits-card",
-        vec![
-            setting_row(
-                "Tokyo Night",
-                Some("Bundled default dark theme".to_owned()),
-                license_tag("MIT"),
-                true,
-                p,
-            ),
-            setting_row(
-                "Adventure",
-                Some("Bundled warm dark terminal theme".to_owned()),
-                license_tag("MIT"),
-                true,
-                p,
-            ),
-            setting_row(
-                "Graphite",
-                Some("Bundled neutral dark Launch theme".to_owned()),
-                license_tag("MIT"),
-                true,
-                p,
-            ),
-            setting_row(
-                "Light",
-                Some("Bundled daylight theme".to_owned()),
-                license_tag("MIT"),
-                true,
-                p,
-            ),
-            setting_row(
-                "Ghostty theme format",
-                Some("Compatible key = value palette parser and lookup".to_owned()),
-                license_tag("MIT"),
-                true,
-                p,
-            ),
-        ],
-        p,
-    );
-
-    let footer = row()
-        .w_full()
-        .center_y()
-        .child(spacer())
         .child(secondary_button(
             "quit-app",
             "Quit Launch",
@@ -2069,19 +3093,78 @@ fn render_about_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             |_, tx| tx.quit(),
         ));
 
+    let privacy_rows = [
+        ("No network requests", "Nothing leaves this Mac"),
+        ("No telemetry", "No analytics or crash reporting"),
+        ("No cloud sync", "History, snippets and notes stay local"),
+        ("One native process", "No helper apps or child processes"),
+    ]
+    .into_iter()
+    .map(|(label, hint)| {
+        row()
+            .key(row_key(label))
+            .w_full()
+            .min_h(36.0)
+            .px(ROW_PAD_X)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .fill(if label_matches_query(label) {
+                p.hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icons::render_glyph(Glyph::Check, 15.0, p.success))
+            .child(text(label).font(TextStyle::new(13.0, 400.0)).color(p.text))
+            .child(spacer())
+            .child(
+                text(hint)
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(p.text_faint)
+                    .truncate()
+                    .min_w(0.0),
+            )
+    })
+    .collect();
+    let privacy_card = settings_card("about-privacy-card", privacy_rows, p);
+
+    let ghostty_caption = "From Ghostty's theme set (iTerm2-Color-Schemes)";
+    let made_for_launch = "Made for Launch";
+    let licence_badge = |licence: Option<&'static str>| match licence {
+        Some(licence) => el().px(6.0).py(2.0).radius(5.0).fill(p.badge_bg).child(
+            text(licence)
+                .font(TextStyle::new(11.0, 500.0).family(MONO_FAMILY))
+                .color(p.text_muted),
+        ),
+        None => el(),
+    };
+    let credits_card = settings_card(
+        "about-credits-card",
+        [
+            ("Tokyo Night", ghostty_caption, Some("MIT")),
+            ("Adventure", ghostty_caption, Some("MIT")),
+            ("Graphite", made_for_launch, None),
+            ("Light", made_for_launch, None),
+            ("Night City", made_for_launch, None),
+        ]
+        .into_iter()
+        .map(|(name, caption, licence)| {
+            setting_row(
+                name,
+                Some(caption.to_owned()),
+                licence_badge(licence),
+                true,
+                p,
+            )
+        })
+        .collect(),
+        p,
+    );
+
     vec![
         app_card,
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Privacy & Runtime", p))
-            .child(privacy_card),
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(section_label("Theme Credits & Licenses", p))
-            .child(credits_card),
-        footer,
+        group("Privacy", privacy_card, p),
+        group("Theme credits & licences", credits_card, p),
     ]
 }
 
@@ -2185,6 +3268,25 @@ fn render_open_dropdown(
                 },
             ))
         }
+        (SettingsSection::General, Some(SettingsDropdown::PopToRoot)) => {
+            let options = POP_TO_ROOT_OPTIONS
+                .iter()
+                .map(|&(secs, label)| (label.to_owned(), s.prefs.pop_to_root_secs == secs))
+                .collect();
+            Some(dropdown_popover(
+                "menu-pop-to-root",
+                "dropdown-pop-to-root",
+                "Pop to root search after",
+                options,
+                p,
+                |st, idx, tx| {
+                    if let Some(&(secs, _)) = POP_TO_ROOT_OPTIONS.get(idx) {
+                        st.prefs.pop_to_root_secs = secs;
+                        sync_prefs_and_launcher(st, tx);
+                    }
+                },
+            ))
+        }
         _ => None,
     }
 }
@@ -2221,14 +3323,18 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         _ => None,
     };
 
+    ROW_QUERY.with(|q| {
+        *q.borrow_mut() = s.ui.sidebar_query.text.trim().to_ascii_lowercase();
+    });
     let section_blocks = match s.ui.section {
         SettingsSection::General => render_general_section(s, &p),
         SettingsSection::Themes => render_themes_section(s, &available_themes, system_dark, &p),
         SettingsSection::Clipboard => render_clipboard_section(s, &p),
         SettingsSection::Snippets => render_snippets_section(s, &p),
-        SettingsSection::Commands => render_commands_section(&p),
-        SettingsSection::Advanced => render_advanced_section(&p),
-        SettingsSection::About => render_about_section(s, &p),
+        SettingsSection::Notes => render_notes_section(s, &p),
+        SettingsSection::Commands => render_commands_section(s, &p),
+        SettingsSection::Advanced => render_advanced_section(s, &p),
+        SettingsSection::About => render_about_section(&p),
     };
 
     let mut content = col()
@@ -2263,4 +3369,781 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     }
 
     root
+}
+
+// ----- Notes (WS 11) ------------------------------------------------------------------------
+
+const NOTES_FONT_SIZES: [f32; 4] = [12.0, 14.0, 16.0, 18.0];
+
+fn update_notes_settings(st: &mut SettingsState, f: impl FnOnce(&mut launch_notes::NotesSettings)) {
+    if let Some(link) = &st.notes {
+        let mut settings = link.settings();
+        f(&mut settings);
+        link.apply_settings(settings);
+    }
+}
+
+fn render_notes_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let Some(link) = &s.notes else {
+        return vec![settings_card(
+            "notes-unavailable-card",
+            vec![setting_row(
+                "Notes",
+                Some("The notes window is not running.".to_owned()),
+                el(),
+                false,
+                p,
+            )],
+            p,
+        )];
+    };
+    let (settings, total, pinned, path) = {
+        let store = link.lock();
+        (
+            store.settings().clone(),
+            store.len(),
+            store.notes().iter().filter(|n| n.pinned).count(),
+            store.store_path(),
+        )
+    };
+    let font_idx = NOTES_FONT_SIZES
+        .iter()
+        .position(|f| (*f - settings.font_size).abs() < 0.5)
+        .unwrap_or(1);
+
+    let main_card = settings_card(
+        "notes-main-card",
+        vec![
+            setting_row(
+                "Hotkey",
+                Some("Global shortcut to show or hide notes".to_owned()),
+                render_shortcut_recorder_hug(
+                    "shortcut-notes",
+                    "Notes hotkey",
+                    &s.notes_recorder,
+                    p,
+                    |st: &mut SettingsState| &mut st.notes_recorder,
+                    |st: &mut SettingsState, next, _tx| {
+                        let Some(link) = st.notes.clone() else {
+                            return Err("The notes window is not running.".to_owned());
+                        };
+                        link.rebind_shortcut(next)?;
+                        let canonical = next.map(ToString::to_string).unwrap_or_default();
+                        update_notes_settings(st, |n| n.shortcut = canonical);
+                        Ok(())
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Float above all windows",
+                Some("Keep the notes window on top of other apps".to_owned()),
+                toggle_switch(
+                    "toggle-notes-float",
+                    "Float above all windows",
+                    settings.float_on_top,
+                    true,
+                    p,
+                    |st, _| update_notes_settings(st, |n| n.float_on_top = !n.float_on_top),
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Font size",
+                Some("Editor text size in points".to_owned()),
+                segmented_control(
+                    "notes-font-size",
+                    &["12", "14", "16", "18"],
+                    font_idx,
+                    true,
+                    p,
+                    |st, idx, _| {
+                        let size = NOTES_FONT_SIZES[idx.min(NOTES_FONT_SIZES.len() - 1)];
+                        update_notes_settings(st, |n| n.font_size = size);
+                    },
+                ),
+                true,
+                p,
+            ),
+        ],
+        p,
+    );
+
+    let path_label = path
+        .as_ref()
+        .map_or_else(|| "In-memory (preview)".to_owned(), |p| abbreviate_home(p));
+    let storage_card = settings_card(
+        "notes-storage-card",
+        vec![
+            setting_row_styled_hint(
+                "Location",
+                Some(path_label),
+                true,
+                secondary_button(
+                    "notes-reveal",
+                    "Reveal",
+                    false,
+                    path.is_some(),
+                    p,
+                    |st, tx| {
+                        if let Some(path) = st.notes.as_ref().and_then(|l| l.lock().store_path()) {
+                            let _ = tx.reveal_path(path);
+                        }
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Saved notes",
+                Some(format!(
+                    "{total} {} · {pinned} pinned",
+                    if total == 1 { "note" } else { "notes" }
+                )),
+                secondary_button("notes-open", "Open Notes", false, true, p, |st, _| {
+                    if let Some(link) = &st.notes {
+                        link.open();
+                    }
+                }),
+                true,
+                p,
+            ),
+        ],
+        p,
+    );
+
+    vec![
+        group("Notes window", main_card, p),
+        group("Storage", storage_card, p),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use launch_clipboard::ClipboardConfig;
+    use launch_core::load_prefs;
+    use rune::accesskit::{Action, ActionData, Toggled};
+    use rune::{App, AppSpec, Env, Runtime};
+
+    struct Harness {
+        rt: Runtime<SettingsState>,
+        t: f64,
+        dir: PathBuf,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Harness {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "launch-settings-{name}-{}-{}",
+                std::process::id(),
+                now_unix_secs()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp data dir");
+            let l_app = App::new(AppSpec::<Launcher>::new(
+                "Launch",
+                (crate::LAUNCHER_WIDTH, crate::LAUNCHER_HEIGHT),
+                || unreachable!(),
+                crate::launcher_view,
+            ));
+            let prefs = UserPrefs::default();
+            let state = SettingsState {
+                app_count: 6,
+                discovery_ms: 0.4,
+                launcher: l_app.handle(),
+                launcher_recorder: ShortcutRecorderModel::from_accel(&prefs.launcher_shortcut),
+                clipboard_recorder: ShortcutRecorderModel::from_accel(&prefs.clipboard_shortcut),
+                snippets_recorder: ShortcutRecorderModel::from_accel(&prefs.snippets_shortcut),
+                prefs,
+                data_dir: dir.clone(),
+                persist_prefs: true,
+                theme_cache: RefCell::new(ThemeCache::default()),
+                ui: SettingsUiState::default(),
+                notes: None,
+                notes_recorder: ShortcutRecorderModel::default(),
+                clipboard_store: Arc::new(Mutex::new(ClipboardStore::in_memory(
+                    Vec::new(),
+                    None,
+                    ClipboardConfig::default(),
+                ))),
+                clipboard_revision: Arc::new(AtomicU64::new(1)),
+                snippet_store: Arc::new(Mutex::new(SnippetStore::in_memory(Vec::new()))),
+                shortcut_registry: Arc::new(Mutex::new(ShortcutRegistry::default())),
+                expansion_status: ExpansionStatus::IdleNoKeywords,
+                post_access_granted: true,
+                input_access_granted: true,
+            };
+            let mut rt = Runtime::new(
+                state,
+                settings_view,
+                (crate::SETTINGS_WIDTH, crate::SETTINGS_HEIGHT),
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+            Self { rt, t: 0.0, dir }
+        }
+
+        fn frame(&mut self) {
+            self.t += 0.016;
+            // Tests also mutate state directly; rebuild the view so the tree reflects it.
+            self.rt.invalidate();
+            self.rt.frame(self.t);
+        }
+
+        fn click(&mut self, key: &str) {
+            assert!(
+                self.rt.accessibility_action(key, Action::Click, None),
+                "expected `{key}` to accept an accessibility click"
+            );
+            self.frame();
+        }
+
+        fn open_section(&mut self, section: SettingsSection) {
+            self.click(section.key());
+            assert_eq!(self.rt.state.ui.section, section);
+        }
+
+        fn has_key(&self, key: &str) -> bool {
+            self.rt
+                .accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.author_id() == Some(key))
+        }
+
+        fn toggled(&self, key: &str) -> Option<Toggled> {
+            self.rt
+                .accessibility_tree()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(key))
+                .and_then(|(_, n)| n.toggled())
+        }
+
+        fn saved(&self) -> UserPrefs {
+            load_prefs(&self.dir)
+        }
+
+        fn store_config(&self) -> ClipboardConfig {
+            self.rt
+                .state
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config()
+                .clone()
+        }
+    }
+
+    #[test]
+    fn sections_expose_vector_icons() {
+        let icons: Vec<Glyph> = SettingsSection::ALL.iter().map(|s| s.icon()).collect();
+        assert_eq!(
+            icons,
+            vec![
+                Glyph::Gear,
+                Glyph::Palette,
+                Glyph::Clipboard,
+                Glyph::Code,
+                Glyph::TextLines,
+                Glyph::Terminal,
+                Glyph::Sliders,
+                Glyph::Info,
+            ]
+        );
+    }
+
+    #[test]
+    fn general_section_controls_are_live_and_persist() {
+        let mut h = Harness::new("general");
+        assert_eq!(h.rt.state.ui.section, SettingsSection::General);
+        assert!(
+            !h.has_key("open-launcher"),
+            "General must not show the leftover Open Launcher button"
+        );
+
+        h.click("seg-text-size-1");
+        assert_eq!(h.rt.state.prefs.text_scale, TextScale::Large);
+        h.click("seg-window-mode-1");
+        assert_eq!(h.rt.state.prefs.window_mode, WindowMode::Compact);
+        h.click("seg-window-position-1");
+        assert_eq!(h.rt.state.prefs.window_position, WindowPosition::Center);
+        h.click("seg-nav-keys-1");
+        assert_eq!(h.rt.state.prefs.nav_style, NavStyle::Vim);
+
+        assert_eq!(h.toggled("toggle-show-menu-bar"), Some(Toggled::True));
+        h.click("toggle-show-menu-bar");
+        assert!(!h.rt.state.prefs.show_menu_bar);
+        assert_eq!(h.toggled("toggle-show-menu-bar"), Some(Toggled::False));
+
+        h.click("dropdown-pop-to-root");
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::PopToRoot)
+        );
+        h.click("menu-pop-to-root-opt-1");
+        assert_eq!(h.rt.state.prefs.pop_to_root_secs, 15);
+        assert_eq!(h.rt.state.ui.open_dropdown, None);
+
+        let saved = h.saved();
+        assert_eq!(saved.text_scale, TextScale::Large);
+        assert_eq!(saved.window_mode, WindowMode::Compact);
+        assert_eq!(saved.window_position, WindowPosition::Center);
+        assert_eq!(saved.nav_style, NavStyle::Vim);
+        assert!(!saved.show_menu_bar);
+        assert_eq!(saved.pop_to_root_secs, 15);
+    }
+
+    #[test]
+    fn disabled_launch_at_login_reads_off_and_ignores_clicks() {
+        let mut h = Harness::new("login");
+        assert_eq!(h.toggled("toggle-launch-at-login"), Some(Toggled::False));
+        let before = h.rt.state.prefs.clone();
+        let _ =
+            h.rt.accessibility_action("toggle-launch-at-login", Action::Click, None);
+        h.frame();
+        assert_eq!(h.toggled("toggle-launch-at-login"), Some(Toggled::False));
+        assert_eq!(h.rt.state.prefs, before);
+    }
+
+    #[test]
+    fn clipboard_behavior_and_blacklist_update_prefs_and_store() {
+        let mut h = Harness::new("clipboard");
+        h.open_section(SettingsSection::Clipboard);
+
+        h.click("seg-clip-primary-1");
+        assert_eq!(
+            h.rt.state.prefs.clipboard_primary,
+            ClipboardPrimaryAction::Paste
+        );
+        h.click("toggle-clip-bump");
+        assert!(!h.rt.state.prefs.clipboard_bump_on_use);
+        h.click("toggle-clip-concealed");
+        assert!(!h.rt.state.prefs.clipboard_skip_concealed);
+        assert!(!h.store_config().skip_concealed);
+
+        // Apps are added through the native picker only (no raw bundle-id field). The picker
+        // is a no-op under test, so the button must not change anything.
+        assert!(h.has_key("clip-bl-choose"));
+        assert!(!h.has_key("clip-bl-input"));
+        let before = h.rt.state.prefs.clipboard_blacklist.clone();
+        h.click("clip-bl-choose");
+        assert_eq!(h.rt.state.prefs.clipboard_blacklist, before);
+
+        assert!(add_blacklist_entry(
+            &mut h.rt.state.prefs,
+            "  com.example.Test  "
+        ));
+        // Case-insensitive duplicates are rejected.
+        assert!(!add_blacklist_entry(
+            &mut h.rt.state.prefs,
+            "COM.EXAMPLE.TEST"
+        ));
+        h.frame();
+        assert!(
+            h.rt.state
+                .prefs
+                .clipboard_blacklist
+                .contains(&"com.example.Test".to_owned())
+        );
+        // Default bundle ids resolve to friendly names even without Launch Services.
+        let names: Vec<String> =
+            h.rt.state
+                .ui
+                .app_info
+                .borrow()
+                .values()
+                .map(|info| info.name.clone())
+                .collect();
+        assert!(names.contains(&"Keychain Access".to_owned()), "{names:?}");
+        assert!(names.contains(&"Test".to_owned()), "{names:?}");
+
+        let idx =
+            h.rt.state
+                .prefs
+                .clipboard_blacklist
+                .iter()
+                .position(|b| b == "com.example.Test")
+                .expect("added bundle id");
+        h.click(&format!("clip-bl-rm-{idx}"));
+        assert!(
+            !h.rt
+                .state
+                .prefs
+                .clipboard_blacklist
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case("com.example.Test"))
+        );
+        assert!(
+            !h.store_config()
+                .app_blacklist
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case("com.example.Test"))
+        );
+
+        let saved = h.saved();
+        assert_eq!(saved.clipboard_primary, ClipboardPrimaryAction::Paste);
+        assert!(!saved.clipboard_bump_on_use);
+        assert!(!saved.clipboard_skip_concealed);
+        assert_eq!(
+            saved.clipboard_blacklist,
+            h.rt.state.prefs.clipboard_blacklist
+        );
+    }
+
+    #[test]
+    fn snippets_behavior_controls_update_prefs() {
+        let mut h = Harness::new("snippets");
+        h.open_section(SettingsSection::Snippets);
+        h.click("seg-snip-trigger-0");
+        assert_eq!(
+            h.rt.state.prefs.snippets_expand_trigger,
+            SnippetExpandTrigger::AsTyped
+        );
+        h.click("toggle-snip-restore-clip");
+        assert!(!h.rt.state.prefs.snippets_restore_clipboard);
+        let saved = h.saved();
+        assert_eq!(saved.snippets_expand_trigger, SnippetExpandTrigger::AsTyped);
+        assert!(!saved.snippets_restore_clipboard);
+    }
+
+    #[test]
+    fn commands_toggle_alias_and_search_paths_update_prefs() {
+        let mut h = Harness::new("commands");
+        h.open_section(SettingsSection::Commands);
+        for cmd in crate::BUILTIN_COMMANDS {
+            assert!(h.has_key(&format!("cmd-enable-{}", cmd.id)));
+            assert!(h.has_key(&format!("cmd-hotkey-{}", cmd.id)));
+            assert!(h.has_key(&format!("cmd-alias-{}", cmd.id)));
+        }
+
+        h.click("cmd-enable-builtin:clipboard");
+        assert!(!h.rt.state.prefs.command_pref("builtin:clipboard").enabled);
+        assert_eq!(
+            h.toggled("cmd-enable-builtin:clipboard"),
+            Some(Toggled::False)
+        );
+        assert!(!h.saved().command_pref("builtin:clipboard").enabled);
+        h.click("cmd-enable-builtin:clipboard");
+        assert!(h.rt.state.prefs.command_pref("builtin:clipboard").enabled);
+
+        assert!(h.rt.accessibility_action(
+            "cmd-alias-builtin:snippets",
+            Action::SetValue,
+            Some(ActionData::Value("  sn ".into())),
+        ));
+        h.frame();
+        assert_eq!(
+            h.rt.state.prefs.command_pref("builtin:snippets").alias,
+            "sn"
+        );
+        assert_eq!(h.saved().command_pref("builtin:snippets").alias, "sn");
+
+        // Folders are added only through the native picker (a no-op under test).
+        assert!(h.has_key("cmd-scope-add-folder"));
+        assert!(h.has_key("cmd-scope-rescan"));
+        assert!(!h.has_key("cmd-scope-input"));
+        let path = PathBuf::from("/tmp/launch-settings-test-apps");
+        assert!(add_search_path(&mut h.rt.state.prefs, path.clone()));
+        assert!(!add_search_path(&mut h.rt.state.prefs, path.clone()));
+        h.frame();
+        assert!(h.rt.state.prefs.app_search_paths.contains(&path));
+
+        let idx =
+            h.rt.state
+                .prefs
+                .app_search_paths
+                .iter()
+                .position(|p| p == &path)
+                .expect("added search path");
+        h.click(&format!("cmd-scope-rm-{idx}"));
+        assert!(!h.rt.state.prefs.app_search_paths.contains(&path));
+        assert!(!h.saved().app_search_paths.contains(&path));
+    }
+
+    #[test]
+    fn shortcut_collisions_cover_app_slots_and_enabled_commands() {
+        let mut h = Harness::new("collisions");
+        let st = &mut h.rt.state;
+        let launcher_sc: Shortcut = st.prefs.launcher_shortcut.parse().expect("launcher accel");
+        assert!(
+            check_shortcut_collision(st, ShortcutSlot::Command("builtin:clipboard"), &launcher_sc)
+                .is_err()
+        );
+        assert!(
+            check_shortcut_collision(
+                st,
+                ShortcutSlot::App(AppShortcutSlot::Launcher),
+                &launcher_sc
+            )
+            .is_ok()
+        );
+
+        let cmd_sc: Shortcut = "cmd+shift+k".parse().expect("command accel");
+        st.prefs
+            .commands
+            .entry("builtin:snippets".to_owned())
+            .or_default()
+            .hotkey = cmd_sc.to_string();
+        let err = check_shortcut_collision(st, ShortcutSlot::Command("builtin:clipboard"), &cmd_sc)
+            .expect_err("enabled command hotkey collides");
+        assert!(err.contains("Snippets"), "{err}");
+        assert!(
+            check_shortcut_collision(st, ShortcutSlot::Command("builtin:snippets"), &cmd_sc)
+                .is_ok()
+        );
+        assert!(
+            check_shortcut_collision(st, ShortcutSlot::App(AppShortcutSlot::Clipboard), &cmd_sc)
+                .is_err()
+        );
+
+        st.prefs
+            .commands
+            .entry("builtin:snippets".to_owned())
+            .or_default()
+            .enabled = false;
+        assert!(
+            check_shortcut_collision(st, ShortcutSlot::Command("builtin:clipboard"), &cmd_sc)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn advanced_controls_update_prefs_and_phase3_stays_disabled() {
+        let mut h = Harness::new("advanced");
+        h.open_section(SettingsSection::Advanced);
+        h.click("seg-search-sensitivity-2");
+        assert_eq!(h.rt.state.prefs.search_sensitivity, SearchSensitivity::High);
+        h.click("toggle-suggestions");
+        assert!(!h.rt.state.prefs.show_suggestions);
+        h.click("toggle-answer-cards");
+        assert!(!h.rt.state.prefs.answer_cards);
+        h.click("seg-week-start-1");
+        assert_eq!(h.rt.state.prefs.week_start, WeekStart::Sunday);
+        h.click("seg-time-format-1");
+        assert_eq!(h.rt.state.prefs.time_format, TimeFormat::H12);
+
+        let before = h.rt.state.prefs.clone();
+        let _ =
+            h.rt.accessibility_action("seg-decimal-sep-1", Action::Click, None);
+        let _ =
+            h.rt.accessibility_action("adv-reset-btn", Action::Click, None);
+        h.frame();
+        assert_eq!(h.rt.state.prefs, before);
+
+        let saved = h.saved();
+        assert_eq!(saved.search_sensitivity, SearchSensitivity::High);
+        assert!(!saved.show_suggestions);
+        assert!(!saved.answer_cards);
+        assert_eq!(saved.week_start, WeekStart::Sunday);
+        assert_eq!(saved.time_format, TimeFormat::H12);
+    }
+
+    #[test]
+    fn row_keys_are_stable_slugs() {
+        assert_eq!(row_key("Keep history for"), "row-keep-history-for");
+        assert_eq!(
+            row_key("Skip concealed & transient items"),
+            "row-skip-concealed-transient-items"
+        );
+        assert_eq!(row_key("  Accent colour  "), "row-accent-colour");
+    }
+
+    #[test]
+    fn search_matches_section_titles_and_row_labels() {
+        let hits = search_settings("clip");
+        let sections: Vec<SettingsSection> = hits.iter().map(|h| h.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                SettingsSection::Clipboard,
+                SettingsSection::Snippets,
+                SettingsSection::Commands
+            ]
+        );
+        let snippets = &hits[1];
+        assert_eq!(
+            snippets.rows,
+            vec![(
+                "Restore clipboard after expanding".to_owned(),
+                "row-restore-clipboard-after-expanding".to_owned()
+            )]
+        );
+        assert!(
+            hits[2]
+                .rows
+                .iter()
+                .any(|(label, key)| label == "Clipboard History"
+                    && key == "cmd-row-builtin:clipboard")
+        );
+
+        let accent = search_settings("ACCENT");
+        assert_eq!(accent.len(), 1);
+        assert_eq!(accent[0].section, SettingsSection::Themes);
+        assert_eq!(accent[0].rows[0].1, "row-accent-colour");
+
+        assert!(search_settings("zzzz-nothing").is_empty());
+        assert_eq!(search_settings("  ").len(), SettingsSection::ALL.len());
+    }
+
+    #[test]
+    fn sidebar_search_filters_sections_and_selects_a_result() {
+        let mut h = Harness::new("search");
+        // Sidebar order: General, Themes, Clipboard History, Snippets, Notes, Commands,
+        // Advanced, About.
+        assert_eq!(
+            SettingsSection::ALL.map(SettingsSection::title),
+            [
+                "General",
+                "Themes",
+                "Clipboard History",
+                "Snippets",
+                "Notes",
+                "Commands",
+                "Advanced",
+                "About"
+            ]
+        );
+        assert!(h.rt.accessibility_action(
+            "settings-search",
+            Action::SetValue,
+            Some(ActionData::Value("clip".into())),
+        ));
+        h.frame();
+        assert!(h.has_key(SettingsSection::Clipboard.key()));
+        assert!(h.has_key(SettingsSection::Snippets.key()));
+        assert!(!h.has_key(SettingsSection::General.key()));
+        assert!(!h.has_key(SettingsSection::About.key()));
+        // The content pane follows the first result when the current section drops out.
+        assert_eq!(h.rt.state.ui.section, SettingsSection::Clipboard);
+        // Row results jump to their section.
+        assert!(h.has_key("settings-nav-snippets-hit-0"));
+        h.click("settings-nav-snippets-hit-0");
+        assert_eq!(h.rt.state.ui.section, SettingsSection::Snippets);
+        assert!(h.has_key("row-restore-clipboard-after-expanding"));
+
+        assert!(h.rt.accessibility_action(
+            "settings-search",
+            Action::SetValue,
+            Some(ActionData::Value("qqqq".into())),
+        ));
+        h.frame();
+        assert!(h.has_key("settings-search-empty"));
+        assert!(!h.has_key(SettingsSection::Snippets.key()));
+    }
+
+    #[test]
+    fn theme_filter_and_inline_appearance_dropdowns() {
+        let mut h = Harness::new("theme-filter");
+        h.open_section(SettingsSection::Themes);
+        assert!(!h.has_key("dropdown-theme-dark"));
+        assert!(!h.has_key("dropdown-theme-light"));
+
+        h.click("seg-theme-filter-2");
+        assert_eq!(h.rt.state.ui.theme_filter, ThemeFilter::Light);
+        assert!(h.has_key("theme-light"));
+        assert!(!h.has_key(&format!(
+            "theme-{}",
+            ThemeRef::TOKYO_NIGHT.to_ascii_lowercase()
+        )));
+        h.click("seg-theme-filter-1");
+        assert!(!h.has_key("theme-light"));
+        h.click("seg-theme-filter-0");
+        assert!(h.has_key("theme-light"));
+
+        h.click("toggle-match-system");
+        assert!(h.has_key("dropdown-theme-dark"));
+        assert!(h.has_key("dropdown-theme-light"));
+        h.click("dropdown-theme-light");
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::ThemeLight)
+        );
+        let light_idx = list_available_themes(&h.dir)
+            .iter()
+            .position(|e| e.id.eq_ignore_ascii_case(ThemeRef::LIGHT))
+            .expect("bundled Light theme");
+        h.click(&format!("menu-theme-light-opt-{light_idx}"));
+        assert_eq!(h.rt.state.ui.open_dropdown, None);
+        assert!(
+            h.rt.state
+                .prefs
+                .theme_light
+                .as_str()
+                .eq_ignore_ascii_case(ThemeRef::LIGHT)
+        );
+        h.click("toggle-match-system");
+        assert!(!h.has_key("dropdown-theme-dark"));
+        assert_eq!(h.rt.state.ui.open_dropdown, None);
+    }
+
+    #[test]
+    fn about_has_privacy_checks_and_no_open_launcher() {
+        let mut h = Harness::new("about");
+        h.open_section(SettingsSection::About);
+        assert!(!h.has_key("about-open-launcher"));
+        for label in [
+            "No network requests",
+            "No telemetry",
+            "No cloud sync",
+            "One native process",
+        ] {
+            assert!(h.has_key(&row_key(label)), "missing privacy row {label}");
+        }
+        for theme in [
+            "Tokyo Night",
+            "Adventure",
+            "Graphite",
+            "Light",
+            "Night City",
+        ] {
+            assert!(h.has_key(&row_key(theme)), "missing credit row {theme}");
+        }
+        assert!(!h.has_key(&row_key("Ghostty theme format")));
+        assert!(h.has_key("quit-app"));
+    }
+
+    #[test]
+    fn home_paths_are_abbreviated() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        assert_eq!(
+            abbreviate_home(&home.join("Applications")),
+            "~/Applications"
+        );
+        assert_eq!(abbreviate_home(&home), "~");
+        assert_eq!(
+            abbreviate_home(std::path::Path::new("/Applications")),
+            "/Applications"
+        );
+    }
+
+    #[test]
+    fn match_system_appearance_forces_launch_source() {
+        let mut h = Harness::new("themes");
+        h.rt.state.prefs.theme_source = ThemeSource::Ghostty;
+        h.open_section(SettingsSection::Themes);
+        assert!(!h.rt.state.prefs.match_system_appearance);
+        h.click("toggle-match-system");
+        assert!(h.rt.state.prefs.match_system_appearance);
+        assert_eq!(h.rt.state.prefs.theme_source, ThemeSource::Launch);
+        for id in ThemeRef::BUNDLED {
+            assert!(
+                h.has_key(&format!("theme-{}", id.to_ascii_lowercase())),
+                "missing bundled theme card {id}"
+            );
+        }
+        assert!(h.has_key("import-theme-btn"));
+        assert!(h.has_key("reveal-themes-folder"));
+    }
 }

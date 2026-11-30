@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use launch_core::{Action, IconRef, ItemId, ItemKind, SearchItem};
+use launch_core::{Action, IconRef, ItemId, ItemKind, SearchItem, SearchSensitivity};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 
@@ -12,29 +12,53 @@ pub struct AppCatalog {
     pub discovery_ms: f64,
 }
 
+pub fn default_app_search_dirs() -> Vec<PathBuf> {
+    launch_core::default_app_search_paths()
+}
+
 impl AppCatalog {
     pub fn discover() -> Self {
+        let mut catalog = Self::discover_in(&default_app_search_dirs());
+        if catalog.items.is_empty() {
+            catalog.items = sample_apps();
+        }
+        catalog
+    }
+
+    pub fn discover_in(dirs: &[PathBuf]) -> Self {
         let started = Instant::now();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
-        for dir in app_search_dirs() {
-            collect_bundles_in(&dir, 0, &mut seen, &mut items);
+        let mut include_finder = false;
+        let core_services = Path::new("/System/Library/CoreServices");
+        let core_services_apps = Path::new("/System/Library/CoreServices/Applications");
+
+        for dir in dirs {
+            let expanded = expand_tilde(dir);
+            if expanded == core_services || expanded == core_services_apps {
+                include_finder = true;
+            }
+            collect_bundles_in(&expanded, 0, &mut seen, &mut items);
         }
-        let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
-        if finder.exists() {
-            let canonical = std::fs::canonicalize(&finder).unwrap_or(finder);
-            if seen.insert(canonical.clone()) {
-                items.push(SearchItem {
-                    id: ItemId(format!("app:{}", canonical.display())),
-                    kind: ItemKind::App,
-                    title: "Finder".to_owned(),
-                    subtitle: "/System/Library/CoreServices".to_owned(),
-                    icon: IconRef::AppBundle(canonical.clone()),
-                    keywords: vec!["finder".to_owned()],
-                    actions: vec![Action::OpenPath(canonical)],
-                });
+
+        if include_finder {
+            let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
+            if finder.exists() {
+                let canonical = std::fs::canonicalize(&finder).unwrap_or(finder);
+                if seen.insert(canonical.clone()) {
+                    items.push(SearchItem {
+                        id: ItemId(format!("app:{}", canonical.display())),
+                        kind: ItemKind::App,
+                        title: "Finder".to_owned(),
+                        subtitle: "/System/Library/CoreServices".to_owned(),
+                        icon: IconRef::AppBundle(canonical.clone()),
+                        keywords: vec!["finder".to_owned()],
+                        actions: vec![Action::OpenPath(canonical)],
+                    });
+                }
             }
         }
+
         items.sort_by(|a, b| {
             a.title
                 .to_lowercase()
@@ -42,9 +66,6 @@ impl AppCatalog {
                 .then_with(|| a.id.0.cmp(&b.id.0))
         });
         let discovery_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if items.is_empty() {
-            items = sample_apps();
-        }
         Self {
             items,
             discovery_ms,
@@ -63,54 +84,128 @@ impl AppCatalog {
     }
 }
 
-pub fn filter_items(matcher: &mut Matcher, items: &[SearchItem], query: &str) -> Vec<usize> {
+fn min_score_for(sensitivity: SearchSensitivity, query_chars: usize) -> u32 {
+    match sensitivity {
+        SearchSensitivity::Low => 0,
+        SearchSensitivity::Medium => {
+            if query_chars <= 1 {
+                0
+            } else {
+                (query_chars as u32).saturating_mul(14)
+            }
+        }
+        SearchSensitivity::High => {
+            if query_chars <= 1 {
+                20
+            } else {
+                (query_chars as u32).saturating_mul(24)
+            }
+        }
+    }
+}
+
+pub fn filter_items_with_options(
+    matcher: &mut Matcher,
+    items: &[SearchItem],
+    query: &str,
+    sensitivity: SearchSensitivity,
+    aliases: &HashMap<String, String>,
+) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return (0..items.len()).collect();
     }
+    let query_chars = trimmed.chars().count();
+    let min_score = min_score_for(sensitivity, query_chars);
     let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
     let mut buf = Vec::new();
     let mut scored: Vec<(u32, u8, usize, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
+            let alias_opt = aliases
+                .get(&item.id.0)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let exact_alias = alias_opt.is_some_and(|a| a.eq_ignore_ascii_case(trimmed));
+            let exact_kw = item
+                .keywords
+                .iter()
+                .any(|kw| kw.eq_ignore_ascii_case(trimmed));
             let title_score = pattern.score(Utf32Str::new(&item.title, &mut buf), matcher);
             let kw_score = item
                 .keywords
                 .iter()
                 .filter_map(|kw| pattern.score(Utf32Str::new(kw, &mut buf), matcher))
                 .max();
-            let exact_kw = item
-                .keywords
-                .iter()
-                .any(|kw| kw.eq_ignore_ascii_case(trimmed));
-            let (best, priority) = match (title_score, kw_score) {
-                (Some(t), Some(k)) => {
-                    if exact_kw {
-                        (t.max(k), 0)
-                    } else if t >= k {
-                        (t, 1)
-                    } else {
-                        (k, 2)
-                    }
-                }
-                (Some(t), None) => (t, 1),
-                (None, Some(k)) => (k, if exact_kw { 0 } else { 2 }),
-                (None, None) => return None,
+            let alias_score =
+                alias_opt.and_then(|alias| pattern.score(Utf32Str::new(alias, &mut buf), matcher));
+            let aux_score = match (kw_score, alias_score) {
+                (Some(k), Some(a)) => Some(k.max(a)),
+                (Some(k), None) => Some(k),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
             };
-            Some((best, priority, item.title.len(), idx))
+
+            let (best, tier) = if exact_alias {
+                let best = title_score
+                    .into_iter()
+                    .chain(aux_score)
+                    .max()
+                    .unwrap_or(0)
+                    .max(10_000);
+                (best, 0_u8)
+            } else if exact_kw {
+                let best = title_score.into_iter().chain(aux_score).max().unwrap_or(0);
+                (best, 1_u8)
+            } else {
+                match (title_score, aux_score) {
+                    (Some(t), Some(a)) => {
+                        let (best, tier) = if t >= a { (t, 2_u8) } else { (a, 3_u8) };
+                        if best < min_score {
+                            return None;
+                        }
+                        (best, tier)
+                    }
+                    (Some(t), None) => {
+                        if t < min_score {
+                            return None;
+                        }
+                        (t, 2_u8)
+                    }
+                    (None, Some(a)) => {
+                        if a < min_score {
+                            return None;
+                        }
+                        (a, 3_u8)
+                    }
+                    (None, None) => return None,
+                }
+            };
+            Some((best, tier, item.title.len(), idx))
         })
         .collect();
+
     scored.sort_by(|a, b| {
-        a.1.eq(&0)
-            .cmp(&b.1.eq(&0))
-            .reverse()
+        b.1.eq(&0)
+            .cmp(&a.1.eq(&0))
+            .then_with(|| b.1.eq(&1).cmp(&a.1.eq(&1)))
             .then_with(|| b.0.cmp(&a.0))
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
     scored.into_iter().map(|(_, _, _, idx)| idx).collect()
+}
+
+pub fn filter_items(matcher: &mut Matcher, items: &[SearchItem], query: &str) -> Vec<usize> {
+    filter_items_with_options(
+        matcher,
+        items,
+        query,
+        SearchSensitivity::Low,
+        &HashMap::new(),
+    )
 }
 
 pub fn sample_apps() -> Vec<SearchItem> {
@@ -172,20 +267,26 @@ pub fn stress_apps(count: usize) -> Vec<SearchItem> {
         .collect()
 }
 
-fn app_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![
-        PathBuf::from("/Applications"),
-        PathBuf::from("/Applications/Utilities"),
-        PathBuf::from("/System/Applications"),
-        PathBuf::from("/System/Applications/Utilities"),
-        PathBuf::from("/System/Library/CoreServices/Applications"),
-    ];
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+fn expand_tilde(dir: &Path) -> PathBuf {
+    let Some(raw) = dir.to_str() else {
+        return dir.to_path_buf();
+    };
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
     {
-        dirs.push(PathBuf::from(home).join("Applications"));
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(rest);
+        }
+    } else if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    dirs
+    dir.to_path_buf()
 }
 
 fn collect_bundles_in(
