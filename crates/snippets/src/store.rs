@@ -84,6 +84,23 @@ impl SnippetStore {
         self.snippets.iter().find(|s| s.id == id)
     }
 
+    /// Finds a snippet for `{snippet:NAME}`: exact keyword first, then title (both
+    /// case-insensitive).
+    pub fn find_by_name(&self, name: &str) -> Option<&Snippet> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.snippets
+            .iter()
+            .find(|s| !s.keyword.is_empty() && s.keyword.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                self.snippets
+                    .iter()
+                    .find(|s| s.title.trim().eq_ignore_ascii_case(name))
+            })
+    }
+
     pub fn pinned_count(&self) -> usize {
         self.snippets.iter().filter(|s| s.pinned).count()
     }

@@ -83,6 +83,7 @@ pub enum SettingsSection {
     Themes,
     Clipboard,
     Snippets,
+    Quicklinks,
     Notes,
     Commands,
     Advanced,
@@ -90,11 +91,12 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 9] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
         SettingsSection::Snippets,
+        SettingsSection::Quicklinks,
         SettingsSection::Notes,
         SettingsSection::Commands,
         SettingsSection::Advanced,
@@ -107,6 +109,7 @@ impl SettingsSection {
             SettingsSection::Themes => "settings-nav-themes",
             SettingsSection::Clipboard => "settings-nav-clipboard",
             SettingsSection::Snippets => "settings-nav-snippets",
+            SettingsSection::Quicklinks => "settings-nav-quicklinks",
             SettingsSection::Notes => "settings-nav-notes",
             SettingsSection::Commands => "settings-nav-commands",
             SettingsSection::Advanced => "settings-nav-advanced",
@@ -120,6 +123,7 @@ impl SettingsSection {
             SettingsSection::Themes => "Themes",
             SettingsSection::Clipboard => "Clipboard History",
             SettingsSection::Snippets => "Snippets",
+            SettingsSection::Quicklinks => "Quicklinks",
             SettingsSection::Notes => "Notes",
             SettingsSection::Commands => "Commands",
             SettingsSection::Advanced => "Advanced",
@@ -135,6 +139,9 @@ impl SettingsSection {
             }
             SettingsSection::Clipboard => "Local clipboard capture, retention and storage.",
             SettingsSection::Snippets => "Text expansion, keyword triggers and shortcuts.",
+            SettingsSection::Quicklinks => {
+                "Saved URL templates, web search bangs and default search engine."
+            }
             SettingsSection::Notes => "Floating sticky notes, toggle hotkey and local storage.",
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
@@ -150,6 +157,7 @@ impl SettingsSection {
             SettingsSection::Themes => 2,
             SettingsSection::Clipboard => 1,
             SettingsSection::Snippets => 4,
+            SettingsSection::Quicklinks => crate::quicklinks_view::QUICKLINKS_TILE,
             SettingsSection::Notes => crate::notes_view::NOTES_TILE,
             SettingsSection::Commands => 3,
             SettingsSection::Advanced => 5,
@@ -163,6 +171,7 @@ impl SettingsSection {
             SettingsSection::Themes => Glyph::Palette,
             SettingsSection::Clipboard => Glyph::Clipboard,
             SettingsSection::Snippets => Glyph::Code,
+            SettingsSection::Quicklinks => Glyph::Link,
             SettingsSection::Notes => Glyph::TextLines,
             SettingsSection::Commands => Glyph::Terminal,
             SettingsSection::Advanced => Glyph::Sliders,
@@ -223,6 +232,22 @@ impl SettingsSection {
                 "delimiter",
                 "input monitoring",
                 "shortcut",
+            ],
+            SettingsSection::Quicklinks => &[
+                "quicklinks",
+                "quicklink",
+                "links",
+                "urls",
+                "web search",
+                "bang",
+                "bangs",
+                "search engine",
+                "duckduckgo",
+                "google",
+                "kagi",
+                "brave",
+                "fallback",
+                "storage",
             ],
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
@@ -293,6 +318,13 @@ impl SettingsSection {
                 "Expansion status",
                 "Expand when",
                 "Restore clipboard after expanding",
+            ],
+            SettingsSection::Quicklinks => &[
+                "Default search engine",
+                "Custom search URL",
+                "Show web search fallback",
+                "Saved quicklinks",
+                "Location",
             ],
             SettingsSection::Notes => &[
                 "Hotkey",
@@ -491,6 +523,56 @@ pub enum SettingsDropdown {
     Retention,
     MaxItems,
     PopToRoot,
+    DefaultSearchEngine,
+}
+
+#[derive(Default)]
+pub struct QuicklinksSettingsUi {
+    pub custom_url: TextEdit,
+    pub custom_url_loaded: bool,
+    pub editing: Option<SettingsQuicklinkEditor>,
+}
+
+#[derive(Default)]
+pub struct SettingsQuicklinkEditor {
+    pub editing_id: Option<String>,
+    pub name: TextEdit,
+    pub url: TextEdit,
+    pub alias: TextEdit,
+    pub open_with: Option<(String, String)>,
+    pub icon: launch_quicklinks::QuicklinkIcon,
+    pub error: Option<String>,
+}
+
+impl SettingsQuicklinkEditor {
+    pub fn from_quicklink(q: Option<&launch_quicklinks::Quicklink>) -> Self {
+        match q {
+            Some(q) => Self {
+                editing_id: Some(q.id.clone()),
+                name: TextEdit::new(&q.name),
+                url: TextEdit::new(&q.url_template),
+                alias: TextEdit::new(&q.alias),
+                open_with: q.open_with.clone().map(|id| {
+                    let label = q.open_with_label().unwrap_or_else(|| id.clone());
+                    (id, label)
+                }),
+                icon: q.icon,
+                error: None,
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn draft(&self) -> launch_quicklinks::QuicklinkDraft {
+        launch_quicklinks::QuicklinkDraft {
+            name: self.name.text.clone(),
+            url_template: self.url.text.clone(),
+            open_with: self.open_with.as_ref().map(|(id, _)| id.clone()),
+            open_with_name: self.open_with.as_ref().map(|(_, name)| name.clone()),
+            icon: self.icon,
+            alias: self.alias.text.clone(),
+        }
+    }
 }
 
 pub struct SettingsUiState {
@@ -552,6 +634,17 @@ pub struct SettingsState {
     /// Notes window link (None in unit tests that don't build the notes app).
     pub notes: Option<crate::notes_view::NotesLink>,
     pub notes_recorder: ShortcutRecorderModel,
+    pub quicklinks: crate::quicklinks_view::QuicklinksLink,
+    pub ql_ui: QuicklinksSettingsUi,
+}
+
+fn sync_quicklinks_to_launcher(st: &mut SettingsState) {
+    st.quicklinks.bump();
+    st.launcher.update(|l, _| {
+        l.refresh_items_from_prefs();
+        l.recompute_quicklinks_filter();
+        l.refresh_web_rows();
+    });
 }
 
 fn persist_settings_prefs(st: &SettingsState) {
@@ -3287,6 +3380,31 @@ fn render_open_dropdown(
                 },
             ))
         }
+        (SettingsSection::Quicklinks, Some(SettingsDropdown::DefaultSearchEngine)) => {
+            let current = s.quicklinks.lock().settings().default_engine;
+            let options = launch_quicklinks::SearchEngine::ALL
+                .iter()
+                .map(|&engine| (engine.label().to_owned(), engine == current))
+                .collect();
+            Some(dropdown_popover(
+                "menu-default-engine",
+                "dropdown-default-engine",
+                "Default search engine",
+                options,
+                p,
+                |st, idx, _| {
+                    if let Some(&engine) = launch_quicklinks::SearchEngine::ALL.get(idx) {
+                        {
+                            let mut store = st.quicklinks.lock();
+                            let mut settings = store.settings().clone();
+                            settings.default_engine = engine;
+                            store.set_settings(settings);
+                        }
+                        sync_quicklinks_to_launcher(st);
+                    }
+                },
+            ))
+        }
         _ => None,
     }
 }
@@ -3331,6 +3449,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Themes => render_themes_section(s, &available_themes, system_dark, &p),
         SettingsSection::Clipboard => render_clipboard_section(s, &p),
         SettingsSection::Snippets => render_snippets_section(s, &p),
+        SettingsSection::Quicklinks => render_quicklinks_section(s, &p),
         SettingsSection::Notes => render_notes_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
@@ -3369,6 +3488,641 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     }
 
     root
+}
+
+// ----- Quicklinks (WS 12) -------------------------------------------------------------------
+
+fn save_settings_quicklink(st: &mut SettingsState) {
+    let Some(ed) = st.ql_ui.editing.as_ref() else {
+        return;
+    };
+    let draft = ed.draft();
+    let editing_id = ed.editing_id.clone();
+    let now = launch_quicklinks::now_unix_secs();
+    let result = {
+        let mut store = st.quicklinks.lock();
+        match editing_id.as_deref() {
+            Some(id) => store.update(id, draft, now),
+            None => store.create(draft, now),
+        }
+    };
+    match result {
+        Ok(_) => {
+            st.ql_ui.editing = None;
+            sync_quicklinks_to_launcher(st);
+        }
+        Err(err) => {
+            if let Some(ed) = st.ql_ui.editing.as_mut() {
+                ed.error = Some(err);
+            }
+        }
+    }
+}
+
+fn render_quicklink_editor_card(ed: &SettingsQuicklinkEditor, p: &Palette) -> El {
+    let title = if ed.editing_id.is_some() {
+        "Edit Quicklink"
+    } else {
+        "New Quicklink"
+    };
+    let field_label = |label: &'static str| {
+        text(label)
+            .font(TextStyle::new(11.5, 500.0))
+            .color(p.text_muted)
+    };
+    let input_box = |input: El| {
+        row()
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.bg)
+            .border(1.0, p.border)
+            .child(input)
+    };
+
+    let name_input = text_input(&ed.name, TextStyle::new(12.5, 400.0))
+        .key("ql-settings-edit-name")
+        .label("Quicklink name")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("Search GitHub", p.text_faint)
+        .on_edit(edit_access(|st: &mut SettingsState| {
+            match st.ql_ui.editing.as_mut() {
+                Some(ed) => &mut ed.name,
+                None => &mut st.ui.sidebar_query,
+            }
+        }))
+        .on_input_change(|st: &mut SettingsState, _| {
+            if let Some(ed) = st.ql_ui.editing.as_mut() {
+                ed.error = None;
+            }
+        })
+        .on_submit(|st: &mut SettingsState, _| save_settings_quicklink(st));
+
+    let alias_input = text_input(&ed.alias, TextStyle::new(11.5, 400.0).family(MONO_FAMILY))
+        .key("ql-settings-edit-alias")
+        .label("Quicklink alias")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("gh", p.text_faint)
+        .on_edit(edit_access(|st: &mut SettingsState| {
+            match st.ql_ui.editing.as_mut() {
+                Some(ed) => &mut ed.alias,
+                None => &mut st.ui.sidebar_query,
+            }
+        }))
+        .on_input_change(|st: &mut SettingsState, _| {
+            if let Some(ed) = st.ql_ui.editing.as_mut() {
+                ed.error = None;
+            }
+        })
+        .on_submit(|st: &mut SettingsState, _| save_settings_quicklink(st));
+
+    let name_alias_row = row()
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(field_label("Name"))
+                .child(input_box(name_input)),
+        )
+        .child(
+            col()
+                .w(140.0)
+                .gap(4.0)
+                .child(field_label("Alias (optional)"))
+                .child(compact_input_box(140.0, p, alias_input)),
+        );
+
+    let url_input = text_input(&ed.url, TextStyle::new(11.5, 400.0).family(MONO_FAMILY))
+        .key("ql-settings-edit-url")
+        .label("Quicklink URL")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder(
+            "https://github.com/search?q={argument name=\"query\"}",
+            p.text_faint,
+        )
+        .on_edit(edit_access(|st: &mut SettingsState| {
+            match st.ql_ui.editing.as_mut() {
+                Some(ed) => &mut ed.url,
+                None => &mut st.ui.sidebar_query,
+            }
+        }))
+        .on_input_change(|st: &mut SettingsState, _| {
+            if let Some(ed) = st.ql_ui.editing.as_mut() {
+                ed.error = None;
+            }
+        })
+        .on_submit(|st: &mut SettingsState, _| save_settings_quicklink(st));
+
+    let url_block = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(field_label("URL"))
+                .child(spacer())
+                .child(
+                    text("{argument name=\"query\"} · {clipboard} · {date}")
+                        .font(TextStyle::new(11.0, 400.0).family(MONO_FAMILY))
+                        .color(p.text_faint)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        )
+        .child(input_box(url_input));
+
+    let app_label = ed
+        .open_with
+        .as_ref()
+        .map_or_else(|| "Default browser".to_owned(), |(_, name)| name.clone());
+    let mut app_controls = row().w_full().gap(6.0).center_y().child(
+        row()
+            .key("ql-settings-edit-app")
+            .role("button")
+            .label(format!("Open with: {app_label}"))
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.bg)
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .on_press(|st: &mut SettingsState| {
+                if let Some((bundle_id, name)) =
+                    crate::platform_dialogs::pick_application("Open Quicklink With")
+                    && let Some(ed) = st.ql_ui.editing.as_mut()
+                {
+                    ed.open_with = Some((bundle_id, name));
+                }
+            })
+            .child(
+                text(app_label)
+                    .font(TextStyle::new(12.5, 400.0))
+                    .color(if ed.open_with.is_some() {
+                        p.text
+                    } else {
+                        p.text_muted
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                text("Choose…")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(p.text_faint),
+            ),
+    );
+    if ed.open_with.is_some() {
+        app_controls = app_controls.child(small_button(
+            "ql-settings-edit-app-clear",
+            "Clear",
+            p,
+            |st, _| {
+                if let Some(ed) = st.ql_ui.editing.as_mut() {
+                    ed.open_with = None;
+                }
+            },
+        ));
+    }
+
+    let name_for_tile = if ed.name.text.trim().is_empty() {
+        "Q".to_owned()
+    } else {
+        ed.name.text.clone()
+    };
+    let mut icons_row = row().gap(4.0).center_y();
+    for icon in launch_quicklinks::QuicklinkIcon::ALL {
+        let selected = icon == ed.icon;
+        icons_row = icons_row.child(
+            el().key(format!(
+                "ql-settings-edit-icon-{}",
+                icon.label().to_ascii_lowercase()
+            ))
+            .role("radio")
+            .label(format!("Icon: {}", icon.label()))
+            .checked(selected)
+            .focusable(true)
+            .padding(2.0)
+            .radius(7.0)
+            .border(
+                1.5,
+                if selected {
+                    p.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover(p.hover)
+            .on_press(move |st: &mut SettingsState| {
+                if let Some(ed) = st.ql_ui.editing.as_mut() {
+                    ed.icon = icon;
+                }
+            })
+            .child(crate::quicklinks_view::render_quicklink_tile(
+                icon,
+                &name_for_tile,
+                22.0,
+                5.0,
+                p,
+            )),
+        );
+    }
+
+    let app_icon_row = row()
+        .w_full()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(field_label("Open with"))
+                .child(app_controls),
+        )
+        .child(col().gap(4.0).child(field_label("Icon")).child(icons_row));
+
+    let mut card = col()
+        .key("ql-settings-editor-card")
+        .w_full()
+        .padding(ROW_PAD_X)
+        .gap(10.0)
+        .radius(GROUP_RADIUS)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text))
+        .child(name_alias_row)
+        .child(url_block)
+        .child(app_icon_row);
+
+    if let Some(err) = &ed.error {
+        card = card.child(
+            row()
+                .key("ql-settings-edit-error")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.bg)
+                .border(1.0, p.danger)
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(p.danger))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.danger)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let save_btn = row()
+        .key("ql-settings-edit-save")
+        .role("button")
+        .label("Save Quicklink")
+        .focusable(true)
+        .h(28.0)
+        .px(14.0)
+        .center()
+        .radius(6.0)
+        .fill(p.accent)
+        .on_press(|st: &mut SettingsState| save_settings_quicklink(st))
+        .child(
+            text(if ed.editing_id.is_some() {
+                "Save Changes"
+            } else {
+                "Save"
+            })
+            .font(TextStyle::new(12.5, 600.0))
+            .color(p.accent_text),
+        );
+
+    card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(spacer())
+            .child(secondary_button(
+                "ql-settings-edit-cancel",
+                "Cancel",
+                false,
+                true,
+                p,
+                |st, _| {
+                    st.ql_ui.editing = None;
+                },
+            ))
+            .child(save_btn),
+    )
+}
+
+fn render_quicklinks_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let (settings, items, path) = {
+        let store = s.quicklinks.lock();
+        (
+            store.settings().clone(),
+            store.items().to_vec(),
+            store.store_path(),
+        )
+    };
+    let total = items.len();
+
+    let mut web_rows = vec![setting_row(
+        "Default search engine",
+        Some("Used for plain-query web search fallback".to_owned()),
+        dropdown_trigger(
+            "dropdown-default-engine",
+            "Default search engine",
+            settings.default_engine.label().to_owned(),
+            s.ui.open_dropdown == Some(SettingsDropdown::DefaultSearchEngine),
+            Some(SettingsDropdown::DefaultSearchEngine),
+            true,
+            p,
+        ),
+        true,
+        p,
+    )];
+
+    if settings.default_engine == launch_quicklinks::SearchEngine::Custom {
+        let fallback_custom_url = TextEdit::new(&settings.custom_engine_url);
+        let custom_url_edit = if s.ql_ui.custom_url_loaded {
+            &s.ql_ui.custom_url
+        } else {
+            &fallback_custom_url
+        };
+        let custom_url_input = text_input(
+            custom_url_edit,
+            TextStyle::new(11.5, 400.0).family(MONO_FAMILY),
+        )
+        .key("input-custom-engine-url")
+        .label("Custom search URL")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("https://search.example/?q={query}", p.text_faint)
+        .on_edit(edit_access(|st: &mut SettingsState| {
+            if !st.ql_ui.custom_url_loaded {
+                let init = st.quicklinks.lock().settings().custom_engine_url.clone();
+                st.ql_ui.custom_url = TextEdit::new(init);
+                st.ql_ui.custom_url_loaded = true;
+            }
+            &mut st.ql_ui.custom_url
+        }))
+        .on_input_change(|st: &mut SettingsState, _| {
+            let next_url = st.ql_ui.custom_url.text.trim().to_owned();
+            {
+                let mut store = st.quicklinks.lock();
+                let mut next = store.settings().clone();
+                next.custom_engine_url = next_url;
+                store.set_settings(next);
+            }
+            sync_quicklinks_to_launcher(st);
+        });
+        web_rows.push(setting_row(
+            "Custom search URL",
+            Some("Use {query} or %s for the search terms".to_owned()),
+            compact_input_box(260.0, p, custom_url_input),
+            true,
+            p,
+        ));
+    }
+
+    web_rows.push(setting_row(
+        "Show web search fallback",
+        Some("Add a search row at the bottom of root results".to_owned()),
+        toggle_switch(
+            "toggle-web-fallback",
+            "Show web search fallback",
+            settings.show_web_fallback,
+            true,
+            p,
+            |st, _| {
+                {
+                    let mut store = st.quicklinks.lock();
+                    let mut next = store.settings().clone();
+                    next.show_web_fallback = !next.show_web_fallback;
+                    store.set_settings(next);
+                }
+                sync_quicklinks_to_launcher(st);
+            },
+        ),
+        true,
+        p,
+    ));
+
+    let web_card = settings_card("quicklinks-web-card", web_rows, p);
+
+    let mut list_rows: Vec<El> = Vec::new();
+    if items.is_empty() {
+        list_rows.push(
+            row()
+                .key("ql-settings-empty")
+                .w_full()
+                .min_h(ROW_MIN_H)
+                .px(ROW_PAD_X)
+                .center_y()
+                .child(
+                    text("No quicklinks saved yet. Click + New Quicklink to add one.")
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(p.text_faint),
+                ),
+        );
+    } else {
+        for (idx, q) in items.iter().enumerate() {
+            let mut title_row = row().w_full().gap(6.0).center_y().child(
+                text(q.name.clone())
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(p.text)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+            if !q.alias.is_empty() {
+                title_row = title_row.child(
+                    el().px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(p.badge_bg)
+                        .shrink()
+                        .child(
+                            text(q.alias.clone())
+                                .font(TextStyle::new(11.0, 500.0).family(MONO_FAMILY))
+                                .color(p.text_muted),
+                        ),
+                );
+            }
+            if let Some(app_label) = q.open_with_label() {
+                title_row = title_row.child(
+                    text(format!("· {app_label}"))
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(p.text_faint)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                );
+            }
+
+            let edit_q = q.clone();
+            let delete_id = q.id.clone();
+            let row_controls = row()
+                .gap(6.0)
+                .center_y()
+                .shrink()
+                .child(small_button(
+                    format!("ql-settings-edit-{idx}"),
+                    "Edit",
+                    p,
+                    move |st, tx| {
+                        st.ui.open_dropdown = None;
+                        st.ql_ui.editing =
+                            Some(SettingsQuicklinkEditor::from_quicklink(Some(&edit_q)));
+                        tx.focus_when_shown("ql-settings-edit-name", false);
+                    },
+                ))
+                .child(text_button(
+                    format!("ql-settings-delete-{idx}"),
+                    "Delete",
+                    format!("Delete {}", q.name),
+                    p,
+                    move |st, _| {
+                        if st.quicklinks.lock().delete(&delete_id) {
+                            if st
+                                .ql_ui
+                                .editing
+                                .as_ref()
+                                .and_then(|ed| ed.editing_id.as_deref())
+                                == Some(delete_id.as_str())
+                            {
+                                st.ql_ui.editing = None;
+                            }
+                            sync_quicklinks_to_launcher(st);
+                        }
+                    },
+                ));
+
+            list_rows.push(
+                row()
+                    .key(format!("ql-settings-row-{idx}"))
+                    .w_full()
+                    .min_h(ROW_MIN_H)
+                    .px(ROW_PAD_X)
+                    .py(7.0)
+                    .gap(10.0)
+                    .center_y()
+                    .hover_group()
+                    .child(crate::quicklinks_view::render_quicklink_tile(
+                        q.icon, &q.name, 22.0, 6.0, p,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(title_row)
+                            .child(
+                                text(crate::quicklinks_view::display_template(&q.url_template))
+                                    .font(TextStyle::new(11.5, 400.0).family(MONO_FAMILY))
+                                    .color(p.text_faint)
+                                    .truncate()
+                                    .w_full()
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(row_controls),
+            );
+        }
+    }
+
+    let list_card = settings_card("ql-settings-list-card", list_rows, p);
+    let saved_body = if let Some(ed) = &s.ql_ui.editing {
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(render_quicklink_editor_card(ed, p))
+            .child(list_card)
+    } else {
+        list_card
+    };
+    let new_btn = small_button("ql-settings-new", "+ New Quicklink", p, |st, tx| {
+        st.ui.open_dropdown = None;
+        st.ql_ui.editing = Some(SettingsQuicklinkEditor::from_quicklink(None));
+        tx.focus_when_shown("ql-settings-edit-name", false);
+    });
+
+    let path_label = path
+        .as_ref()
+        .map_or_else(|| "In-memory (preview)".to_owned(), |p| abbreviate_home(p));
+    let storage_card = settings_card(
+        "quicklinks-storage-card",
+        vec![setting_row_styled_hint(
+            "Location",
+            Some(path_label),
+            true,
+            secondary_button(
+                "ql-settings-reveal",
+                "Reveal",
+                false,
+                path.is_some(),
+                p,
+                |st, tx| {
+                    if let Some(path) = st.quicklinks.lock().store_path() {
+                        let _ = tx.reveal_path(path);
+                    }
+                },
+            ),
+            true,
+            p,
+        )],
+        p,
+    );
+
+    vec![
+        group_with(
+            "Web search",
+            Some("Type !g, !gh, !crates, !mdn or 30+ bangs in root search".to_owned()),
+            None,
+            web_card,
+            p,
+        ),
+        group_with(
+            "Saved quicklinks",
+            Some(format!(
+                "{total} {}",
+                if total == 1 {
+                    "quicklink"
+                } else {
+                    "quicklinks"
+                }
+            )),
+            Some(new_btn),
+            saved_body,
+            p,
+        ),
+        group("Storage", storage_card, p),
+    ]
 }
 
 // ----- Notes (WS 11) ------------------------------------------------------------------------
@@ -3570,6 +4324,12 @@ mod tests {
                 ui: SettingsUiState::default(),
                 notes: None,
                 notes_recorder: ShortcutRecorderModel::default(),
+                quicklinks: crate::quicklinks_view::QuicklinksLink::new(
+                    launch_quicklinks::QuicklinkStore::in_memory(
+                        launch_quicklinks::sample_quicklinks(),
+                    ),
+                ),
+                ql_ui: QuicklinksSettingsUi::default(),
                 clipboard_store: Arc::new(Mutex::new(ClipboardStore::in_memory(
                     Vec::new(),
                     None,
@@ -3654,6 +4414,7 @@ mod tests {
                 Glyph::Palette,
                 Glyph::Clipboard,
                 Glyph::Code,
+                Glyph::Link,
                 Glyph::TextLines,
                 Glyph::Terminal,
                 Glyph::Sliders,
@@ -3998,8 +4759,8 @@ mod tests {
     #[test]
     fn sidebar_search_filters_sections_and_selects_a_result() {
         let mut h = Harness::new("search");
-        // Sidebar order: General, Themes, Clipboard History, Snippets, Notes, Commands,
-        // Advanced, About.
+        // Sidebar order: General, Themes, Clipboard History, Snippets, Quicklinks, Notes,
+        // Commands, Advanced, About.
         assert_eq!(
             SettingsSection::ALL.map(SettingsSection::title),
             [
@@ -4007,6 +4768,7 @@ mod tests {
                 "Themes",
                 "Clipboard History",
                 "Snippets",
+                "Quicklinks",
                 "Notes",
                 "Commands",
                 "Advanced",
@@ -4145,5 +4907,201 @@ mod tests {
         }
         assert!(h.has_key("import-theme-btn"));
         assert!(h.has_key("reveal-themes-folder"));
+    }
+
+    #[test]
+    fn quicklinks_sidebar_search_matches_keywords_and_rows() {
+        let ql_hits = search_settings("quicklinks");
+        assert!(
+            ql_hits
+                .iter()
+                .any(|hit| hit.section == SettingsSection::Quicklinks)
+        );
+        let bang_hits = search_settings("bang");
+        assert_eq!(bang_hits.len(), 1);
+        assert_eq!(bang_hits[0].section, SettingsSection::Quicklinks);
+
+        let engine_hits = search_settings("search engine");
+        assert_eq!(engine_hits.len(), 1);
+        assert_eq!(engine_hits[0].section, SettingsSection::Quicklinks);
+        assert!(engine_hits[0].rows.contains(&(
+            "Default search engine".to_owned(),
+            "row-default-search-engine".to_owned(),
+        )));
+
+        let mut h = Harness::new("ql-search");
+        assert!(h.rt.accessibility_action(
+            "settings-search",
+            Action::SetValue,
+            Some(ActionData::Value("bang".into())),
+        ));
+        h.frame();
+        assert!(h.has_key(SettingsSection::Quicklinks.key()));
+        assert_eq!(h.rt.state.ui.section, SettingsSection::Quicklinks);
+    }
+
+    #[test]
+    fn quicklinks_web_search_engine_custom_url_and_fallback() {
+        use launch_quicklinks::SearchEngine;
+
+        let mut h = Harness::new("ql-web");
+        h.open_section(SettingsSection::Quicklinks);
+        assert_eq!(
+            h.rt.state.quicklinks.lock().settings().default_engine,
+            SearchEngine::DuckDuckGo
+        );
+        assert!(!h.has_key("input-custom-engine-url"));
+        assert_eq!(h.toggled("toggle-web-fallback"), Some(Toggled::True));
+        assert!(h.has_key("ql-settings-reveal"));
+
+        // Switch default engine to Kagi (index 2 in SearchEngine::ALL).
+        h.click("dropdown-default-engine");
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::DefaultSearchEngine)
+        );
+        h.click("menu-default-engine-opt-2");
+        assert_eq!(h.rt.state.ui.open_dropdown, None);
+        assert_eq!(
+            h.rt.state.quicklinks.lock().settings().default_engine,
+            SearchEngine::Kagi
+        );
+        assert!(!h.has_key("input-custom-engine-url"));
+
+        // Switch default engine to Custom (index 4 in SearchEngine::ALL) and set custom URL.
+        h.click("dropdown-default-engine");
+        h.click("menu-default-engine-opt-4");
+        assert_eq!(
+            h.rt.state.quicklinks.lock().settings().default_engine,
+            SearchEngine::Custom
+        );
+        assert!(h.has_key("input-custom-engine-url"));
+        assert!(h.rt.accessibility_action(
+            "input-custom-engine-url",
+            Action::SetValue,
+            Some(ActionData::Value(
+                "https://search.example/?q={query}".into()
+            )),
+        ));
+        h.frame();
+        assert!(h.rt.state.ql_ui.custom_url_loaded);
+        assert_eq!(
+            h.rt.state.quicklinks.lock().settings().custom_engine_url,
+            "https://search.example/?q={query}"
+        );
+
+        // Toggle web search fallback off and back on.
+        h.click("toggle-web-fallback");
+        assert!(!h.rt.state.quicklinks.lock().settings().show_web_fallback);
+        assert_eq!(h.toggled("toggle-web-fallback"), Some(Toggled::False));
+        h.click("toggle-web-fallback");
+        assert!(h.rt.state.quicklinks.lock().settings().show_web_fallback);
+        assert_eq!(h.toggled("toggle-web-fallback"), Some(Toggled::True));
+    }
+
+    #[test]
+    fn quicklinks_create_edit_and_delete_in_settings() {
+        use launch_quicklinks::QuicklinkIcon;
+
+        let mut h = Harness::new("ql-crud");
+        h.open_section(SettingsSection::Quicklinks);
+        let initial_len = h.rt.state.quicklinks.lock().len();
+        assert!(initial_len >= 3);
+        assert!(!h.has_key("ql-settings-editor-card"));
+
+        // Open create form; empty save surfaces validation error.
+        h.click("ql-settings-new");
+        assert!(h.has_key("ql-settings-editor-card"));
+        h.click("ql-settings-edit-save");
+        assert!(h.has_key("ql-settings-edit-error"));
+        assert!(h.rt.state.ql_ui.editing.is_some());
+
+        // Populate fields, pick Globe icon, and save.
+        assert!(h.rt.accessibility_action(
+            "ql-settings-edit-name",
+            Action::SetValue,
+            Some(ActionData::Value("Docs.rs".into())),
+        ));
+        assert!(h.rt.accessibility_action(
+            "ql-settings-edit-url",
+            Action::SetValue,
+            Some(ActionData::Value(
+                "https://docs.rs/{argument name=\"crate\"}".into()
+            )),
+        ));
+        assert!(h.rt.accessibility_action(
+            "ql-settings-edit-alias",
+            Action::SetValue,
+            Some(ActionData::Value("drs".into())),
+        ));
+        h.frame();
+        h.click("ql-settings-edit-icon-globe");
+        h.click("ql-settings-edit-save");
+        assert!(!h.has_key("ql-settings-editor-card"));
+        assert_eq!(h.rt.state.quicklinks.lock().len(), initial_len + 1);
+
+        let (idx, created_id) = {
+            let store = h.rt.state.quicklinks.lock();
+            let pos = store
+                .items()
+                .iter()
+                .position(|q| q.name == "Docs.rs")
+                .expect("created quicklink");
+            let q = &store.items()[pos];
+            assert_eq!(q.alias, "drs");
+            assert_eq!(q.icon, QuicklinkIcon::Globe);
+            (pos, q.id.clone())
+        };
+
+        // Edit the created quicklink.
+        h.click(&format!("ql-settings-edit-{idx}"));
+        assert!(h.has_key("ql-settings-editor-card"));
+        assert_eq!(
+            h.rt.state
+                .ql_ui
+                .editing
+                .as_ref()
+                .and_then(|ed| ed.editing_id.as_deref()),
+            Some(created_id.as_str())
+        );
+        assert!(h.rt.accessibility_action(
+            "ql-settings-edit-name",
+            Action::SetValue,
+            Some(ActionData::Value("Docs.rs Search".into())),
+        ));
+        h.frame();
+        h.click("ql-settings-edit-save");
+        assert!(!h.has_key("ql-settings-editor-card"));
+        assert_eq!(
+            h.rt.state
+                .quicklinks
+                .lock()
+                .get_by_id(&created_id)
+                .expect("updated quicklink")
+                .name,
+            "Docs.rs Search"
+        );
+
+        // Open edit on the same row and delete it; editor should close cleanly.
+        let del_idx =
+            h.rt.state
+                .quicklinks
+                .lock()
+                .items()
+                .iter()
+                .position(|q| q.id == created_id)
+                .expect("quicklink index");
+        h.click(&format!("ql-settings-edit-{del_idx}"));
+        assert!(h.rt.state.ql_ui.editing.is_some());
+        h.click(&format!("ql-settings-delete-{del_idx}"));
+        assert!(h.rt.state.ql_ui.editing.is_none());
+        assert_eq!(h.rt.state.quicklinks.lock().len(), initial_len);
+        assert!(
+            h.rt.state
+                .quicklinks
+                .lock()
+                .get_by_id(&created_id)
+                .is_none()
+        );
     }
 }

@@ -696,7 +696,13 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, scale: f32, p: &Pal
         .child(info_block)
 }
 
-fn info_row(label: &'static str, value: String, muted: bool, scale: f32, p: &Palette) -> El {
+pub(crate) fn info_row(
+    label: &'static str,
+    value: String,
+    muted: bool,
+    scale: f32,
+    p: &Palette,
+) -> El {
     row()
         .w_full()
         .gap(12.0)
@@ -718,7 +724,12 @@ fn info_row(label: &'static str, value: String, muted: bool, scale: f32, p: &Pal
         )
 }
 
-fn info_row_mono(label: &'static str, value: Option<&str>, scale: f32, p: &Palette) -> El {
+pub(crate) fn info_row_mono(
+    label: &'static str,
+    value: Option<&str>,
+    scale: f32,
+    p: &Palette,
+) -> El {
     let val_el = match value {
         Some(v) => text(v.to_owned())
             .font(TextStyle::new(12.0 * scale, 500.0).family(MONO_FAMILY))
@@ -1241,7 +1252,13 @@ fn handle_arg_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -> b
     false
 }
 
-fn labeled_input_box(label: &str, scale: f32, p: &Palette, focused: bool, input: El) -> El {
+pub(crate) fn labeled_input_box(
+    label: &str,
+    scale: f32,
+    p: &Palette,
+    focused: bool,
+    input: El,
+) -> El {
     col()
         .gap(5.0)
         .child(
@@ -1261,7 +1278,7 @@ fn labeled_input_box(label: &str, scale: f32, p: &Palette, focused: bool, input:
         )
 }
 
-fn keycap_hint(key: &str, label: &str, scale: f32, p: &Palette) -> El {
+pub(crate) fn keycap_hint(key: &str, label: &str, scale: f32, p: &Palette) -> El {
     row()
         .gap(5.0)
         .center_y()
@@ -1273,7 +1290,7 @@ fn keycap_hint(key: &str, label: &str, scale: f32, p: &Palette) -> El {
         )
 }
 
-fn keycap_pair_hint(k1: &str, k2: &str, label: &str, scale: f32, p: &Palette) -> El {
+pub(crate) fn keycap_pair_hint(k1: &str, k2: &str, label: &str, scale: f32, p: &Palette) -> El {
     row()
         .gap(4.0)
         .center_y()
@@ -1286,7 +1303,7 @@ fn keycap_pair_hint(k1: &str, k2: &str, label: &str, scale: f32, p: &Palette) ->
         )
 }
 
-fn footer_btn(
+pub(crate) fn footer_btn(
     key: &'static str,
     label: &str,
     primary: bool,

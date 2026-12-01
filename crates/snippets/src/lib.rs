@@ -16,7 +16,8 @@ pub use macos::{
 pub use matcher::{DelimiterKind, ExpansionMatch, KeyInput, KeywordEngine, KeywordTable};
 pub use store::{ImportSummary, SnippetStore};
 pub use template::{
-    ArgumentSpec, RenderedSnippet, TemplateContext, extract_arguments, render_template,
+    ArgumentSpec, RenderOptions, RenderedSnippet, SnippetLookup, TemplateContext, ValueEncoder,
+    extract_arguments, render_template, render_template_with, uses_placeholder,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

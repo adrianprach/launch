@@ -20,11 +20,12 @@ pub enum Glyph {
     ChevronLeft, // Back button
     Check,       // About privacy guarantees
     Search,      // Settings sidebar search field
+    Globe,       // Web search & Quicklinks
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 15] = [
+    const ALL: [Glyph; 16] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -40,6 +41,7 @@ impl Glyph {
         Glyph::ChevronLeft,
         Glyph::Check,
         Glyph::Search,
+        Glyph::Globe,
     ];
 }
 
@@ -196,6 +198,15 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
         Glyph::Search => shape.stroke_svg(
             "M 17 10.5 A 6.5 6.5 0 1 0 4 10.5 A 6.5 6.5 0 1 0 17 10.5 Z \
              M 15.3 15.3 L 20 20",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Globe => shape.stroke_svg(
+            "M 20.5 12 A 8.5 8.5 0 1 0 3.5 12 A 8.5 8.5 0 1 0 20.5 12 Z \
+             M 3.5 12 H 20.5 \
+             M 12 3.5 C 9.4 6 8.4 9 8.4 12 C 8.4 15 9.4 18 12 20.5 \
+             M 12 3.5 C 14.6 6 15.6 9 15.6 12 C 15.6 15 14.6 18 12 20.5",
             stroke_w,
             LineCap::Round,
             color,

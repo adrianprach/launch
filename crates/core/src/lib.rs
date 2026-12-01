@@ -149,6 +149,12 @@ pub enum Action {
     OpenNotes,
     CreateNote,
     SearchNotes,
+    /// Open a quicklink by id (prompting inline for `{argument}` values first).
+    OpenQuicklink(String),
+    CreateQuicklink,
+    SearchQuicklinks,
+    /// Replace the root query with this text (completing a `!bang`).
+    CompleteQuery(String),
 }
 
 static CLIPBOARD_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =

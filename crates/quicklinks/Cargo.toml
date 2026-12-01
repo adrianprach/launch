@@ -1,0 +1,15 @@
+[package]
+name = "launch-quicklinks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+launch-snippets = { workspace = true }
+jiff = { workspace = true }
+nucleo-matcher = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

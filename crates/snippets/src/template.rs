@@ -18,6 +18,44 @@ pub struct TemplateContext<'a> {
     pub arguments: &'a HashMap<String, String>,
 }
 
+/// Callback resolving `{snippet:NAME}` to a snippet's raw content.
+pub type SnippetLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+/// Callback encoding substituted template values (e.g. URL percent-encoding).
+pub type ValueEncoder<'a> = dyn Fn(&str) -> String + 'a;
+
+/// Optional extras for [`render_template_with`]. The defaults keep plain snippet behaviour:
+/// `{selection}` and `{snippet:...}` pass through untouched and values are inserted as-is.
+#[derive(Default)]
+pub struct RenderOptions<'a> {
+    /// Text for `{selection}`. `None` leaves the token in place.
+    pub selection: Option<&'a str>,
+    /// Resolves `{snippet:NAME}` to a snippet's raw content (by keyword or title).
+    /// `None` leaves the token in place. Nested snippets are rendered once, without
+    /// further `{snippet:...}` expansion, so a snippet can never include itself forever.
+    pub snippet_lookup: Option<&'a SnippetLookup<'a>>,
+    /// Applied to every substituted value (not to literal template text), e.g. URL encoding.
+    pub encode_value: Option<&'a ValueEncoder<'a>>,
+}
+
+/// Whether `content` contains the placeholder `{name}` (whitespace inside the braces ignored).
+pub fn uses_placeholder(content: &str, name: &str) -> bool {
+    let mut pos = 0;
+    while let Some(rel_open) = content[pos..].find('{') {
+        let open = pos + rel_open;
+        let rest = &content[open + 1..];
+        let Some(rel_close) = rest.find('}') else {
+            break;
+        };
+        let inner = rest[..rel_close].trim();
+        if inner == name || inner.starts_with(&format!("{name}:")) {
+            return true;
+        }
+        pos = open + 1 + rel_close + 1;
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedSnippet {
     pub plain: String,
@@ -52,6 +90,16 @@ pub fn extract_arguments(content: &str) -> Vec<ArgumentSpec> {
 /// Renders snippet placeholders (`{date}`, `{time}`, `{clipboard}`, `{uuid}`, `{cursor}`,
 /// `{argument ...}`, `{link ...}`) against `ctx`.
 pub fn render_template(content: &str, ctx: &TemplateContext<'_>) -> RenderedSnippet {
+    render_template_with(content, ctx, &RenderOptions::default())
+}
+
+/// [`render_template`] with [`RenderOptions`]: `{selection}`, `{snippet:NAME}` and a value
+/// encoder (quicklinks URL-encode every substituted value this way).
+pub fn render_template_with(
+    content: &str,
+    ctx: &TemplateContext<'_>,
+    opts: &RenderOptions<'_>,
+) -> RenderedSnippet {
     let mut plain = String::with_capacity(content.len());
     let mut html_buf = String::with_capacity(content.len());
     let mut has_valid_link = false;
@@ -78,8 +126,12 @@ pub fn render_template(content: &str, ctx: &TemplateContext<'_>) -> RenderedSnip
         let inner = &rest[..rel_close];
         let raw_token = &content[open..=open + rel_close];
 
-        match eval_token(inner.trim(), ctx) {
+        match eval_token_with(inner.trim(), ctx, opts) {
             TokenOutcome::Text(val) => {
+                let val = match opts.encode_value {
+                    Some(encode) => encode(&val),
+                    None => val,
+                };
                 plain.push_str(&val);
                 push_html_text(&mut html_buf, &val);
             }
@@ -132,6 +184,35 @@ enum TokenOutcome {
     Link { text: String, url: String },
     RejectedLink { text: String },
     PassThrough,
+}
+
+fn eval_token_with(
+    token: &str,
+    ctx: &TemplateContext<'_>,
+    opts: &RenderOptions<'_>,
+) -> TokenOutcome {
+    if token == "selection" {
+        return match opts.selection {
+            Some(sel) => TokenOutcome::Text(sel.to_owned()),
+            None => TokenOutcome::PassThrough,
+        };
+    }
+    if let Some(name) = token.strip_prefix("snippet:") {
+        let name = name.trim();
+        return match opts.snippet_lookup.and_then(|lookup| lookup(name)) {
+            Some(raw) if !name.is_empty() => {
+                let nested = RenderOptions {
+                    selection: opts.selection,
+                    snippet_lookup: None,
+                    encode_value: None,
+                };
+                TokenOutcome::Text(render_template_with(&raw, ctx, &nested).plain)
+            }
+            _ if opts.snippet_lookup.is_some() => TokenOutcome::Text(String::new()),
+            _ => TokenOutcome::PassThrough,
+        };
+    }
+    eval_token(token, ctx)
 }
 
 fn eval_token(token: &str, ctx: &TemplateContext<'_>) -> TokenOutcome {

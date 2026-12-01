@@ -1418,6 +1418,7 @@ dependencies = [
  "launch-clipboard",
  "launch-core",
  "launch-notes",
+ "launch-quicklinks",
  "launch-search",
  "launch-snippets",
  "nucleo-matcher",
@@ -1456,6 +1457,17 @@ name = "launch-notes"
 version = "0.1.0"
 dependencies = [
  "launch-core",
+ "nucleo-matcher",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "launch-quicklinks"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "launch-snippets",
  "nucleo-matcher",
  "serde",
  "serde_json",
@@ -1788,6 +1800,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",

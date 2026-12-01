@@ -3,10 +3,12 @@ mod clipboard_view;
 mod icons;
 mod notes_view;
 mod platform_dialogs;
+mod quicklinks_view;
 mod settings;
 mod shortcut_ui;
 mod snippets_view;
 mod theme;
+mod url_open;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -27,6 +29,7 @@ use launch_core::{
     ItemId, ItemKind, NavStyle, RecentsStore, SearchItem, ThemeRef, UserPrefs, WindowMode,
     WindowPosition, default_app_search_paths, load_prefs, load_recents, save_prefs, save_recents,
 };
+use launch_quicklinks::QuicklinkStore;
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
@@ -44,6 +47,7 @@ use rune::{
     col, el, row, spacer, text, text_input,
 };
 
+use quicklinks_view::{QuicklinksLink, QuicklinksUi};
 use settings::{SettingsSection, SettingsState, SettingsUiState, settings_view};
 use shortcut_ui::{AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, format_shortcut_hint};
 use snippets_view::{SnippetArgPrompt, SnippetEditorState, SnippetSubview};
@@ -55,7 +59,7 @@ pub(crate) const SETTINGS_WIDTH: f32 = 860.0;
 pub(crate) const SETTINGS_HEIGHT: f32 = 680.0;
 const ICON_LRU_CAP: usize = 128;
 const CLIP_IMAGE_LRU_CAP: usize = 24;
-const ROW_HEIGHT: f32 = 40.0;
+pub(crate) const ROW_HEIGHT: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuiltinCommandMeta {
@@ -87,6 +91,20 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         subtitle: "Create a snippet with keyword & shortcut",
         glyph: icons::Glyph::Plus,
         tile_idx: 2,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:search-quicklinks",
+        title: "Search Quicklinks",
+        subtitle: "Browse, open & edit saved links",
+        glyph: icons::Glyph::Link,
+        tile_idx: quicklinks_view::QUICKLINKS_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:create-quicklink",
+        title: "Create Quicklink",
+        subtitle: "Save a URL with {argument} placeholders",
+        glyph: icons::Glyph::Plus,
+        tile_idx: quicklinks_view::QUICKLINKS_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:open-notes",
@@ -132,6 +150,7 @@ pub(crate) enum LauncherMode {
     Clipboard,
     Snippets,
     Notes,
+    Quicklinks,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -241,6 +260,12 @@ pub struct Launcher {
     pub(crate) action_panel: ActionPanelState,
     pub(crate) notes: notes_view::NotesLink,
     pub(crate) notes_search: notes_view::NotesSearch,
+    pub(crate) ql_link: QuicklinksLink,
+    pub(crate) ql: QuicklinksUi,
+    seen_quicklink_revision: u64,
+    /// Web search rows above (`!bang`) and below (fallback) the filtered items.
+    pub(crate) web_top: Vec<SearchItem>,
+    pub(crate) web_bottom: Vec<SearchItem>,
 }
 
 fn builtin_command_items(data_dir: &Path, prefs: &UserPrefs) -> Vec<SearchItem> {
@@ -307,6 +332,26 @@ fn builtin_command_items(data_dir: &Path, prefs: &UserPrefs) -> Vec<SearchItem> 
                     "add snippet".to_owned(),
                 ],
                 Action::CreateSnippet,
+                "+",
+            ),
+            "builtin:search-quicklinks" => (
+                vec![
+                    "quicklinks".to_owned(),
+                    "quicklink".to_owned(),
+                    "links".to_owned(),
+                    "bookmarks".to_owned(),
+                ],
+                Action::SearchQuicklinks,
+                "Q",
+            ),
+            "builtin:create-quicklink" => (
+                vec![
+                    "new quicklink".to_owned(),
+                    "create quicklink".to_owned(),
+                    "add quicklink".to_owned(),
+                    "bookmark".to_owned(),
+                ],
+                Action::CreateQuicklink,
                 "+",
             ),
             "builtin:open-notes" => (
@@ -424,6 +469,7 @@ fn snippet_search_items(store: &Arc<Mutex<SnippetStore>>) -> Vec<SearchItem> {
 fn merge_items(
     apps: &[SearchItem],
     snippet_store: &Arc<Mutex<SnippetStore>>,
+    ql_link: &QuicklinksLink,
     data_dir: &Path,
     prefs: &UserPrefs,
 ) -> (usize, Arc<Vec<SearchItem>>) {
@@ -431,6 +477,7 @@ fn merge_items(
     let mut combined = apps.to_vec();
     combined.extend(builtin_command_items(data_dir, prefs));
     combined.extend(snippet_search_items(snippet_store));
+    combined.extend(quicklinks_view::quicklink_search_items(ql_link));
     (app_count, Arc::new(combined))
 }
 
@@ -439,6 +486,7 @@ pub(crate) fn is_compact_collapsed(s: &Launcher) -> bool {
         && s.mode == LauncherMode::Root
         && s.query.text.trim().is_empty()
         && !s.action_panel.open
+        && s.ql.prompt.is_none()
 }
 
 pub(crate) fn compact_launcher_height(scale: f32) -> f32 {
@@ -487,6 +535,7 @@ impl Launcher {
         shortcut_registry: Arc<Mutex<ShortcutRegistry>>,
         tray_slot: Arc<Mutex<Option<Tray>>>,
         notes: notes_view::NotesLink,
+        ql_link: QuicklinksLink,
     ) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
@@ -495,7 +544,8 @@ impl Launcher {
         } else {
             RecentsStore::default()
         };
-        let (app_count, items) = merge_items(&apps_items, &snippet_store, &data_dir, &prefs);
+        let (app_count, items) =
+            merge_items(&apps_items, &snippet_store, &ql_link, &data_dir, &prefs);
         let initial_filtered = if prefs.show_suggestions {
             recents.rank_indices(&items, app_count)
         } else {
@@ -511,6 +561,7 @@ impl Launcher {
         };
         let seen_clip_rev = clipboard_revision.load(Ordering::Acquire);
         let seen_snip_rev = snippet_revision.load(Ordering::Acquire);
+        let seen_ql_rev = ql_link.revision();
         Self {
             mode: LauncherMode::Root,
             query,
@@ -565,6 +616,11 @@ impl Launcher {
             action_panel: ActionPanelState::default(),
             notes,
             notes_search: notes_view::NotesSearch::default(),
+            ql_link,
+            ql: QuicklinksUi::default(),
+            seen_quicklink_revision: seen_ql_rev,
+            web_top: Vec::new(),
+            web_bottom: Vec::new(),
         }
     }
 
@@ -608,9 +664,25 @@ impl Launcher {
         }
         match self.mode {
             LauncherMode::Root => {
+                if let Some(prompt) = self.ql.prompt.as_mut() {
+                    let idx = prompt.active;
+                    prompt.focus(idx, tx);
+                    return;
+                }
                 self.query.focused = true;
                 if let Some(tx) = tx {
                     tx.focus_when_shown("query", false);
+                }
+            }
+            LauncherMode::Quicklinks => {
+                if let Some(ed) = self.ql.editor.as_deref_mut() {
+                    let field = ed.active;
+                    ed.focus(field, tx);
+                } else {
+                    self.ql.query.focused = true;
+                    if let Some(tx) = tx {
+                        tx.focus_when_shown("ql-query", false);
+                    }
                 }
             }
             LauncherMode::Clipboard => {
@@ -655,6 +727,9 @@ impl Launcher {
             self.snippet_filter_open = false;
             self.mode = LauncherMode::Root;
             self.snippet_subview = SnippetSubview::Browse;
+            self.ql.prompt = None;
+            self.ql.editor = None;
+            self.ql.flash = None;
             self.clipboard_query.clear();
             self.snippet_query.clear();
             self.query.clear();
@@ -692,6 +767,9 @@ impl Launcher {
         {
             return;
         }
+        if self.mode == LauncherMode::Quicklinks && self.ql.editor.is_some() {
+            return;
+        }
         self.clipboard_filter_open = false;
         self.snippet_filter_open = false;
         self.clear_all_field_focus();
@@ -710,10 +788,21 @@ impl Launcher {
             return;
         }
         self.clear_all_field_focus();
+        if self.mode == LauncherMode::Root && self.ql.prompt.is_some() {
+            if let Some(tx) = tx {
+                self.sync_window_size(tx);
+                self.refocus_active_input(Some(tx));
+            }
+            return;
+        }
         let focus_key = match self.mode {
             LauncherMode::Root => {
                 self.query.focused = true;
                 Some("query")
+            }
+            LauncherMode::Quicklinks => {
+                self.ql.query.focused = true;
+                Some("ql-query")
             }
             LauncherMode::Clipboard => {
                 self.clipboard_query.focused = true;
@@ -800,6 +889,7 @@ impl Launcher {
         let (app_count, combined) = merge_items(
             &self.root_apps,
             &self.snippet_store,
+            &self.ql_link,
             &self.data_dir,
             &self.prefs,
         );
@@ -849,6 +939,18 @@ impl Launcher {
             "builtin:settings" => {
                 self.settings.open();
                 self.settings.focus();
+            }
+            "builtin:search-quicklinks" | "builtin:create-quicklink" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                if command_id == "builtin:create-quicklink" {
+                    self.enter_quicklinks_mode(Some(tx));
+                    self.open_quicklink_editor(None, Some(tx));
+                } else {
+                    self.enter_quicklinks_mode(Some(tx));
+                }
+                self.place_launcher();
+                self.me.open();
             }
             "builtin:cycle-theme" => {
                 self.cycle_theme(tx);
@@ -968,6 +1070,7 @@ impl Launcher {
         self.clipboard_query.focused = false;
         self.snippet_query.focused = false;
         self.notes_search.query.focused = false;
+        self.ql.clear_focus();
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -1349,6 +1452,7 @@ impl Launcher {
         let (app_count, combined) = merge_items(
             &self.root_apps,
             &self.snippet_store,
+            &self.ql_link,
             &self.data_dir,
             &self.prefs,
         );
@@ -1695,6 +1799,7 @@ impl Launcher {
         } else {
             None
         };
+        self.refresh_web_rows();
         self.filtered = if self.query.text.trim().is_empty() {
             if self.prefs.show_suggestions {
                 self.recents.rank_indices(&self.items, self.app_count)
@@ -1702,7 +1807,7 @@ impl Launcher {
                 Vec::new()
             }
         } else {
-            let aliases = aliases_map(&self.prefs);
+            let aliases = self.all_aliases();
             apps::filter_items_with_options(
                 &mut matcher,
                 &self.items,
@@ -1715,7 +1820,14 @@ impl Launcher {
         self.picked = 0;
     }
 
-    fn request_filter(&mut self) {
+    /// Command aliases plus quicklink aliases, keyed by item id.
+    fn all_aliases(&self) -> HashMap<String, String> {
+        let mut aliases = aliases_map(&self.prefs);
+        aliases.extend(quicklinks_view::quicklink_aliases(&self.ql_link));
+        aliases
+    }
+
+    pub(crate) fn request_filter(&mut self) {
         let q = self.query.text.clone();
         if !self.use_latest || q.trim().is_empty() {
             self.search.cancel();
@@ -1730,7 +1842,8 @@ impl Launcher {
             time_format: self.prefs.time_format,
         };
         let sensitivity = self.prefs.search_sensitivity;
-        let aliases = aliases_map(&self.prefs);
+        let aliases = self.all_aliases();
+        self.refresh_web_rows();
         self.search.request(q, move |query| {
             let mut matcher = Matcher::new(Config::DEFAULT);
             let answer = if answer_cards {
@@ -1758,6 +1871,7 @@ impl Launcher {
         let (app_count, combined) = merge_items(
             &self.root_apps,
             &self.snippet_store,
+            &self.ql_link,
             &self.data_dir,
             &self.prefs,
         );
@@ -1771,14 +1885,35 @@ impl Launcher {
     }
 
     fn total_slots(&self) -> usize {
-        self.answer_slots() + self.filtered.len()
+        self.answer_slots() + self.list_len()
     }
 
-    fn picked_app_item(&self) -> Option<&SearchItem> {
+    /// Rows in the root list: `!bang` rows, filtered items, then the web fallback.
+    pub(crate) fn list_len(&self) -> usize {
+        self.web_top.len() + self.filtered.len() + self.web_bottom.len()
+    }
+
+    pub(crate) fn list_item(&self, i: usize) -> Option<&SearchItem> {
+        if let Some(item) = self.web_top.get(i) {
+            return Some(item);
+        }
+        let i = i - self.web_top.len();
+        if let Some(&idx) = self.filtered.get(i) {
+            return self.items.get(idx);
+        }
+        self.web_bottom.get(i - self.filtered.len())
+    }
+
+    /// Tile colour slot for row `i`: the item's catalogue index, so colours stay put.
+    fn list_tile_idx(&self, i: usize) -> usize {
+        i.checked_sub(self.web_top.len())
+            .and_then(|j| self.filtered.get(j).copied())
+            .unwrap_or(i)
+    }
+
+    pub(crate) fn picked_app_item(&self) -> Option<&SearchItem> {
         let app_pos = self.picked.checked_sub(self.answer_slots())?;
-        self.filtered
-            .get(app_pos)
-            .and_then(|&idx| self.items.get(idx))
+        self.list_item(app_pos)
     }
 
     fn current_scroll_key(&self) -> Option<String> {
@@ -1884,6 +2019,8 @@ pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
 
 fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.action_panel.close();
+    s.ql.prompt = None;
+    s.ql.editor = None;
     s.clipboard_filter_open = false;
     s.snippet_filter_open = false;
     s.exit_snippets_mode(Some(tx));
@@ -1975,6 +2112,26 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.record_recent(&item.id.0);
             tx.copy(value);
             reset_and_close(s, tx);
+        }
+        Some(Action::OpenQuicklink(id)) => {
+            let id = id.clone();
+            s.begin_quicklink(&id, tx);
+        }
+        Some(Action::CreateQuicklink) => {
+            s.record_recent(&item.id.0);
+            s.open_quicklink_editor(None, Some(tx));
+        }
+        Some(Action::SearchQuicklinks) => {
+            s.record_recent(&item.id.0);
+            s.enter_quicklinks_mode(Some(tx));
+        }
+        Some(Action::OpenUrl(url)) => {
+            let url = url.clone();
+            s.open_web_url(&url, tx);
+        }
+        Some(Action::CompleteQuery(text_value)) => {
+            let text_value = text_value.clone();
+            s.complete_query(&text_value, tx);
         }
         _ => {
             reset_and_close(s, tx);
@@ -2407,6 +2564,15 @@ enum PanelActionId {
     NoteTogglePin,
     NoteCopy,
     NoteDelete,
+    QlOpen(String),
+    QlOpenWith(String),
+    QlCopyUrl(String),
+    QlEdit(String),
+    QlDuplicate(String),
+    QlDelete(String),
+    QlNew,
+    WebOpen(String),
+    WebCopyUrl(String),
 }
 
 #[derive(Clone, Debug)]
@@ -2435,6 +2601,11 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::CreateNote) => "New Note",
         Some(Action::SearchNotes) => "Search Notes",
         Some(Action::CopyText(_)) => "Copy",
+        Some(Action::OpenQuicklink(_)) => "Open Quicklink",
+        Some(Action::CreateQuicklink) => "Create Quicklink",
+        Some(Action::SearchQuicklinks) => "Search Quicklinks",
+        Some(Action::OpenUrl(_)) => "Open in Browser",
+        Some(Action::CompleteQuery(_)) => "Use Bang",
         _ => "Open",
     }
 }
@@ -2479,6 +2650,14 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                 return (card.primary.clone(), actions);
             }
 
+            if let Some(id) = s.selected_quicklink_id() {
+                return quicklinks_view::quicklink_panel_actions(s, &id);
+            }
+            if let Some(item) = s.picked_app_item()
+                && item.kind == ItemKind::WebSearch
+            {
+                return quicklinks_view::web_panel_actions(item);
+            }
             if let Some(item) = s.picked_app_item() {
                 match item.actions.first() {
                     Some(Action::OpenPath(path)) => {
@@ -2763,6 +2942,19 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
             }
         }
         LauncherMode::Notes => notes_view::build_notes_panel_actions(s),
+        LauncherMode::Quicklinks => match s.selected_quicklink_id() {
+            Some(id) => quicklinks_view::quicklink_panel_actions(s, &id),
+            None => {
+                actions.push(PanelActionItem {
+                    id: PanelActionId::QlNew,
+                    group: 0,
+                    label: "Create Quicklink".to_owned(),
+                    keycaps: &["⌘", "N"],
+                    destructive: false,
+                });
+                ("Quicklinks".to_owned(), actions)
+            }
+        },
     }
 }
 
@@ -2865,6 +3057,17 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         PanelActionId::NoteTogglePin => s.toggle_pin_picked_note(),
         PanelActionId::NoteCopy => s.copy_picked_note(tx),
         PanelActionId::NoteDelete => s.delete_picked_note(),
+        other @ (PanelActionId::QlOpen(_)
+        | PanelActionId::QlOpenWith(_)
+        | PanelActionId::QlCopyUrl(_)
+        | PanelActionId::QlEdit(_)
+        | PanelActionId::QlDuplicate(_)
+        | PanelActionId::QlDelete(_)
+        | PanelActionId::QlNew
+        | PanelActionId::WebOpen(_)
+        | PanelActionId::WebCopyUrl(_)) => {
+            quicklinks_view::execute_quicklink_action(s, other, tx);
+        }
     }
 }
 
@@ -3079,6 +3282,8 @@ fn row_accessory(item: &SearchItem) -> &'static str {
         ItemKind::App => "Application",
         ItemKind::Builtin => "Command",
         ItemKind::Snippet => "Snippet",
+        ItemKind::QuickLink => "Quicklink",
+        ItemKind::WebSearch => "Web Search",
         _ => "Result",
     }
 }
@@ -3126,6 +3331,9 @@ fn item_icon(
             p.tile(meta.tile_idx),
             p.accent_text,
         );
+    }
+    if let Some(tile) = quicklinks_view::root_item_tile(item, tile_size, p) {
+        return tile;
     }
     if item.kind == ItemKind::Snippet {
         return icons::render_tile_glyph(
@@ -3176,6 +3384,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Clipboard => clipboard_view::render_clipboard_view(s, system_dark, &p),
         LauncherMode::Snippets => snippets_view::render_snippets_view(s, system_dark, &p),
         LauncherMode::Notes => notes_view::render_notes_search_view(s, &p),
+        LauncherMode::Quicklinks => quicklinks_view::render_quicklinks_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -3218,6 +3427,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         }
         if is_nav_up(ev, s.prefs.nav_style) {
             move_selection(s, -1, tx);
+            return true;
+        }
+        if quicklinks_view::handle_root_quicklink_key(s, ev, tx) {
             return true;
         }
         if is_cmd_shift_char(ev, 't') {
@@ -3292,6 +3504,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     })
     .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
 
+    let prompt = s.ql.prompt.as_ref();
     let mut header = row()
         .key("header")
         .h(header_h)
@@ -3300,8 +3513,14 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         .center_y()
         .window_drag()
         .child(field);
+    if let Some(pills) = quicklinks_view::render_hint_pills(s, scale, &p) {
+        header = header.child(pills);
+    }
+    if let Some(prompt) = prompt {
+        header = quicklinks_view::render_prompt_header(s, prompt, scale, &p);
+    }
 
-    if let Some(card) = &s.answer {
+    if let Some(card) = s.answer.as_ref().filter(|_| prompt.is_none()) {
         let context_tag = match card.kind {
             AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base => "Calculator",
             AnswerKind::Date
@@ -3330,7 +3549,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
 
     let answer_slot = s.answer_slots();
     let active_theme = s.prefs.theme.clone();
-    let app_list = if !s.filtered.is_empty() {
+    let app_list = if s.list_len() > 0 {
         Some(
             col()
                 .key("results-scroll")
@@ -3346,12 +3565,16 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                         .label("Search results")
                         .growth(GrowthSpec::default())
                         .virtual_rows(
-                            s.filtered.len(),
+                            s.list_len(),
                             row_h,
-                            |s: &Launcher, i| Cow::Borrowed(s.items[s.filtered[i]].id.0.as_str()),
+                            |s: &Launcher, i| {
+                                Cow::Borrowed(s.list_item(i).map_or("", |it| it.id.0.as_str()))
+                            },
                             move |s: &Launcher, i| {
-                                let item_idx = s.filtered[i];
-                                let item = &s.items[item_idx];
+                                let item_idx = s.list_tile_idx(i);
+                                let Some(item) = s.list_item(i) else {
+                                    return el();
+                                };
                                 let item_id = item.id.0.clone();
                                 let on = (i + answer_slot) == s.picked;
                                 let icon = s.icon_for(item);
@@ -3381,11 +3604,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                     .fill(if on { p.hover } else { Color::TRANSPARENT })
                                     .hover(p.hover)
                                     .on_press_tx(move |s: &mut Launcher, tx| {
-                                        if let Some(pos) = s
-                                            .filtered
-                                            .iter()
-                                            .position(|&idx| s.items[idx].id.0 == item_id)
-                                        {
+                                        if let Some(pos) = (0..s.list_len()).position(|j| {
+                                            s.list_item(j).is_some_and(|it| it.id.0 == item_id)
+                                        }) {
                                             s.picked = pos + s.answer_slots();
                                             execute_picked(s, tx, false);
                                         }
@@ -3450,13 +3671,16 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             },
         ));
     }
-    if !s.filtered.is_empty() {
+    if s.list_len() > 0 {
         let section_title = if s.query.text.trim().is_empty() {
             "Suggestions"
-        } else if s.filtered.iter().all(|&idx| {
-            matches!(s.items[idx].kind, ItemKind::Builtin)
-                || matches!(s.items[idx].actions.first(), Some(Action::SetTheme(_)))
-        }) {
+        } else if !s.filtered.is_empty()
+            && s.web_top.is_empty()
+            && s.filtered.iter().all(|&idx| {
+                matches!(s.items[idx].kind, ItemKind::Builtin)
+                    || matches!(s.items[idx].actions.first(), Some(Action::SetTheme(_)))
+            })
+        {
             "Commands"
         } else {
             "Results"
@@ -3469,7 +3693,11 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         body = body.child(spacer());
     }
 
-    let context_left = match (&s.answer, s.filtered.len()) {
+    if let Some(prompt) = prompt {
+        body = quicklinks_view::render_prompt_body(s, prompt, scale, &p);
+    }
+
+    let context_left = match (&s.answer, s.list_len()) {
         (Some(card), 0) => match card.kind {
             AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base => "Calculator".to_owned(),
             _ => "Calendar".to_owned(),
@@ -3482,11 +3710,23 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         (None, 1) => "1 result".to_owned(),
         (None, n) => format!("{n} results"),
     };
+    let context_left = s.ql.flash.clone().unwrap_or(context_left);
+    let primary_label = if prompt.is_some() {
+        "Open Quicklink"
+    } else {
+        root_primary_action_label(s)
+    };
 
     let footer = render_action_bar(
         context_left,
-        root_primary_action_label(s),
-        |s: &mut Launcher, tx| execute_picked(s, tx, false),
+        primary_label,
+        |s: &mut Launcher, tx| {
+            if s.ql.prompt.is_some() {
+                s.confirm_quicklink_prompt(tx);
+            } else {
+                execute_picked(s, tx, false);
+            }
+        },
         scale,
         &p,
     );
@@ -3703,6 +3943,11 @@ fn main() {
     } else {
         launch_notes::NoteStore::open(data_dir.clone())
     }));
+    let ql_link = QuicklinksLink::new(if headless {
+        QuicklinkStore::in_memory(Vec::new())
+    } else {
+        QuicklinkStore::open(data_dir.clone())
+    });
     let notes_window: Arc<Mutex<Option<rune::WindowHandle>>> = Arc::new(Mutex::new(None));
     let notes_shortcut_id = Arc::new(Mutex::new(None));
     let shortcut_registry = Arc::new(Mutex::new(ShortcutRegistry::default()));
@@ -3749,6 +3994,12 @@ fn main() {
                         *store = SnippetStore::in_memory(sample_snippets());
                     }
                     st.expansion_status = ExpansionStatus::Active;
+                }),
+                ("quicklinks", |st| {
+                    st.ui.section = SettingsSection::Quicklinks;
+                    *st.quicklinks.lock() =
+                        QuicklinkStore::in_memory(launch_quicklinks::sample_quicklinks());
+                    st.ql_ui = settings::QuicklinksSettingsUi::default();
                 }),
                 ("notes", |st| {
                     st.ui.section = SettingsSection::Notes;
@@ -3801,11 +4052,24 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
+                let ql_rev = s.ql_link.revision();
+                if ql_rev != s.seen_quicklink_revision {
+                    s.seen_quicklink_revision = ql_rev;
+                    s.refresh_items_from_prefs();
+                    s.recompute_quicklinks_filter();
+                    tx.instant();
+                    changed = true;
+                }
                 let snip_rev = s.snippet_revision.load(Ordering::Acquire);
                 if snip_rev != s.seen_snippet_revision {
                     s.seen_snippet_revision = snip_rev;
-                    let (app_count, combined) =
-                        merge_items(&s.root_apps, &s.snippet_store, &s.data_dir, &s.prefs);
+                    let (app_count, combined) = merge_items(
+                        &s.root_apps,
+                        &s.snippet_store,
+                        &s.ql_link,
+                        &s.data_dir,
+                        &s.prefs,
+                    );
                     s.app_count = app_count;
                     s.items = combined;
                     s.recompute_snippet_filter();
@@ -3917,6 +4181,17 @@ fn main() {
                 ("notes-search-query", |s| {
                     notes_view::load_notes_search_scene(s, ThemeRef::tokyo_night(), "launch");
                 }),
+                ("quicklinks", |s| {
+                    quicklinks_view::load_browse_scene(s, ThemeRef::tokyo_night());
+                }),
+                ("quicklink-prompt", quicklinks_view::load_prompt_scene),
+                ("quicklink-edit", quicklinks_view::load_edit_scene),
+                ("websearch", |s| {
+                    quicklinks_view::load_websearch_scene(s, "!gh rune");
+                }),
+                ("websearch-fallback", |s| {
+                    quicklinks_view::load_websearch_scene(s, "rust borrow checker");
+                }),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -3967,6 +4242,8 @@ fn main() {
         let l_prefs = initial_prefs.clone();
         let s_notes = notes_link.clone();
         let l_notes = notes_link.clone();
+        let s_ql = ql_link.clone();
+        let l_ql = ql_link.clone();
         let n_prefs = initial_prefs.clone();
         let n_store = Arc::clone(&note_store);
         let n_window = Arc::clone(&notes_window);
@@ -3987,6 +4264,8 @@ fn main() {
             ui: SettingsUiState::default(),
             notes_recorder: ShortcutRecorderModel::from_accel(&s_notes.settings().shortcut),
             notes: Some(s_notes),
+            quicklinks: s_ql,
+            ql_ui: settings::QuicklinksSettingsUi::default(),
             clipboard_store: s_clip_store,
             clipboard_revision: s_clip_rev,
             snippet_store: s_snip_store,
@@ -4012,6 +4291,7 @@ fn main() {
                     l_reg,
                     l_tray_slot,
                     l_notes,
+                    l_ql,
                 )
             })
             .on_focus(|s, focused, tx| {
@@ -4137,6 +4417,9 @@ mod tests {
             reg,
             tray,
             notes_view::detached_link(launch_notes::sample_notes()),
+            QuicklinksLink::new(QuicklinkStore::in_memory(
+                launch_quicklinks::sample_quicklinks(),
+            )),
         );
         state.fixed_now = Some(scene_fixed_now());
         state.query = TextEdit::new(query_text);
@@ -4408,6 +4691,10 @@ mod tests {
             expansion_status: ExpansionStatus::IdleNoKeywords,
             post_access_granted: true,
             input_access_granted: true,
+            quicklinks: QuicklinksLink::new(QuicklinkStore::in_memory(
+                launch_quicklinks::sample_quicklinks(),
+            )),
+            ql_ui: settings::QuicklinksSettingsUi::default(),
         };
         let mut s_rt = Runtime::new(
             settings_state,
@@ -5232,5 +5519,124 @@ mod tests {
             }
             other => panic!("expected Edge placement for Center, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quicklink_alias_ranks_first_and_prompts_inline() {
+        let _ = url_open::take_requests();
+        let state = test_launcher(apps::sample_apps(), "gh");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        assert_eq!(
+            rt.state.list_item(0).map(|item| item.title.as_str()),
+            Some("Search GitHub"),
+            "expected 'gh' alias to rank 'Search GitHub' first"
+        );
+        assert!(rt.state.ql.prompt.is_none());
+
+        // Space on exact alias enters inline argument prompt.
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(
+            rt.state.ql.prompt.is_some(),
+            "expected Space on 'gh' to enter inline quicklink argument prompt"
+        );
+
+        // Type argument text into the active prompt input and submit with Enter.
+        rt.key(KeyEvent {
+            key: Key::Text("rune layout".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.048);
+
+        let requests = url_open::take_requests();
+        assert_eq!(requests.len(), 1, "expected one recorded open request");
+        assert_eq!(
+            requests[0].target,
+            launch_quicklinks::OpenTarget::Url(
+                "https://github.com/search?q=rune%20layout".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn websearch_bang_elevates_and_plain_query_has_last_fallback() {
+        let mut state = test_launcher(apps::sample_apps(), "!gh rune");
+        assert_eq!(
+            state.list_item(0).map(|item| item.title.as_str()),
+            Some("Search GitHub for \u{201c}rune\u{201d}"),
+            "expected '!gh rune' bang row at index 0"
+        );
+        assert!(
+            state.web_bottom.is_empty(),
+            "expected no web fallback row when a bang matched"
+        );
+
+        state.query = TextEdit::new("rust borrow checker");
+        state.recompute_filter_sync();
+        let len = state.list_len();
+        assert!(len > 0, "expected fallback web row in list");
+        assert_eq!(
+            state.list_item(len - 1).map(|item| item.title.as_str()),
+            Some("Search DuckDuckGo for \u{201c}rust borrow checker\u{201d}"),
+            "expected DuckDuckGo fallback row last"
+        );
+    }
+
+    #[test]
+    fn quicklinks_commands_enter_browse_and_editor() {
+        let state = test_launcher(apps::sample_apps(), "Search Quicklinks");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Search Quicklinks")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Quicklinks);
+        assert!(rt.state.ql.editor.is_none());
+
+        let state = test_launcher(apps::sample_apps(), "Create Quicklink");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Create Quicklink")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Quicklinks);
+        assert!(rt.state.ql.editor.is_some());
     }
 }
