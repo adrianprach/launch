@@ -7,6 +7,7 @@
 *.app
 *.dmg
 *.pkg
+*.iconset/
 
 # Logs, temp files, and local env
 *.log
