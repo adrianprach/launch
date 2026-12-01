@@ -3,6 +3,8 @@ mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
 mod icons;
+mod notch;
+mod notch_host;
 mod notes_view;
 mod platform_dialogs;
 mod quicklinks_view;
@@ -294,6 +296,8 @@ pub struct Launcher {
     pub(crate) caff: CaffeinateUi,
     seen_caffeine_revision: u64,
     pub(crate) caff_top: Option<SearchItem>,
+    /// Virtual notch overlays (WS 13): toasts, Caffeinate status, panel hotkey.
+    pub(crate) notch: notch_host::NotchLink,
     /// Web search rows above (`!bang`) and below (fallback) the filtered items.
     pub(crate) web_top: Vec<SearchItem>,
     pub(crate) web_bottom: Vec<SearchItem>,
@@ -711,6 +715,7 @@ impl Launcher {
             caff: CaffeinateUi::default(),
             seen_caffeine_revision: seen_caff_rev,
             caff_top: None,
+            notch: notch_host::NotchLink::default(),
             web_top: Vec::new(),
             web_bottom: Vec::new(),
         }
@@ -1603,14 +1608,24 @@ impl Launcher {
         let store_ref = Arc::clone(&self.snippet_store);
         let rev_ref = Arc::clone(&self.snippet_revision);
         let waker_opt = self.watcher_waker.clone();
+        let notch = self.notch.clone();
         self.keyword_expander.sync(
             &snippets,
             self.prefs.snippets_expansion_enabled,
             self.prefs.snippets_expand_trigger,
             self.prefs.snippets_restore_clipboard,
             Arc::new(move |snippet_id| {
+                let mut keyword = None;
                 if let Ok(mut store) = store_ref.lock() {
                     let _ = store.record_use(snippet_id, launch_snippets::now_unix_secs());
+                    keyword = store
+                        .items()
+                        .iter()
+                        .find(|s| s.id == snippet_id)
+                        .map(|s| s.keyword.clone());
+                }
+                if let Some(keyword) = keyword {
+                    notch.push_toast(notch::ToastKind::Snippet, keyword);
                 }
                 rev_ref.fetch_add(1, Ordering::AcqRel);
                 if let Some(w) = &waker_opt {
@@ -1876,6 +1891,7 @@ impl Launcher {
 
     fn apply_theme(&mut self, theme: ThemeRef, tx: &mut Tx) {
         self.prefs.theme = theme.clone();
+        self.notch.set_theme_prefs(&self.prefs);
         tx.color_motion(tok::motion::CALM);
         if self.persist_prefs {
             let _ = save_prefs(&self.data_dir, &self.prefs);
@@ -1917,8 +1933,12 @@ impl Launcher {
         };
         let store = Arc::clone(&self.clipboard_store);
         let rev = Arc::clone(&self.clipboard_revision);
+        let notch = self.notch.clone();
+        let notch_store = Arc::clone(&self.clipboard_store);
         self.watcher.start(store, rev, move || {
             waker();
+            notch.set_last_copied(newest_clip_preview(&notch_store));
+            notch.push_toast(notch::ToastKind::Copied, "Copied");
         });
     }
 
@@ -2192,6 +2212,98 @@ pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
     }
 }
 
+/// Plain copy of the Caffeinate state for the notch.
+fn notch_snapshot(state: &CaffeinateState) -> notch::CafSnapshot {
+    notch::CafSnapshot {
+        active: state.active,
+        started_at: state.started_at,
+        deadline: if state.mode == CaffeinateMode::Timed {
+            state.deadline
+        } else {
+            None
+        },
+        keep_display: state.keep_display,
+    }
+}
+
+/// The newest clipboard entry's preview (the notch's "Last copied" row).
+fn newest_clip_preview(store: &Mutex<ClipboardStore>) -> Option<String> {
+    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .items()
+        .iter()
+        .max_by_key(|i| i.updated_at_secs)
+        .map(|i| i.preview.clone())
+}
+
+/// Keycaps for the notch's quick-launch tiles (Clipboard, Snippets, Notes, Quicklinks).
+pub(crate) fn notch_tile_hotkeys(prefs: &UserPrefs, notes: &notes_view::NotesLink) -> [String; 4] {
+    let caps = |raw: &str| {
+        if raw.trim().is_empty() {
+            String::new()
+        } else {
+            format_shortcut_hint(raw)
+        }
+    };
+    [
+        caps(&prefs.clipboard_shortcut),
+        caps(&prefs.snippets_shortcut),
+        caps(&notes.settings().shortcut),
+        String::new(),
+    ]
+}
+
+/// Opens the launcher on one of the notch's quick-launch views.
+fn open_launcher_for(s: &mut Launcher, tx: &mut Tx, target: notch::QuickTarget) {
+    s.recheck_theme_on_show();
+    s.last_hidden_at = None;
+    match target {
+        notch::QuickTarget::Clipboard => s.enter_clipboard_mode(Some(tx)),
+        notch::QuickTarget::Snippets => s.enter_snippets_mode(Some(tx)),
+        notch::QuickTarget::Notes => s.enter_notes_mode(Some(tx)),
+        notch::QuickTarget::Quicklinks => s.enter_quicklinks_mode(Some(tx)),
+    }
+    s.place_launcher();
+    s.me.open();
+}
+
+/// Runs the notch panel's commands on the launcher's event loop (it owns Caffeinate prefs,
+/// the clipboard and the launcher window).
+fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
+    Arc::new(move |cmd| {
+        launcher.update(move |s, tx| {
+            let now = s.current_now_secs();
+            match cmd {
+                notch::NotchCommand::ToggleCaffeinate => {
+                    s.caffeine.toggle(
+                        s.prefs.caffeinate_default_duration,
+                        s.prefs.caffeinate_keep_display_awake,
+                        now,
+                    );
+                    s.on_caffeinate_changed();
+                }
+                notch::NotchCommand::StartCaffeinate(minutes) => {
+                    s.caffeine
+                        .start(minutes, s.prefs.caffeinate_keep_display_awake, now);
+                    s.on_caffeinate_changed();
+                }
+                notch::NotchCommand::SetKeepDisplay(on) => {
+                    if on != s.prefs.caffeinate_keep_display_awake {
+                        s.toggle_caffeinate_keep_display();
+                    } else {
+                        s.caffeine.set_keep_display(on, now);
+                    }
+                    s.on_caffeinate_changed();
+                }
+                notch::NotchCommand::Open(target) => open_launcher_for(s, tx, target),
+                notch::NotchCommand::PasteLastCopied => {
+                    paste_newest_clipboard(s, tx);
+                }
+            }
+        });
+    })
+}
+
 pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
     s.toggle_caffeinate(tx);
 }
@@ -2375,6 +2487,28 @@ pub(crate) fn copy_or_paste_clipboard_picked(s: &mut Launcher, tx: &mut Tx, past
     let Some(item) = s.selected_clipboard_item() else {
         return false;
     };
+    copy_or_paste_clipboard_item(s, tx, item, paste)
+}
+
+/// The notch's "Last copied ↵ paste": pastes the newest clipboard entry into the active app.
+fn paste_newest_clipboard(s: &mut Launcher, tx: &mut Tx) -> bool {
+    let item = {
+        let store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .items()
+            .iter()
+            .max_by_key(|i| i.updated_at_secs)
+            .cloned()
+    };
+    item.is_some_and(|item| copy_or_paste_clipboard_item(s, tx, item, true))
+}
+
+fn copy_or_paste_clipboard_item(
+    s: &mut Launcher,
+    tx: &mut Tx,
+    item: ClipboardItem,
+    paste: bool,
+) -> bool {
     let (abs_image_path, touched) = {
         let mut store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
         let path = store.resolve_image_path(&item);
@@ -4341,6 +4475,9 @@ fn main() {
                         keep_display: st.prefs.caffeinate_keep_display_awake,
                     });
                 }),
+                ("notch", |st| {
+                    st.ui.section = SettingsSection::Notch;
+                }),
                 ("notes", |st| {
                     st.ui.section = SettingsSection::Notes;
                     if let Some(link) = &st.notes {
@@ -4564,10 +4701,11 @@ fn main() {
             )
         };
 
-        let launcher_app = App::new(launcher_spec)
+        let mut launcher_app = App::new(launcher_spec)
             .windowless()
             .keep_running()
             .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
+        let notch_link = notch_host::NotchLink::new(initial_prefs.notch.clone());
 
         let notes_app = notes_view::build_notes_app();
         let notes_handle = notes_app.handle();
@@ -4578,6 +4716,15 @@ fn main() {
         };
         let launcher_handle = launcher_app.handle();
         let settings_handle = settings_app.handle();
+        if !headless {
+            notch_host::install(
+                &mut launcher_app,
+                &notch_link,
+                &initial_prefs,
+                &data_dir,
+                notch_commands(launcher_handle.clone()),
+            );
+        }
         let l_for_s = launcher_handle.clone();
         let s_for_l = settings_handle.clone();
         let l_for_l = launcher_handle.clone();
@@ -4585,6 +4732,7 @@ fn main() {
         let n_dir = data_dir.clone();
         let l_dir = data_dir;
         let s_clip_store = Arc::clone(&clipboard_store);
+        let clipboard_store_for_notch = Arc::clone(&clipboard_store);
         let l_clip_store = clipboard_store;
         let s_clip_rev = Arc::clone(&clipboard_revision);
         let l_clip_rev = clipboard_revision;
@@ -4602,6 +4750,8 @@ fn main() {
         let l_ql = ql_link.clone();
         let s_caff = caffeine.clone();
         let l_caff = caffeine.clone();
+        let s_notch = notch_link.clone();
+        let l_notch = notch_link.clone();
         let n_prefs = initial_prefs.clone();
         let n_store = Arc::clone(&note_store);
         let n_window = Arc::clone(&notes_window);
@@ -4617,6 +4767,8 @@ fn main() {
             snippets_recorder: ShortcutRecorderModel::from_accel(&s_prefs.snippets_shortcut),
             caffeinate_recorder: ShortcutRecorderModel::from_accel(&s_prefs.caffeinate_shortcut),
             caffeine: s_caff,
+            notch: s_notch,
+            notch_recorder: ShortcutRecorderModel::from_accel(&s_prefs.notch.shortcut),
             prefs: s_prefs,
             data_dir: s_dir,
             persist_prefs,
@@ -4637,7 +4789,7 @@ fn main() {
 
         let launcher_app = launcher_app
             .init(move || {
-                Launcher::new(
+                let mut launcher = Launcher::new(
                     root_items,
                     l_for_l,
                     s_for_l,
@@ -4653,7 +4805,9 @@ fn main() {
                     l_notes,
                     l_ql,
                     l_caff,
-                )
+                );
+                launcher.notch = l_notch;
+                launcher
             })
             .on_focus(|s, focused, tx| {
                 if focused {
@@ -4708,6 +4862,23 @@ fn main() {
                 });
             }));
             notes_view::register_startup_shortcut(&notes_link);
+
+            // Virtual notch: Caffeinate status, last copied, tile hotkeys and the panel hotkey.
+            let caff_notch = notch_link.clone();
+            caffeine.subscribe(Arc::new(move |state| {
+                caff_notch.set_caffeinate(notch_snapshot(state));
+            }));
+            notch_link.set_caffeinate(notch_snapshot(&caffeine.state()));
+            notch_link.set_last_copied(newest_clip_preview(&clipboard_store_for_notch));
+            notch_link.set_tile_hotkeys(notch_tile_hotkeys(&initial_prefs, &notes_link));
+            if let Ok(sc) = initial_prefs
+                .notch
+                .shortcut
+                .trim()
+                .parse::<rune::Shortcut>()
+            {
+                let _ = notch_link.rebind_shortcut(&launcher_handle, Some(&sc));
+            }
         }
 
         let windows: Vec<AnyWindowSpec> = vec![
@@ -4731,6 +4902,12 @@ fn main() {
                 notes_window,
             ),
         ];
+        let mut windows = windows;
+        if headless {
+            // `--window notch --scene notch-*`: overlays don't draw headless, so the notch view
+            // is previewed in an ordinary window over a fake menu bar.
+            windows.push(WindowSpec::from_app("notch", notch::build_preview_app()).into());
+        }
         windows
     });
 
@@ -5050,6 +5227,8 @@ mod tests {
             snippets_recorder: ShortcutRecorderModel::from_accel(&prefs.snippets_shortcut),
             caffeinate_recorder: ShortcutRecorderModel::from_accel(&prefs.caffeinate_shortcut),
             caffeine: CaffeinateLink::in_memory(),
+            notch: notch_host::NotchLink::default(),
+            notch_recorder: ShortcutRecorderModel::from_accel(&prefs.notch.shortcut),
             prefs,
             data_dir: temp_dir.clone(),
             persist_prefs: true,

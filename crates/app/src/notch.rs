@@ -1,0 +1,1709 @@
+//! Virtual notch (WS 13): live status drawn as a black shape growing out of the camera notch.
+//!
+//! One Rune overlay per display slot draws a [`NotchState`]. Everything here is plain state and
+//! view code; AppKit hover and screen/Space notifications come from `launch-macos-ffi` and are
+//! wired in `notch_host.rs`. Zero idle CPU: no timer runs while idle; the only wakes are the
+//! shape animation (≈0.3 s), a toast's expiry, hover dwell/leave grace, and one wake per minute
+//! boundary while a timed Caffeinate session is shown.
+
+use std::collections::VecDeque;
+use std::f32::consts::PI;
+use std::time::Duration;
+
+use rune::{Color, El, Key, KeyEvent, LineCap, Shape, TextStyle, Tx, col, el, row, text};
+
+use crate::icons::{Glyph, render_glyph, render_tile_glyph};
+use crate::theme::{MONO_FAMILY, Palette};
+
+// --- Geometry (points) ------------------------------------------------------------------------
+
+/// Extra width each side of the hardware notch while something is shown.
+pub const WING: f32 = 56.0;
+/// Extra width each side for a toast (≈340 pt total on a 188 pt notch).
+pub const TOAST_WING: f32 = 75.0;
+pub const RADIUS: f32 = 14.0;
+pub const PANEL_W: f32 = 560.0;
+pub const PANEL_RADIUS: f32 = 24.0;
+/// Keeps the camera zone empty above the panel's content.
+pub const PANEL_TOP: f32 = 46.0;
+pub const PANEL_SIDE: f32 = 18.0;
+pub const PANEL_BOTTOM: f32 = 18.0;
+/// Top padding of a panel grown from the floating pill (no camera to avoid).
+pub const PILL_PANEL_TOP: f32 = 16.0;
+pub const PILL: (f32, f32) = (150.0, 28.0);
+pub const PILL_TOAST_W: f32 = 200.0;
+/// Gap between the menu bar and the floating pill.
+pub const PILL_GAP: f32 = 6.0;
+
+const CARD_H: f32 = 58.0;
+const CHIPS_H: f32 = 30.0;
+const TILES_H: f32 = 70.0;
+const LAST_H: f32 = 36.0;
+const SECTION_GAP: f32 = 12.0;
+/// Height of the panel's content below its top padding.
+const PANEL_CONTENT_H: f32 = CARD_H + CHIPS_H + TILES_H + LAST_H + 3.0 * SECTION_GAP;
+
+// --- Timing (seconds) -------------------------------------------------------------------------
+
+pub const TOAST_SECS: f64 = 1.5;
+pub const HOVER_DWELL: f64 = 0.3;
+pub const LEAVE_GRACE: f64 = 0.6;
+const ANIM_SECS: f64 = 0.30;
+/// Critically damped spring rate: ≈97 % of the way after 220 ms.
+const SPRING_OMEGA: f64 = 24.5;
+const PULSE_SECS: f64 = 1.2;
+pub const ENDING_SECS: i64 = 5 * 60;
+const MAX_QUEUED_TOASTS: usize = 3;
+
+pub const DURATION_CHIPS: [(&str, Option<u32>); 6] = [
+    ("15m", Some(15)),
+    ("30m", Some(30)),
+    ("1h", Some(60)),
+    ("2h", Some(120)),
+    ("4h", Some(240)),
+    ("∞", None),
+];
+
+// --- Settings ---------------------------------------------------------------------------------
+
+pub use launch_core::{NotchOpenOn, NotchSettings};
+
+// --- Inputs from the rest of the app ----------------------------------------------------------
+
+/// What the notch needs from a Caffeinate session (a plain copy of `CaffeinateState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CafSnapshot {
+    pub active: bool,
+    pub started_at: Option<i64>,
+    pub deadline: Option<i64>,
+    pub keep_display: bool,
+}
+
+impl CafSnapshot {
+    pub fn is_active_at(&self, now: i64) -> bool {
+        self.active && self.deadline.is_none_or(|d| d > now)
+    }
+
+    pub fn remaining_secs(&self, now: i64) -> Option<i64> {
+        self.deadline.map(|d| (d - now).max(0))
+    }
+
+    /// Fraction of the session left, for the progress ring.
+    pub fn fraction_left(&self, now: i64) -> f32 {
+        match (self.started_at, self.deadline) {
+            (Some(start), Some(end)) if end > start => {
+                ((end - now) as f32 / (end - start) as f32).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Copied,
+    Snippet,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+/// Launcher views the quick-launch tiles open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickTarget {
+    Clipboard,
+    Snippets,
+    Notes,
+    Quicklinks,
+}
+
+pub const QUICK_TARGETS: [QuickTarget; 4] = [
+    QuickTarget::Clipboard,
+    QuickTarget::Snippets,
+    QuickTarget::Notes,
+    QuickTarget::Quicklinks,
+];
+
+impl QuickTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            QuickTarget::Clipboard => "Clipboard",
+            QuickTarget::Snippets => "Snippets",
+            QuickTarget::Notes => "Notes",
+            QuickTarget::Quicklinks => "Quicklinks",
+        }
+    }
+
+    fn glyph(self) -> Glyph {
+        match self {
+            QuickTarget::Clipboard => Glyph::Clipboard,
+            QuickTarget::Snippets => Glyph::Code,
+            QuickTarget::Notes => Glyph::TextLines,
+            QuickTarget::Quicklinks => Glyph::Link,
+        }
+    }
+
+    fn tile_index(self) -> usize {
+        match self {
+            QuickTarget::Clipboard => 4,
+            QuickTarget::Snippets => 5,
+            QuickTarget::Notes => 2,
+            QuickTarget::Quicklinks => 1,
+        }
+    }
+}
+
+/// What the expanded panel asks the app to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotchCommand {
+    ToggleCaffeinate,
+    StartCaffeinate(Option<u32>),
+    SetKeepDisplay(bool),
+    Open(QuickTarget),
+    PasteLastCopied,
+}
+
+pub type CommandSink = std::sync::Arc<dyn Fn(NotchCommand) + Send + Sync>;
+
+/// Where a slot's shape sits on its display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Anchor {
+    /// The hardware notch, from the display's left edge.
+    Notch { x: f32, width: f32, height: f32 },
+    /// A display without a notch: the floating pill under the menu bar.
+    Pill { screen_w: f32, menu_bar: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotPlacement {
+    pub display_id: u32,
+    pub anchor: Anchor,
+}
+
+/// The window rect for a shape box, in points from the display's top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// The black shape's size and corner radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeBox {
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+}
+
+impl ShapeBox {
+    fn lerp(a: ShapeBox, b: ShapeBox, t: f32) -> ShapeBox {
+        ShapeBox {
+            w: a.w + (b.w - a.w) * t,
+            h: a.h + (b.h - a.h) * t,
+            r: a.r + (b.r - a.r) * t,
+        }
+    }
+
+    fn union(a: ShapeBox, b: ShapeBox) -> ShapeBox {
+        ShapeBox {
+            w: a.w.max(b.w),
+            h: a.h.max(b.h),
+            r: a.r.max(b.r),
+        }
+    }
+
+    fn rounded(self) -> ShapeBox {
+        ShapeBox {
+            w: self.w.round(),
+            h: self.h.round(),
+            r: self.r,
+        }
+    }
+}
+
+/// What the collapsed shape shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Face {
+    Idle,
+    Caffeinate {
+        /// `None` = until stopped.
+        remaining: Option<i64>,
+        fraction: f32,
+        ending: bool,
+    },
+    Toast(Toast),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenedBy {
+    Hover,
+    Click,
+    Hotkey,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Anim {
+    from: ShapeBox,
+    to: ShapeBox,
+    start: f64,
+}
+
+/// Critically damped spring progress for `t` seconds.
+fn spring(t: f64) -> f32 {
+    if t >= ANIM_SECS {
+        return 1.0;
+    }
+    let x = SPRING_OMEGA * t.max(0.0);
+    (1.0 - (1.0 + x) * (-x).exp()) as f32
+}
+
+/// Focusable controls of the expanded panel, in reading order.
+pub const FOCUS_TOGGLE: usize = 0;
+pub const FOCUS_CHIP0: usize = 1;
+pub const FOCUS_DISPLAY: usize = FOCUS_CHIP0 + DURATION_CHIPS.len();
+pub const FOCUS_TILE0: usize = FOCUS_DISPLAY + 1;
+pub const FOCUS_PASTE: usize = FOCUS_TILE0 + QUICK_TARGETS.len();
+const FOCUS_ROWS: [(usize, usize); 4] = [
+    (FOCUS_TOGGLE, 1),
+    (FOCUS_CHIP0, DURATION_CHIPS.len() + 1),
+    (FOCUS_TILE0, QUICK_TARGETS.len()),
+    (FOCUS_PASTE, 1),
+];
+
+fn focus_row(idx: usize) -> (usize, usize) {
+    for (r, (start, len)) in FOCUS_ROWS.iter().enumerate() {
+        if idx >= *start && idx < start + len {
+            return (r, idx - start);
+        }
+    }
+    (0, 0)
+}
+
+/// Moves keyboard focus: `dx` within a row, `dy` between rows (keeping the relative column).
+pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
+    let (r, c) = focus_row(idx);
+    let (start, len) = FOCUS_ROWS[r];
+    if dy == 0 {
+        let c = (c as i32 + dx).clamp(0, len as i32 - 1) as usize;
+        return start + c;
+    }
+    let nr = (r as i32 + dy).clamp(0, FOCUS_ROWS.len() as i32 - 1) as usize;
+    if nr == r {
+        return idx;
+    }
+    let (nstart, nlen) = FOCUS_ROWS[nr];
+    let rel = if len <= 1 {
+        0.0
+    } else {
+        c as f32 / (len - 1) as f32
+    };
+    let nc = (rel * (nlen.saturating_sub(1)) as f32).round() as usize;
+    nstart + nc.min(nlen - 1)
+}
+
+/// What the view needs to resolve the theme palette itself.
+pub struct NotchTheme {
+    pub prefs: launch_core::UserPrefs,
+    pub data_dir: std::path::PathBuf,
+    pub cache: std::cell::RefCell<crate::theme::ThemeCache>,
+}
+
+// --- State ------------------------------------------------------------------------------------
+
+/// What one overlay (or the headless preview window) draws.
+pub struct NotchState {
+    pub settings: NotchSettings,
+    pub placement: Option<SlotPlacement>,
+    /// Whether this display is allowed to show anything (Settings → Show on).
+    pub enabled_here: bool,
+    /// Hidden while the menu bar is hidden (fullscreen Space).
+    pub menu_bar_hidden: bool,
+    pub caf: CafSnapshot,
+    pub now_secs: i64,
+    /// Pins `now_secs` (headless scenes).
+    pub fixed_now: Option<i64>,
+    pub toast: Option<(Toast, f64)>,
+    pub queue: VecDeque<Toast>,
+    pub expanded: Option<OpenedBy>,
+    pub hovering: bool,
+    hover_due: Option<f64>,
+    leave_due: Option<f64>,
+    pub focus: usize,
+    pub keyboard_focus: bool,
+    pub has_keys: bool,
+    /// The palette the last render resolved (a `Cell`: the view resolves it from `theme`).
+    pub palette: std::cell::Cell<Palette>,
+    /// Theme prefs to resolve the palette from in the view (follows light/dark); `None` keeps
+    /// `palette` as set (scenes, tests).
+    pub theme: Option<NotchTheme>,
+    pub time_24h: bool,
+    pub last_copied: Option<String>,
+    pub tile_hotkeys: [String; 4],
+    anim: Option<Anim>,
+    /// The shape as drawn now.
+    pub shape: ShapeBox,
+    /// The window frame last requested.
+    pub frame: Option<FrameRect>,
+    pulse_start: Option<f64>,
+    was_ending: bool,
+    /// The clock the last poll or sync saw (drives the pulse; the view reads no clocks).
+    last_clock: f64,
+    /// Draws a fake desktop and menu bar behind the shape (headless snapshots only).
+    pub scene_backdrop: bool,
+    pub commands: Option<CommandSink>,
+    pub host: Option<rune::OverlayHandle<NotchState>>,
+}
+
+impl NotchState {
+    pub fn new(palette: Palette) -> Self {
+        Self {
+            settings: NotchSettings::default(),
+            placement: None,
+            enabled_here: true,
+            menu_bar_hidden: false,
+            caf: CafSnapshot::default(),
+            now_secs: 0,
+            fixed_now: None,
+            toast: None,
+            queue: VecDeque::new(),
+            expanded: None,
+            hovering: false,
+            hover_due: None,
+            leave_due: None,
+            focus: FOCUS_TOGGLE,
+            keyboard_focus: false,
+            has_keys: false,
+            palette: std::cell::Cell::new(palette),
+            theme: None,
+            time_24h: true,
+            last_copied: None,
+            tile_hotkeys: Default::default(),
+            anim: None,
+            shape: ShapeBox {
+                w: 0.0,
+                h: 0.0,
+                r: RADIUS,
+            },
+            frame: None,
+            pulse_start: None,
+            was_ending: false,
+            last_clock: 0.0,
+            scene_backdrop: false,
+            commands: None,
+            host: None,
+        }
+    }
+
+    fn refresh_now(&mut self) {
+        self.now_secs = self
+            .fixed_now
+            .unwrap_or_else(launch_clipboard::now_unix_secs);
+    }
+
+    fn is_pill(&self) -> bool {
+        matches!(
+            self.placement,
+            Some(SlotPlacement {
+                anchor: Anchor::Pill { .. },
+                ..
+            })
+        )
+    }
+
+    /// What the collapsed shape shows now.
+    pub fn face(&self) -> Face {
+        if let Some((toast, _)) = &self.toast {
+            return Face::Toast(toast.clone());
+        }
+        if self.settings.show_caffeinate && self.caf.is_active_at(self.now_secs) {
+            let remaining = self.caf.remaining_secs(self.now_secs);
+            return Face::Caffeinate {
+                remaining,
+                fraction: self.caf.fraction_left(self.now_secs),
+                ending: remaining.is_some_and(|r| r <= ENDING_SECS),
+            };
+        }
+        Face::Idle
+    }
+
+    fn panel_height(&self) -> f32 {
+        let top = if self.is_pill() {
+            PILL_PANEL_TOP
+        } else {
+            PANEL_TOP
+        };
+        top + PANEL_CONTENT_H + PANEL_BOTTOM
+    }
+
+    /// The shape this slot should settle on, or `None` when it shows nothing.
+    pub fn target_box(&self) -> Option<ShapeBox> {
+        let placement = self.placement?;
+        if !self.settings.enabled || !self.enabled_here || self.menu_bar_hidden {
+            return None;
+        }
+        let face = self.face();
+        match placement.anchor {
+            Anchor::Notch { width, height, .. } => Some(if self.expanded.is_some() {
+                ShapeBox {
+                    w: PANEL_W.max(width + 2.0 * WING),
+                    h: self.panel_height(),
+                    r: PANEL_RADIUS,
+                }
+            } else {
+                let w = match face {
+                    Face::Idle => width,
+                    Face::Caffeinate { .. } => width + 2.0 * WING,
+                    Face::Toast(_) => width + 2.0 * TOAST_WING,
+                };
+                ShapeBox {
+                    w,
+                    h: height,
+                    r: RADIUS,
+                }
+            }),
+            Anchor::Pill { .. } => {
+                if self.expanded.is_some() {
+                    Some(ShapeBox {
+                        w: PANEL_W,
+                        h: self.panel_height(),
+                        r: PANEL_RADIUS,
+                    })
+                } else {
+                    match face {
+                        Face::Idle => None,
+                        Face::Caffeinate { .. } => Some(ShapeBox {
+                            w: PILL.0,
+                            h: PILL.1,
+                            r: PILL.1 / 2.0,
+                        }),
+                        Face::Toast(_) => Some(ShapeBox {
+                            w: PILL_TOAST_W,
+                            h: PILL.1,
+                            r: PILL.1 / 2.0,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The window rect that holds `b` on this slot's display.
+    pub fn frame_for(&self, b: ShapeBox) -> Option<FrameRect> {
+        let placement = self.placement?;
+        let (cx, y) = match placement.anchor {
+            Anchor::Notch { x, width, .. } => (x + width / 2.0, 0.0),
+            Anchor::Pill { screen_w, menu_bar } => (screen_w / 2.0, menu_bar + PILL_GAP),
+        };
+        let w = b.w.round();
+        Some(FrameRect {
+            x: (cx - w / 2.0).round(),
+            y,
+            w,
+            h: b.h.round(),
+        })
+    }
+
+    /// Re-targets the shape after any state change: starts the spring, grows the window first
+    /// (shrinking it only once the spring lands, see `poll`), and shows or hides the slot.
+    pub fn sync(&mut self, tx: &mut Tx) {
+        self.refresh_now();
+        let clock = tx.clock();
+        self.last_clock = clock;
+        let ending = matches!(self.face(), Face::Caffeinate { ending: true, .. });
+        if ending && !self.was_ending {
+            self.pulse_start = Some(clock);
+            tx.wake_after(Duration::ZERO);
+        }
+        self.was_ending = ending;
+
+        let Some(target) = self.target_box() else {
+            self.anim = None;
+            self.hide();
+            return;
+        };
+        let target = target.rounded();
+        let current_target = self.anim.map_or(self.shape, |a| a.to);
+        let shown = self.frame.is_some();
+        if !shown {
+            // Appearing: start from the notch (or a narrower pill) and grow.
+            let from = match self.placement.map(|p| p.anchor) {
+                Some(Anchor::Notch { width, height, .. }) => ShapeBox {
+                    w: width,
+                    h: height,
+                    r: RADIUS,
+                },
+                _ => ShapeBox {
+                    w: target.w * 0.6,
+                    ..target
+                },
+            };
+            self.shape = from;
+            self.start_anim(from, target, clock, tx);
+            self.apply_frame(ShapeBox::union(from, target));
+            self.show();
+        } else if current_target != target {
+            let from = self.shape;
+            self.start_anim(from, target, clock, tx);
+            self.apply_frame(ShapeBox::union(from, target));
+        } else if self.anim.is_none() {
+            // Same target, but the placement may have moved (display change).
+            self.apply_frame(target);
+        }
+        self.schedule_tick(tx);
+    }
+
+    fn start_anim(&mut self, from: ShapeBox, to: ShapeBox, clock: f64, tx: &mut Tx) {
+        if from == to {
+            self.anim = None;
+            self.shape = to;
+            return;
+        }
+        self.anim = Some(Anim {
+            from,
+            to,
+            start: clock,
+        });
+        tx.wake_after(Duration::ZERO);
+    }
+
+    fn apply_frame(&mut self, b: ShapeBox) {
+        let Some(frame) = self.frame_for(b) else {
+            return;
+        };
+        if self.frame == Some(frame) {
+            return;
+        }
+        self.frame = Some(frame);
+        if let (Some(host), Some(placement)) = (&self.host, self.placement) {
+            host.set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::MacOS(
+                placement.display_id,
+            )));
+            host.set_placement(Some(rune::OverlayPlacement::Rect {
+                x: frame.x,
+                y: frame.y,
+                width: frame.w,
+                height: frame.h,
+            }));
+        }
+    }
+
+    fn show(&mut self) {
+        if let Some(host) = &self.host {
+            host.set_input(rune::OverlayInput::All);
+            host.show();
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.frame.take().is_some()
+            && let Some(host) = &self.host
+        {
+            host.release_keys();
+            host.hide();
+        }
+        self.has_keys = false;
+    }
+
+    /// Asks for one wake when the countdown's minute label next changes. Nothing while idle or
+    /// until-stopped.
+    fn schedule_tick(&self, tx: &mut Tx) {
+        if self.fixed_now.is_some() {
+            return;
+        }
+        if let Face::Caffeinate {
+            remaining: Some(r), ..
+        } = self.face()
+        {
+            let r = r.max(0);
+            let next = if r > 60 {
+                // The label shows ceil(r/60) minutes; it changes when r crosses a multiple of 60.
+                let rem = r % 60;
+                if rem == 0 { 60 } else { rem }
+            } else {
+                r.max(1)
+            };
+            tx.wake_after(Duration::from_secs(next as u64));
+        }
+    }
+
+    /// Rune's poll: steps the spring and fires due timers. Returns whether to commit.
+    pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let mut resync = false;
+        self.last_clock = clock;
+
+        if let Some(anim) = self.anim {
+            let t = spring(clock - anim.start);
+            self.shape = ShapeBox::lerp(anim.from, anim.to, t);
+            changed = true;
+            if t >= 1.0 {
+                self.shape = anim.to;
+                self.anim = None;
+                // Landed: shrink the window to the shape so nothing beyond it takes clicks.
+                self.apply_frame(anim.to);
+            } else {
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+
+        if let Some(start) = self.pulse_start {
+            if clock - start >= PULSE_SECS {
+                self.pulse_start = None;
+            } else {
+                tx.wake_after(Duration::ZERO);
+            }
+            changed = true;
+        }
+
+        if let Some((_, until)) = &self.toast {
+            if clock >= *until {
+                self.toast = self.queue.pop_front().map(|t| (t, clock + TOAST_SECS));
+                if let Some((_, until)) = &self.toast {
+                    tx.wake_at(*until);
+                }
+                resync = true;
+            } else {
+                tx.wake_at(*until);
+            }
+        }
+
+        if let Some(due) = self.hover_due {
+            if !self.hovering {
+                self.hover_due = None;
+            } else if clock >= due {
+                self.hover_due = None;
+                if self.expanded.is_none() {
+                    self.expanded = Some(OpenedBy::Hover);
+                    self.focus = FOCUS_TOGGLE;
+                    self.keyboard_focus = false;
+                    resync = true;
+                }
+            } else {
+                tx.wake_at(due);
+            }
+        }
+
+        if let Some(due) = self.leave_due {
+            if self.hovering || self.expanded.is_none() {
+                self.leave_due = None;
+            } else if clock >= due {
+                self.leave_due = None;
+                self.collapse_inner();
+                resync = true;
+            } else {
+                tx.wake_at(due);
+            }
+        }
+
+        // Minute ticks and session expiry land here too.
+        let before = self.now_secs;
+        self.refresh_now();
+        if before / 60 != self.now_secs / 60
+            || self.caf.deadline.is_some_and(|d| d <= self.now_secs)
+        {
+            resync = true;
+        }
+
+        if resync {
+            self.sync(tx);
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn set_caffeinate(&mut self, caf: CafSnapshot, tx: &mut Tx) {
+        self.caf = caf;
+        self.sync(tx);
+    }
+
+    pub fn push_toast(&mut self, toast: Toast, tx: &mut Tx) {
+        if self.toast.is_none() {
+            let until = tx.clock() + TOAST_SECS;
+            self.toast = Some((toast, until));
+            tx.wake_at(until);
+        } else {
+            if self.queue.len() >= MAX_QUEUED_TOASTS {
+                self.queue.pop_front();
+            }
+            self.queue.push_back(toast);
+        }
+        self.sync(tx);
+    }
+
+    /// The pointer entered or left the overlay (from the `NSTrackingArea`).
+    pub fn set_hover(&mut self, inside: bool, tx: &mut Tx) {
+        self.hovering = inside;
+        let clock = tx.clock();
+        if inside {
+            self.leave_due = None;
+            if self.expanded.is_none()
+                && self.settings.open_on == NotchOpenOn::Hover
+                && self.target_box().is_some()
+            {
+                let due = clock + HOVER_DWELL;
+                self.hover_due = Some(due);
+                tx.wake_at(due);
+            }
+        } else {
+            self.hover_due = None;
+            if self.expanded.is_some() {
+                let due = clock + LEAVE_GRACE;
+                self.leave_due = Some(due);
+                tx.wake_at(due);
+            }
+        }
+    }
+
+    pub fn expand(&mut self, by: OpenedBy, tx: &mut Tx) {
+        if self.target_box().is_none() && !self.is_pill() {
+            return;
+        }
+        self.expanded = Some(by);
+        self.focus = FOCUS_TOGGLE;
+        self.keyboard_focus = by == OpenedBy::Hotkey;
+        self.hover_due = None;
+        if by == OpenedBy::Hotkey
+            && let Some(host) = &self.host
+        {
+            host.request_keys();
+        }
+        self.sync(tx);
+    }
+
+    fn collapse_inner(&mut self) {
+        self.expanded = None;
+        self.keyboard_focus = false;
+        self.leave_due = None;
+        self.hover_due = None;
+        if self.has_keys
+            && let Some(host) = &self.host
+        {
+            host.release_keys();
+        }
+    }
+
+    pub fn collapse(&mut self, tx: &mut Tx) {
+        if self.expanded.is_none() {
+            return;
+        }
+        self.collapse_inner();
+        self.sync(tx);
+    }
+
+    pub fn on_focus(&mut self, focused: bool, tx: &mut Tx) {
+        self.has_keys = focused;
+        if !focused {
+            // A click outside: the panel lost the keys.
+            self.collapse(tx);
+        }
+    }
+
+    fn run(&mut self, cmd: NotchCommand, tx: &mut Tx) {
+        let closes = matches!(cmd, NotchCommand::Open(_) | NotchCommand::PasteLastCopied);
+        if closes {
+            self.collapse(tx);
+        }
+        if let Some(sink) = &self.commands {
+            sink(cmd);
+        }
+    }
+
+    fn activate(&mut self, idx: usize, tx: &mut Tx) {
+        let cmd = match idx {
+            FOCUS_TOGGLE => NotchCommand::ToggleCaffeinate,
+            i if (FOCUS_CHIP0..FOCUS_DISPLAY).contains(&i) => {
+                NotchCommand::StartCaffeinate(DURATION_CHIPS[i - FOCUS_CHIP0].1)
+            }
+            FOCUS_DISPLAY => NotchCommand::SetKeepDisplay(!self.caf.keep_display),
+            i if (FOCUS_TILE0..FOCUS_PASTE).contains(&i) => {
+                NotchCommand::Open(QUICK_TARGETS[i - FOCUS_TILE0])
+            }
+            _ => NotchCommand::PasteLastCopied,
+        };
+        self.focus = idx;
+        self.run(cmd, tx);
+    }
+
+    /// Keyboard in the expanded panel: arrows move focus, Enter activates, Esc closes.
+    pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.expanded.is_none() {
+            return false;
+        }
+        let (dx, dy) = match ev.key {
+            Key::Left => (-1, 0),
+            Key::Right => (1, 0),
+            Key::Up => (0, -1),
+            Key::Down => (0, 1),
+            Key::Tab => {
+                let n = FOCUS_PASTE + 1;
+                self.focus = if ev.mods.shift {
+                    (self.focus + n - 1) % n
+                } else {
+                    (self.focus + 1) % n
+                };
+                self.keyboard_focus = true;
+                return true;
+            }
+            Key::Enter => {
+                self.activate(self.focus, tx);
+                return true;
+            }
+            Key::Escape => {
+                self.collapse(tx);
+                return true;
+            }
+            _ => return false,
+        };
+        self.focus = move_focus(self.focus, dx, dy);
+        self.keyboard_focus = true;
+        true
+    }
+
+    fn ending_glow(&self, clock_progress: Option<f32>) -> f32 {
+        // Steady 1 px glow; one brighter pulse when the session enters its last five minutes.
+        match clock_progress {
+            Some(t) => 0.45 + 0.55 * (t * PI).sin(),
+            None => 0.45,
+        }
+    }
+}
+
+/// Minutes label: `42m`, `1h 05m` for long sessions, `<1m` under a minute.
+pub fn remaining_label(secs: i64) -> String {
+    let mins = (secs.max(0) + 59) / 60;
+    if secs <= 0 {
+        "0m".to_owned()
+    } else if mins >= 100 {
+        format!("{}h {:02}m", mins / 60, mins % 60)
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn clock_label(unix: i64, time_24h: bool) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(unix) else {
+        return String::new();
+    };
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    if time_24h {
+        zoned.strftime("%H:%M").to_string()
+    } else {
+        zoned.strftime("%-I:%M %p").to_string()
+    }
+}
+
+// --- View -------------------------------------------------------------------------------------
+
+const BLACK: Color = Color {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 1.0,
+};
+
+fn with_alpha(c: Color, a: f32) -> Color {
+    Color { a: c.a * a, ..c }
+}
+
+fn white(a: f32) -> Color {
+    Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a,
+    }
+}
+
+fn label(s: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
+    text(s.into())
+        .font(TextStyle::new(size, weight).features("'tnum' 1"))
+        .color(color)
+        .shrink()
+}
+
+fn ring_svg(fraction: f32) -> String {
+    // Arc from 12 o'clock clockwise, in a 24×24 box with radius 9.
+    let f = fraction.clamp(0.0, 0.9999);
+    let a = f * 2.0 * PI;
+    let (cx, cy, r) = (12.0_f32, 12.0_f32, 9.0_f32);
+    let (x0, y0) = (cx, cy - r);
+    let (x1, y1) = (cx + r * a.sin(), cy - r * a.cos());
+    let large = if f > 0.5 { 1 } else { 0 };
+    format!("M {x0} {y0} A {r} {r} 0 {large} 1 {x1} {y1}")
+}
+
+fn progress_ring(fraction: f32, size: f32, color: Color) -> El {
+    let stroke = (size * 2.2 / 24.0).max(1.6);
+    let track = Shape::new().view_box(24.0, 24.0).stroke_svg(
+        "M 21 12 A 9 9 0 1 0 3 12 A 9 9 0 1 0 21 12 Z",
+        stroke,
+        LineCap::Round,
+        with_alpha(color, 0.25),
+    );
+    let arc = Shape::new().view_box(24.0, 24.0).stroke_svg(
+        &ring_svg(fraction),
+        stroke,
+        LineCap::Round,
+        color,
+    );
+    el().size(size, size)
+        .shrink()
+        .shape(track)
+        .child(el().size(size, size).absolute(0.0, 0.0).shape(arc))
+}
+
+/// The two wings beside the notch (or the pill's single row).
+fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
+    let p = &s.palette.get();
+    let (notch_w, h) = match s.placement.map(|p| p.anchor) {
+        Some(Anchor::Notch { width, height, .. }) => (width, height),
+        _ => (0.0, b.h),
+    };
+    let (left, right): (El, El) = match s.face() {
+        Face::Idle => return el(),
+        Face::Caffeinate {
+            remaining,
+            fraction,
+            ending,
+        } => {
+            let cup = render_glyph(Glyph::Cup, 16.0, p.warning);
+            let right = match remaining {
+                None => row().child(label("∞", 16.0, 500.0, white(0.92))),
+                Some(r) => {
+                    let color = if ending { p.danger } else { white(0.92) };
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(progress_ring(
+                            fraction,
+                            13.0,
+                            if ending { p.danger } else { p.warning },
+                        ))
+                        .child(label(remaining_label(r), 12.5, 600.0, color))
+                }
+            };
+            (cup, right)
+        }
+        Face::Toast(t) => {
+            let glyph = match t.kind {
+                ToastKind::Copied => Glyph::Check,
+                ToastKind::Snippet => Glyph::Code,
+            };
+            (
+                render_glyph(glyph, 15.0, p.success),
+                label(t.text, 12.5, 500.0, white(0.92)),
+            )
+        }
+    };
+    if notch_w > 0.0 {
+        // Wings: content centred in each side strip, never under the camera.
+        let wing = ((b.w - notch_w) / 2.0).max(0.0);
+        row()
+            .w(b.w)
+            .h(h)
+            .child(el().w(wing).h(h).center().child(left))
+            .child(el().w(notch_w).h(h))
+            .child(el().w(wing).h(h).center().child(right))
+    } else {
+        row()
+            .w(b.w)
+            .h(b.h)
+            .px(12.0)
+            .center_y()
+            .justify_between()
+            .child(left)
+            .child(right)
+    }
+}
+
+fn focus_ring(on: bool, p: &Palette, radius: f32) -> impl Fn(El) -> El {
+    let color = p.accent;
+    move |e: El| {
+        if on {
+            e.outline(2.0, 1.0, color).radius(radius)
+        } else {
+            e
+        }
+    }
+}
+
+fn panel_toggle(on: bool, p: &Palette) -> El {
+    let knob = el().size(18.0, 18.0).radius(9.0).fill(white(0.95));
+    let track = row()
+        .w(40.0)
+        .h(24.0)
+        .px(3.0)
+        .center_y()
+        .radius(12.0)
+        .fill(if on { p.warning } else { white(0.18) });
+    if on {
+        track.child(el().grow(1.0)).child(knob)
+    } else {
+        track.child(knob).child(el().grow(1.0))
+    }
+}
+
+fn keycaps(hint: &str) -> El {
+    let mut r = row().gap(3.0);
+    for cap in hint.chars().filter(|c| !c.is_whitespace()) {
+        r = r.child(
+            el().min_w(16.0)
+                .h(16.0)
+                .px(3.0)
+                .radius(4.0)
+                .fill(white(0.12))
+                .center()
+                .child(label(cap.to_string(), 10.0, 500.0, white(0.7))),
+        );
+    }
+    r
+}
+
+fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
+    let p = &s.palette.get();
+    let kf = s.keyboard_focus;
+    let focused = |i: usize| kf && s.focus == i;
+    let active = s.caf.is_active_at(s.now_secs);
+    let top = if s.is_pill() {
+        PILL_PANEL_TOP
+    } else {
+        PANEL_TOP
+    };
+
+    // 1. Caffeinate card.
+    let status = if !active {
+        "Asleep normally".to_owned()
+    } else {
+        match (s.caf.deadline, s.caf.remaining_secs(s.now_secs)) {
+            (Some(d), Some(r)) => format!(
+                "Until {} · {} left",
+                clock_label(d, s.time_24h),
+                remaining_label(r).replace('m', " min")
+            ),
+            _ => "Until you stop it".to_owned(),
+        }
+    };
+    let card = row()
+        .key("notch-card")
+        .h(CARD_H)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .radius(14.0)
+        .fill(white(0.07))
+        .child(render_tile_glyph(
+            Glyph::Cup,
+            34.0,
+            9.0,
+            if active { p.warning } else { white(0.14) },
+            if active { BLACK } else { white(0.8) },
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(label(
+                    if active { "Awake" } else { "Asleep normally" },
+                    14.0,
+                    600.0,
+                    white(0.95),
+                ))
+                .child(label(
+                    if active {
+                        status
+                    } else {
+                        "Caffeinate is off".to_owned()
+                    },
+                    12.0,
+                    400.0,
+                    white(0.55),
+                )),
+        )
+        .child(focus_ring(focused(FOCUS_TOGGLE), p, 12.0)(
+            el().key("notch-caf-toggle")
+                .role("switch")
+                .label("Caffeinate")
+                .checked(active)
+                .child(panel_toggle(active, p))
+                .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_TOGGLE, tx)),
+        ));
+
+    // 2. Duration chips and Display on.
+    let selected_chip = if active {
+        match (s.caf.started_at, s.caf.deadline) {
+            (Some(a), Some(d)) => {
+                let mins = ((d - a) / 60) as u32;
+                DURATION_CHIPS.iter().position(|(_, m)| *m == Some(mins))
+            }
+            (_, None) => Some(DURATION_CHIPS.len() - 1),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut chips = row().h(CHIPS_H).gap(6.0).center_y();
+    for (i, (name, _)) in DURATION_CHIPS.iter().enumerate() {
+        let sel = selected_chip == Some(i);
+        let idx = FOCUS_CHIP0 + i;
+        chips = chips.child(focus_ring(focused(idx), p, 8.0)(
+            el().key(format!("notch-chip-{i}"))
+                .role("button")
+                .label(format!("Caffeinate for {name}"))
+                .h(26.0)
+                .min_w(42.0)
+                .px(10.0)
+                .radius(8.0)
+                .center()
+                .fill(if sel { p.warning } else { white(0.08) })
+                .child(label(
+                    *name,
+                    12.0,
+                    600.0,
+                    if sel { BLACK } else { white(0.85) },
+                ))
+                .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
+        ));
+    }
+    chips = chips
+        .child(el().grow(1.0))
+        .child(focus_ring(focused(FOCUS_DISPLAY), p, 8.0)(
+            row()
+                .key("notch-display-on")
+                .role("switch")
+                .label("Display on")
+                .checked(s.caf.keep_display)
+                .gap(8.0)
+                .center_y()
+                .child(label("Display on", 12.0, 500.0, white(0.75)))
+                .child(panel_toggle(s.caf.keep_display, p))
+                .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_DISPLAY, tx)),
+        ));
+
+    // 3. Quick-launch tiles.
+    let mut tiles = row().h(TILES_H).gap(8.0);
+    for (i, target) in QUICK_TARGETS.iter().enumerate() {
+        let idx = FOCUS_TILE0 + i;
+        let hint = &s.tile_hotkeys[i];
+        let mut tile = col()
+            .key(format!("notch-tile-{i}"))
+            .role("button")
+            .label(format!("Open {}", target.label()))
+            .grow(1.0)
+            .h(TILES_H)
+            .px(10.0)
+            .py(9.0)
+            .gap(6.0)
+            .radius(14.0)
+            .fill(white(0.07))
+            .hover(white(0.12))
+            .child(
+                row()
+                    .center_y()
+                    .justify_between()
+                    .child(render_tile_glyph(
+                        target.glyph(),
+                        24.0,
+                        7.0,
+                        p.tile(target.tile_index()),
+                        BLACK,
+                    ))
+                    .child(if hint.is_empty() { el() } else { keycaps(hint) }),
+            )
+            .child(label(target.label(), 12.5, 600.0, white(0.9)))
+            .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx));
+        tile = focus_ring(focused(idx), p, 14.0)(tile);
+        tiles = tiles.child(tile);
+    }
+
+    // 4. Last copied.
+    let last = s.last_copied.as_deref().map(|t| {
+        t.lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>()
+    });
+    let last_row = focus_ring(focused(FOCUS_PASTE), p, 10.0)(
+        row()
+            .key("notch-last-copied")
+            .role("button")
+            .label("Paste last copied")
+            .h(LAST_H)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(10.0)
+            .fill(white(0.05))
+            .hover(white(0.1))
+            .child(label("Last copied", 11.5, 500.0, white(0.45)))
+            .child(
+                text(last.clone().unwrap_or_else(|| "Nothing yet".to_owned()))
+                    .font(TextStyle::new(12.0, 400.0).family(MONO_FAMILY))
+                    .color(if last.is_some() {
+                        white(0.9)
+                    } else {
+                        white(0.4)
+                    })
+                    .single_line()
+                    .grow(1.0),
+            )
+            .child(label("↵ paste", 11.5, 500.0, white(0.5)))
+            .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_PASTE, tx)),
+    );
+
+    col()
+        .w(b.w)
+        .pt(top)
+        .px(PANEL_SIDE)
+        .pb(PANEL_BOTTOM)
+        .gap(SECTION_GAP)
+        .child(card)
+        .child(chips)
+        .child(tiles)
+        .child(last_row)
+}
+
+/// The black shape at its current animated size, top-centred in the window.
+fn shape_el(s: &NotchState) -> El {
+    let b = s.shape;
+    let pill = s.is_pill();
+    let corners = if pill { [b.r; 4] } else { [0.0, 0.0, b.r, b.r] };
+    let mut shape = el()
+        .key("notch-shape")
+        .label("Notch")
+        .w(b.w)
+        .h(b.h)
+        .corners(corners)
+        .continuous_corners()
+        .fill(BLACK)
+        .clip_corners(corners)
+        .on_press_tx(|s: &mut NotchState, tx| {
+            if s.expanded.is_none() {
+                s.expand(OpenedBy::Click, tx);
+            }
+        });
+    if let Face::Caffeinate { ending: true, .. } = s.face()
+        && s.expanded.is_none()
+    {
+        let progress = s
+            .pulse_start
+            .map(|start| ((s.last_clock - start) / PULSE_SECS).clamp(0.0, 1.0) as f32);
+        let glow = s.ending_glow(progress);
+        shape = shape
+            .border(1.0, with_alpha(s.palette.get().danger, glow))
+            .shadow(0.0, 6.0, with_alpha(s.palette.get().danger, glow * 0.6));
+    }
+    let content = if s.expanded.is_some() {
+        // Content appears once the panel is most of the way open.
+        let open = s.anim.map_or(1.0, |a| {
+            ((b.h - a.from.h) / (a.to.h - a.from.h).max(1.0)).clamp(0.0, 1.0)
+        });
+        expanded_content(s, s.anim.map_or(b, |a| a.to)).opacity(open)
+    } else {
+        collapsed_content(s, b)
+    };
+    shape.child(content)
+}
+
+pub fn notch_view(s: &NotchState, cx: &mut rune::Cx<NotchState>) -> El {
+    if let Some(theme) = &s.theme {
+        let palette =
+            theme
+                .cache
+                .borrow_mut()
+                .palette(&theme.prefs, &theme.data_dir, cx.system_dark());
+        s.palette.set(palette);
+    }
+    let shape = el()
+        .w_full()
+        .h_full()
+        .items_start()
+        .child(row().w_full().justify_center().child(shape_el(s)));
+    if !s.scene_backdrop {
+        return shape;
+    }
+    scene_backdrop(s, shape)
+}
+
+/// Headless snapshots: a plain desktop with a translucent menu bar and the hardware notch, so
+/// the black shape reads in context.
+fn scene_backdrop(s: &NotchState, overlay: El) -> El {
+    let p = &s.palette.get();
+    let (menu_h, hw) = match s.placement.map(|p| p.anchor) {
+        Some(Anchor::Notch { width, height, .. }) => (height, Some(width)),
+        Some(Anchor::Pill { menu_bar, .. }) => (menu_bar, None),
+        None => (24.0, None),
+    };
+    let top = s.frame.map_or(0.0, |f| f.y);
+    let mut bar = row()
+        .w_full()
+        .h(menu_h)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .fill(with_alpha(p.surface, 0.85))
+        .child(
+            row()
+                .gap(16.0)
+                .child(label("Finder", 13.0, 700.0, p.text))
+                .child(label("File", 13.0, 400.0, p.text))
+                .child(label("Edit", 13.0, 400.0, p.text))
+                .child(label("View", 13.0, 400.0, p.text)),
+        )
+        .child(label("Tue 1 Dec  22:54", 13.0, 500.0, p.text));
+    if let Some(w) = hw {
+        bar = bar.child(
+            el().absolute(0.0, 0.0).w_full().h(menu_h).child(
+                row().w_full().justify_center().child(
+                    el().w(w)
+                        .h(menu_h)
+                        .corners([0.0, 0.0, 10.0, 10.0])
+                        .fill(BLACK),
+                ),
+            ),
+        );
+    }
+    el().w_full()
+        .h_full()
+        .linear_gradient(160.0, [(0.0, p.accent), (1.0, p.bg)])
+        .child(bar)
+        .child(el().absolute(0.0, top).w_full().h_full().child(overlay))
+}
+
+// --- Headless preview ---------------------------------------------------------------------------
+
+pub const PREVIEW_SIZE: (f32, f32) = (900.0, 400.0);
+const PREVIEW_NOTCH: (f32, f32) = (188.0, 37.0);
+
+impl NotchState {
+    /// Lands the shape and frame on the current target at once (scenes and tests have no `Tx`).
+    pub fn settle(&mut self) {
+        self.refresh_now();
+        self.anim = None;
+        match self.target_box() {
+            Some(b) => {
+                let b = b.rounded();
+                self.shape = b;
+                self.frame = self.frame_for(b);
+            }
+            None => self.frame = None,
+        }
+    }
+}
+
+/// 23:00 today on the system clock, so scene labels read like the design.
+fn scene_now() -> i64 {
+    let now = jiff::ZonedDateTime::now();
+    now.with()
+        .hour(23)
+        .minute(0)
+        .second(0)
+        .subsec_nanosecond(0)
+        .build()
+        .map_or_else(
+            |_| now.timestamp().as_second(),
+            |z| z.timestamp().as_second(),
+        )
+}
+
+fn load_scene(s: &mut NotchState, pill: bool) {
+    s.palette.set(crate::theme::bundled_palette(
+        launch_core::ThemeRef::tokyo_night().as_str(),
+        4,
+    ));
+    s.scene_backdrop = true;
+    s.settings = NotchSettings::default();
+    let now = scene_now();
+    s.fixed_now = Some(now);
+    s.placement = Some(SlotPlacement {
+        display_id: 1,
+        anchor: if pill {
+            Anchor::Pill {
+                screen_w: PREVIEW_SIZE.0,
+                menu_bar: 25.0,
+            }
+        } else {
+            Anchor::Notch {
+                x: (PREVIEW_SIZE.0 - PREVIEW_NOTCH.0) / 2.0,
+                width: PREVIEW_NOTCH.0,
+                height: PREVIEW_NOTCH.1,
+            }
+        },
+    });
+    s.tile_hotkeys = ["⌥⇧V".into(), "⌥⇧S".into(), "⌥⇧N".into(), String::new()];
+    s.last_copied = Some("cargo test --workspace --release".into());
+}
+
+fn timed(s: &mut NotchState, elapsed_min: i64, left_min: i64) {
+    let now = s.fixed_now.unwrap_or_default();
+    s.caf = CafSnapshot {
+        active: true,
+        started_at: Some(now - elapsed_min * 60),
+        deadline: Some(now + left_min * 60),
+        keep_display: true,
+    };
+}
+
+pub fn build_preview_app() -> rune::App<NotchState> {
+    let spec = rune::AppSpec::<NotchState> {
+        scenes: &[
+            ("notch-idle", |s| {
+                load_scene(s, false);
+                s.settle();
+            }),
+            ("notch-caffeinate", |s| {
+                load_scene(s, false);
+                s.caf = CafSnapshot {
+                    active: true,
+                    started_at: s.fixed_now,
+                    deadline: None,
+                    keep_display: true,
+                };
+                s.settle();
+            }),
+            ("notch-timed", |s| {
+                load_scene(s, false);
+                timed(s, 18, 42);
+                s.settle();
+            }),
+            ("notch-ending", |s| {
+                load_scene(s, false);
+                timed(s, 56, 4);
+                s.settle();
+            }),
+            ("notch-toast", |s| {
+                load_scene(s, false);
+                timed(s, 18, 42);
+                s.toast = Some((
+                    Toast {
+                        kind: ToastKind::Copied,
+                        text: "Copied".into(),
+                    },
+                    f64::MAX,
+                ));
+                s.settle();
+            }),
+            ("notch-expanded", |s| {
+                load_scene(s, false);
+                timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hotkey);
+                s.keyboard_focus = true;
+                s.focus = FOCUS_CHIP0 + 2;
+                s.settle();
+            }),
+            ("notch-pill", |s| {
+                load_scene(s, true);
+                timed(s, 18, 42);
+                s.settle();
+            }),
+        ],
+        ..rune::AppSpec::new(
+            "Launch Notch",
+            PREVIEW_SIZE,
+            || NotchState::new(crate::theme::bundled_palette("tokyo-night", 4)),
+            notch_view,
+        )
+    };
+    rune::App::new(spec).windowless()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(anchor: Anchor) -> NotchState {
+        let mut s = NotchState::new(crate::theme::bundled_palette("tokyo-night", 4));
+        s.fixed_now = Some(1_000_000);
+        s.now_secs = 1_000_000;
+        s.placement = Some(SlotPlacement {
+            display_id: 1,
+            anchor,
+        });
+        s
+    }
+
+    const NOTCH: Anchor = Anchor::Notch {
+        x: 662.0,
+        width: 188.0,
+        height: 37.0,
+    };
+
+    #[test]
+    fn idle_is_exactly_the_hardware_notch() {
+        let mut s = state(NOTCH);
+        s.settle();
+        assert_eq!(s.face(), Face::Idle);
+        assert_eq!(
+            s.frame,
+            Some(FrameRect {
+                x: 662.0,
+                y: 0.0,
+                w: 188.0,
+                h: 37.0
+            })
+        );
+    }
+
+    #[test]
+    fn caffeinate_adds_wings_and_frame_matches_shape() {
+        let mut s = state(NOTCH);
+        s.caf = CafSnapshot {
+            active: true,
+            started_at: Some(999_000),
+            deadline: None,
+            keep_display: false,
+        };
+        s.settle();
+        let f = s.frame.expect("shown");
+        assert_eq!((f.w, f.h), (188.0 + 2.0 * WING, 37.0));
+        assert_eq!(f.x + f.w / 2.0, 662.0 + 94.0, "stays centred on the notch");
+        assert_eq!(s.shape.w, f.w);
+    }
+
+    #[test]
+    fn caffeinate_hidden_when_setting_off() {
+        let mut s = state(NOTCH);
+        s.settings.show_caffeinate = false;
+        s.caf = CafSnapshot {
+            active: true,
+            ..Default::default()
+        };
+        assert_eq!(s.face(), Face::Idle);
+    }
+
+    #[test]
+    fn last_five_minutes_turn_ending() {
+        let mut s = state(NOTCH);
+        s.caf = CafSnapshot {
+            active: true,
+            started_at: Some(1_000_000 - 3600),
+            deadline: Some(1_000_000 + 240),
+            keep_display: false,
+        };
+        assert!(matches!(
+            s.face(),
+            Face::Caffeinate {
+                remaining: Some(240),
+                ending: true,
+                ..
+            }
+        ));
+        s.caf.deadline = Some(1_000_000 + 301);
+        assert!(matches!(s.face(), Face::Caffeinate { ending: false, .. }));
+        s.caf.deadline = Some(1_000_000);
+        assert_eq!(s.face(), Face::Idle, "expired sessions are not shown");
+    }
+
+    #[test]
+    fn toast_wins_over_caffeinate_and_is_wider() {
+        let mut s = state(NOTCH);
+        s.caf = CafSnapshot {
+            active: true,
+            ..Default::default()
+        };
+        s.toast = Some((
+            Toast {
+                kind: ToastKind::Copied,
+                text: "Copied".into(),
+            },
+            1.5,
+        ));
+        s.settle();
+        assert!(matches!(s.face(), Face::Toast(_)));
+        assert_eq!(s.shape.w, 188.0 + 2.0 * TOAST_WING);
+    }
+
+    #[test]
+    fn pill_only_while_something_runs() {
+        let pill = Anchor::Pill {
+            screen_w: 1920.0,
+            menu_bar: 25.0,
+        };
+        let mut s = state(pill);
+        s.settle();
+        assert_eq!(s.frame, None, "idle pill is hidden");
+        s.caf = CafSnapshot {
+            active: true,
+            ..Default::default()
+        };
+        s.settle();
+        assert_eq!(
+            s.frame,
+            Some(FrameRect {
+                x: 885.0,
+                y: 25.0 + PILL_GAP,
+                w: 150.0,
+                h: 28.0
+            })
+        );
+    }
+
+    #[test]
+    fn expanded_panel_is_560_wide_with_camera_padding() {
+        let mut s = state(NOTCH);
+        s.expanded = Some(OpenedBy::Click);
+        s.settle();
+        let f = s.frame.expect("shown");
+        assert_eq!(f.w, PANEL_W);
+        assert_eq!(f.h, (PANEL_TOP + PANEL_CONTENT_H + PANEL_BOTTOM).round());
+        assert_eq!(s.shape.r, PANEL_RADIUS);
+    }
+
+    #[test]
+    fn hidden_when_disabled_or_menu_bar_hidden() {
+        let mut s = state(NOTCH);
+        s.settings.enabled = false;
+        assert_eq!(s.target_box(), None);
+        s.settings.enabled = true;
+        s.menu_bar_hidden = true;
+        assert_eq!(s.target_box(), None);
+    }
+
+    #[test]
+    fn remaining_labels() {
+        assert_eq!(remaining_label(42 * 60), "42m");
+        assert_eq!(remaining_label(41 * 60 + 1), "42m");
+        assert_eq!(remaining_label(30), "1m");
+        assert_eq!(remaining_label(0), "0m");
+        assert_eq!(remaining_label(125 * 60), "2h 05m");
+    }
+
+    #[test]
+    fn spring_lands_and_is_monotonic() {
+        let mut last = 0.0;
+        for i in 0..=40 {
+            let v = spring(i as f64 * 0.01);
+            assert!(v >= last && v <= 1.0);
+            last = v;
+        }
+        assert!(spring(0.22) > 0.95);
+        assert_eq!(spring(ANIM_SECS), 1.0);
+    }
+
+    #[test]
+    fn arrow_keys_move_between_rows_and_columns() {
+        assert_eq!(move_focus(FOCUS_TOGGLE, 0, 1), FOCUS_CHIP0);
+        assert_eq!(move_focus(FOCUS_CHIP0, 1, 0), FOCUS_CHIP0 + 1);
+        assert_eq!(
+            move_focus(FOCUS_CHIP0, -1, 0),
+            FOCUS_CHIP0,
+            "clamps at the row start"
+        );
+        assert_eq!(move_focus(FOCUS_DISPLAY, 0, 1), FOCUS_TILE0 + 3);
+        assert_eq!(move_focus(FOCUS_TILE0 + 1, 0, 1), FOCUS_PASTE);
+        assert_eq!(move_focus(FOCUS_PASTE, 0, 1), FOCUS_PASTE);
+        assert_eq!(move_focus(FOCUS_PASTE, 0, -1), FOCUS_TILE0);
+    }
+
+    #[test]
+    fn ring_arc_ends_where_expected() {
+        assert_eq!(ring_svg(0.25), "M 12 3 A 9 9 0 0 1 21 12");
+        assert!(ring_svg(0.75).contains(" 0 1 1 "), "large arc past half");
+    }
+}

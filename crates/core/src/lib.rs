@@ -1,6 +1,10 @@
+pub mod notch;
 pub mod release;
 pub mod theme_file;
 
+pub use notch::{
+    DEFAULT_NOTCH_SHORTCUT, NotchDisplays, NotchOpenOn, NotchSettings, NotchWithoutNotch,
+};
 pub use release::LAUNCH_RELEASES_URL;
 
 use std::collections::{BTreeMap, HashMap};
@@ -675,6 +679,8 @@ pub struct UserPrefs {
     pub caffeinate_default_duration: CaffeinateDuration,
     pub caffeinate_keep_display_awake: bool,
     pub caffeinate_shortcut: String,
+    // Virtual notch (WS 13)
+    pub notch: NotchSettings,
 }
 
 impl UserPrefs {
@@ -721,6 +727,7 @@ impl Default for UserPrefs {
             caffeinate_default_duration: CaffeinateDuration::Indefinite,
             caffeinate_keep_display_awake: true,
             caffeinate_shortcut: String::new(),
+            notch: NotchSettings::default(),
         }
     }
 }
@@ -891,6 +898,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let caffeinate_shortcut = json_str(obj, "caffeinate_shortcut")
         .map(str::to_owned)
         .unwrap_or(defaults.caffeinate_shortcut);
+    // Missing or partly invalid objects fall back field by field (`#[serde(default)]`).
+    let notch = obj
+        .get("notch")
+        .and_then(|v| serde_json::from_value::<NotchSettings>(v.clone()).ok())
+        .unwrap_or(defaults.notch);
 
     UserPrefs {
         theme,
@@ -928,6 +940,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         caffeinate_default_duration,
         caffeinate_keep_display_awake,
         caffeinate_shortcut,
+        notch,
     }
 }
 
@@ -969,6 +982,7 @@ struct SettingsFile<'a> {
     caffeinate_default_duration: &'a str,
     caffeinate_keep_display_awake: bool,
     caffeinate_shortcut: &'a str,
+    notch: &'a NotchSettings,
 }
 
 /// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
@@ -1019,6 +1033,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         caffeinate_default_duration: prefs.caffeinate_default_duration.id(),
         caffeinate_keep_display_awake: prefs.caffeinate_keep_display_awake,
         caffeinate_shortcut: &prefs.caffeinate_shortcut,
+        notch: &prefs.notch,
     };
     let mut body = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
     body.push('\n');
@@ -1266,6 +1281,13 @@ mod prefs_tests {
             caffeinate_default_duration: CaffeinateDuration::Hours2,
             caffeinate_keep_display_awake: false,
             caffeinate_shortcut: "ctrl+opt+c".to_owned(),
+            notch: NotchSettings {
+                displays: NotchDisplays::All,
+                open_on: NotchOpenOn::Click,
+                show_snippets: true,
+                without_notch: NotchWithoutNotch::Hide,
+                ..NotchSettings::default()
+            },
         };
 
         save_prefs(&dir, &prefs).unwrap();

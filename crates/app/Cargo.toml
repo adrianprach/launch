@@ -18,6 +18,7 @@ launch-clipboard = { workspace = true }
 launch-snippets = { workspace = true }
 launch-notes = { workspace = true }
 launch-quicklinks = { workspace = true }
+launch-macos-ffi = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
 rune = { workspace = true }

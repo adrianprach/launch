@@ -22,11 +22,12 @@ pub enum Glyph {
     Search,      // Settings sidebar search field
     Globe,       // Web search & Quicklinks
     Cup,         // Caffeinate
+    Notch,       // Settings → Notch
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 17] = [
+    const ALL: [Glyph; 18] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -44,6 +45,7 @@ impl Glyph {
         Glyph::Search,
         Glyph::Globe,
         Glyph::Cup,
+        Glyph::Notch,
     ];
 }
 
@@ -209,6 +211,14 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              M 3.5 12 H 20.5 \
              M 12 3.5 C 9.4 6 8.4 9 8.4 12 C 8.4 15 9.4 18 12 20.5 \
              M 12 3.5 C 14.6 6 15.6 9 15.6 12 C 15.6 15 14.6 18 12 20.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Notch => shape.stroke_svg(
+            "M 5.5 5 H 9.2 V 6.3 C 9.2 7.3 9.9 8 10.9 8 H 13.1 C 14.1 8 14.8 7.3 14.8 6.3 V 5 \
+             H 18.5 C 19.6 5 20.5 5.9 20.5 7 V 17 C 20.5 18.1 19.6 19 18.5 19 H 5.5 \
+             C 4.4 19 3.5 18.1 3.5 17 V 7 C 3.5 5.9 4.4 5 5.5 5 Z",
             stroke_w,
             LineCap::Round,
             color,

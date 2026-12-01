@@ -85,6 +85,7 @@ pub enum SettingsSection {
     Snippets,
     Quicklinks,
     Notes,
+    Notch,
     Caffeinate,
     Commands,
     Advanced,
@@ -92,13 +93,14 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 10] = [
+    pub const ALL: [SettingsSection; 11] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
         SettingsSection::Snippets,
         SettingsSection::Quicklinks,
         SettingsSection::Notes,
+        SettingsSection::Notch,
         SettingsSection::Caffeinate,
         SettingsSection::Commands,
         SettingsSection::Advanced,
@@ -113,6 +115,7 @@ impl SettingsSection {
             SettingsSection::Snippets => "settings-nav-snippets",
             SettingsSection::Quicklinks => "settings-nav-quicklinks",
             SettingsSection::Notes => "settings-nav-notes",
+            SettingsSection::Notch => "settings-nav-notch",
             SettingsSection::Caffeinate => "settings-nav-caffeinate",
             SettingsSection::Commands => "settings-nav-commands",
             SettingsSection::Advanced => "settings-nav-advanced",
@@ -128,6 +131,7 @@ impl SettingsSection {
             SettingsSection::Snippets => "Snippets",
             SettingsSection::Quicklinks => "Quicklinks",
             SettingsSection::Notes => "Notes",
+            SettingsSection::Notch => "Notch",
             SettingsSection::Caffeinate => "Caffeinate",
             SettingsSection::Commands => "Commands",
             SettingsSection::Advanced => "Advanced",
@@ -147,6 +151,7 @@ impl SettingsSection {
                 "Saved URL templates, web search bangs and default search engine."
             }
             SettingsSection::Notes => "Floating sticky notes, toggle hotkey and local storage.",
+            SettingsSection::Notch => "Live status around the camera, toasts and the quick panel.",
             SettingsSection::Caffeinate => {
                 "Keep your Mac awake without a background helper. State resets when Launch quits."
             }
@@ -166,6 +171,7 @@ impl SettingsSection {
             SettingsSection::Snippets => 4,
             SettingsSection::Quicklinks => crate::quicklinks_view::QUICKLINKS_TILE,
             SettingsSection::Notes => crate::notes_view::NOTES_TILE,
+            SettingsSection::Notch => 3,
             SettingsSection::Caffeinate => crate::caffeinate_view::CAFFEINATE_TILE,
             SettingsSection::Commands => 3,
             SettingsSection::Advanced => 5,
@@ -181,6 +187,7 @@ impl SettingsSection {
             SettingsSection::Snippets => Glyph::Code,
             SettingsSection::Quicklinks => Glyph::Link,
             SettingsSection::Notes => Glyph::TextLines,
+            SettingsSection::Notch => Glyph::Notch,
             SettingsSection::Caffeinate => Glyph::Cup,
             SettingsSection::Commands => Glyph::Terminal,
             SettingsSection::Advanced => Glyph::Sliders,
@@ -261,6 +268,7 @@ impl SettingsSection {
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
             ],
+            SettingsSection::Notch => notch_section::KEYWORDS,
             SettingsSection::Caffeinate => &[
                 "caffeinate",
                 "awake",
@@ -354,6 +362,7 @@ impl SettingsSection {
                 "Location",
                 "Saved notes",
             ],
+            SettingsSection::Notch => notch_section::ROW_LABELS,
             SettingsSection::Caffeinate => &[
                 "Toggle Caffeinate hotkey",
                 "Default duration",
@@ -641,6 +650,9 @@ impl Default for SettingsUiState {
     }
 }
 
+#[path = "settings/notch_section.rs"]
+mod notch_section;
+
 pub struct SettingsState {
     pub app_count: usize,
     pub discovery_ms: f64,
@@ -667,6 +679,9 @@ pub struct SettingsState {
     pub ql_ui: QuicklinksSettingsUi,
     pub caffeine: crate::caffeinate::CaffeinateLink,
     pub caffeinate_recorder: ShortcutRecorderModel,
+    /// Live virtual-notch overlays (WS 13).
+    pub notch: crate::notch_host::NotchLink,
+    pub notch_recorder: ShortcutRecorderModel,
 }
 
 fn sync_quicklinks_to_launcher(st: &mut SettingsState) {
@@ -681,6 +696,12 @@ fn sync_quicklinks_to_launcher(st: &mut SettingsState) {
 fn persist_settings_prefs(st: &SettingsState) {
     if st.persist_prefs {
         let _ = save_prefs(&st.data_dir, &st.prefs);
+    }
+    // Theme, accent and time-format changes all pass through here.
+    st.notch.set_theme_prefs(&st.prefs);
+    if let Some(notes) = &st.notes {
+        st.notch
+            .set_tile_hotkeys(crate::notch_tile_hotkeys(&st.prefs, notes));
     }
 }
 
@@ -3516,6 +3537,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Snippets => render_snippets_section(s, &p),
         SettingsSection::Quicklinks => render_quicklinks_section(s, &p),
         SettingsSection::Notes => render_notes_section(s, &p),
+        SettingsSection::Notch => notch_section::render_notch_section(s, &p),
         SettingsSection::Caffeinate => render_caffeinate_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
@@ -4522,6 +4544,8 @@ mod tests {
                 clipboard_recorder: ShortcutRecorderModel::from_accel(&prefs.clipboard_shortcut),
                 snippets_recorder: ShortcutRecorderModel::from_accel(&prefs.snippets_shortcut),
                 caffeinate_recorder: ShortcutRecorderModel::from_accel(&prefs.caffeinate_shortcut),
+                notch: crate::notch_host::NotchLink::default(),
+                notch_recorder: ShortcutRecorderModel::from_accel(&prefs.notch.shortcut),
                 prefs,
                 data_dir: dir.clone(),
                 persist_prefs: true,
@@ -4622,12 +4646,31 @@ mod tests {
                 Glyph::Code,
                 Glyph::Link,
                 Glyph::TextLines,
+                Glyph::Notch,
                 Glyph::Cup,
                 Glyph::Terminal,
                 Glyph::Sliders,
                 Glyph::Info,
             ]
         );
+    }
+
+    #[test]
+    fn notch_section_toggles_persist_and_is_searchable() {
+        let mut h = Harness::new("notch");
+        h.rt.state.ui.section = SettingsSection::Notch;
+        h.frame();
+        assert!(h.rt.state.prefs.notch.show_copies);
+        assert!(h.rt.accessibility_action("toggle-notch-copies", Action::Click, None));
+        h.frame();
+        assert!(!h.rt.state.prefs.notch.show_copies);
+        assert!(!h.saved().notch.show_copies, "persisted to settings.json");
+
+        let hits = search_settings("island");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].section, SettingsSection::Notch);
+        let rows = search_settings("copy confirmations");
+        assert_eq!(rows[0].rows[0].1, "row-copy-confirmations");
     }
 
     #[test]
@@ -4967,7 +5010,7 @@ mod tests {
     fn sidebar_search_filters_sections_and_selects_a_result() {
         let mut h = Harness::new("search");
         // Sidebar order: General, Themes, Clipboard History, Snippets, Quicklinks, Notes,
-        // Caffeinate, Commands, Advanced, About.
+        // Notch, Caffeinate, Commands, Advanced, About.
         assert_eq!(
             SettingsSection::ALL.map(SettingsSection::title),
             [
@@ -4977,6 +5020,7 @@ mod tests {
                 "Snippets",
                 "Quicklinks",
                 "Notes",
+                "Notch",
                 "Caffeinate",
                 "Commands",
                 "Advanced",
