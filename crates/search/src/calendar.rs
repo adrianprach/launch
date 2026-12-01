@@ -1640,6 +1640,311 @@ fn parse_date_expr(
     parse_month_day_expr(s, today, prefer_future)
 }
 
+const MAX_DURATION_MINUTES: i64 = 10_080; // 7 days
+
+/// Parses natural-language durations into whole minutes in `1..=10_080` (1 minute up to 7 days).
+///
+/// Accepts compact forms (`"45m"`, `"1h"`, `"2h30m"`), spaced forms (`"45 min"`, `"2h 30m"`,
+/// `"1 hour 15 minutes"`), natural phrases (`"an hour"`, `"a minute"`, `"half an hour"`),
+/// fractional hours (`"1.5h"`, `"0.5 hours"`), and day/week counts up to 7 days.
+pub fn parse_duration_minutes(input: &str) -> Option<u32> {
+    let lower = normalize_space(&input.trim().to_ascii_lowercase());
+    if lower.is_empty() || lower.contains('-') || lower.contains('+') {
+        return None;
+    }
+
+    match lower.as_str() {
+        "half an hour" | "half hour" | "a half hour" | "half hr" => return Some(30),
+        "quarter of an hour" | "quarter hour" | "a quarter hour" => return Some(15),
+        "an hour and a half" | "one hour and a half" | "1 hour and a half" | "hour and a half" => {
+            return Some(90);
+        }
+        _ => {}
+    }
+
+    if let Some((hours, mins)) = parse_compound_hm(&lower) {
+        if hours < 0 || mins < 0 {
+            return None;
+        }
+        let total = hours.checked_mul(60)?.checked_add(mins)?;
+        return validate_duration_minutes(total);
+    }
+
+    if lower.contains(" and ") {
+        let without_and = normalize_space(&lower.replace(" and ", " "));
+        if let Some((hours, mins)) = parse_compound_hm(&without_and) {
+            if hours < 0 || mins < 0 {
+                return None;
+            }
+            let total = hours.checked_mul(60)?.checked_add(mins)?;
+            return validate_duration_minutes(total);
+        }
+        if let Some(total) = parse_flexible_hm_minutes(&without_and) {
+            return validate_duration_minutes(total);
+        }
+    }
+
+    if let Some(total) = parse_flexible_hm_minutes(&lower) {
+        return validate_duration_minutes(total);
+    }
+
+    if let Some((amount, unit)) = parse_amount_and_unit(&lower) {
+        let total = match unit {
+            OffsetUnit::Days => amount.checked_mul(1_440)?,
+            OffsetUnit::Weeks => amount.checked_mul(10_080)?,
+            _ => return None,
+        };
+        return validate_duration_minutes(total);
+    }
+
+    if let Some(d_str) = lower.strip_suffix('d')
+        && !d_str.is_empty()
+        && d_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        let days: i64 = d_str.parse().ok()?;
+        let total = days.checked_mul(1_440)?;
+        return validate_duration_minutes(total);
+    }
+
+    None
+}
+
+/// Parses a natural-language target clock time (with an optional date prefix) relative to `now`.
+///
+/// Without a date prefix (`"5pm"`, `"at 5:30 pm"`, `"17:45"`, `"noon"`, `"midnight"`), resolves
+/// on `now.date()`, advancing to tomorrow if the resulting instant is `<= now`.
+/// With an explicit date prefix (`"tomorrow 9am"`, `"tomorrow at 5pm"`, `"friday 6pm"`,
+/// `"2026-12-02 09:00"`), resolves on that date and returns `None` if it is already `<= now`.
+pub fn parse_until_time(input: &str, now: &ZonedDateTime) -> Option<ZonedDateTime> {
+    let lower = normalize_space(&input.trim().to_ascii_lowercase());
+    if lower.is_empty() {
+        return None;
+    }
+
+    let bare = lower.strip_prefix("at ").unwrap_or(&lower);
+    if let Some((hour, minute)) = parse_clock_time(bare) {
+        let candidate = resolve_civil_in_tz(now.date(), hour, minute, now.time_zone())?;
+        if candidate.timestamp() > now.timestamp() {
+            return Some(candidate);
+        }
+        let next_day = now.date().tomorrow().ok()?;
+        let next = resolve_civil_in_tz(next_day, hour, minute, now.time_zone())?;
+        return (next.timestamp() > now.timestamp()).then_some(next);
+    }
+
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let (prefix_tokens, hour, minute) = if tokens.len() >= 3
+        && let Some((h, m)) = parse_clock_time(&format!(
+            "{} {}",
+            tokens[tokens.len() - 2],
+            tokens[tokens.len() - 1]
+        )) {
+        (&tokens[..tokens.len() - 2], h, m)
+    } else if tokens.len() >= 2
+        && let Some((h, m)) = parse_clock_time(tokens[tokens.len() - 1])
+    {
+        (&tokens[..tokens.len() - 1], h, m)
+    } else {
+        return None;
+    };
+
+    let date_tokens = prefix_tokens.strip_suffix(&["at"]).unwrap_or(prefix_tokens);
+    if date_tokens.is_empty() {
+        return None;
+    }
+    let date_part = date_tokens.join(" ");
+    let target_date = parse_date_expr(&date_part, now.date(), true, WeekStart::Monday)?;
+    let target = resolve_civil_in_tz(target_date, hour, minute, now.time_zone())?;
+    (target.timestamp() > now.timestamp()).then_some(target)
+}
+
+fn validate_duration_minutes(total: i64) -> Option<u32> {
+    if (1..=MAX_DURATION_MINUTES).contains(&total) {
+        u32::try_from(total).ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DurationPart {
+    WholeHours(i64),
+    FractionalHours(i64),
+    Minutes(i64),
+}
+
+impl DurationPart {
+    fn total_minutes(self) -> i64 {
+        match self {
+            Self::WholeHours(m) | Self::FractionalHours(m) | Self::Minutes(m) => m,
+        }
+    }
+}
+
+fn is_hour_unit(tok: &str) -> bool {
+    matches!(tok, "h" | "hr" | "hrs" | "hour" | "hours")
+}
+
+fn is_minute_unit(tok: &str) -> bool {
+    matches!(tok, "m" | "min" | "mins" | "minute" | "minutes")
+}
+
+fn parse_unsigned_int(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_decimal_hours_minutes(s: &str) -> Option<i64> {
+    if s.is_empty()
+        || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || s.bytes().filter(|&b| b == b'.').count() != 1
+        || !s.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: f64 = s.parse().ok()?;
+    if !hours.is_finite() || hours <= 0.0 || hours > (MAX_DURATION_MINUTES as f64 / 60.0) + 1.0 {
+        return None;
+    }
+    Some((hours * 60.0).round() as i64)
+}
+
+fn parse_compact_duration_token(tok: &str) -> Option<DurationPart> {
+    for suffix in ["hours", "hour", "hrs", "hr", "h"] {
+        if let Some(num) = tok.strip_suffix(suffix) {
+            if let Some(n) = parse_unsigned_int(num) {
+                return Some(DurationPart::WholeHours(n.checked_mul(60)?));
+            }
+            if let Some(mins) = parse_decimal_hours_minutes(num) {
+                return Some(DurationPart::FractionalHours(mins));
+            }
+            return None;
+        }
+    }
+    for suffix in ["minutes", "minute", "mins", "min", "m"] {
+        if let Some(num) = tok.strip_suffix(suffix) {
+            return Some(DurationPart::Minutes(parse_unsigned_int(num)?));
+        }
+    }
+    None
+}
+
+fn parse_spaced_duration_pair(num_tok: &str, unit_tok: &str) -> Option<DurationPart> {
+    if is_hour_unit(unit_tok) {
+        if let Some(n) = parse_count_token(num_tok)
+            && n >= 0
+        {
+            return Some(DurationPart::WholeHours(n.checked_mul(60)?));
+        }
+        if let Some(mins) = parse_decimal_hours_minutes(num_tok) {
+            return Some(DurationPart::FractionalHours(mins));
+        }
+        return None;
+    }
+    if is_minute_unit(unit_tok) {
+        let n = parse_count_token(num_tok)?;
+        if n >= 0 {
+            return Some(DurationPart::Minutes(n));
+        }
+    }
+    None
+}
+
+fn parse_flexible_hm_minutes(s: &str) -> Option<i64> {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    match tokens.as_slice() {
+        [single] => parse_compact_duration_token(single).map(DurationPart::total_minutes),
+        [a, b] => {
+            if let Some(part) = parse_spaced_duration_pair(a, b) {
+                return Some(part.total_minutes());
+            }
+            if let (Some(DurationPart::WholeHours(h)), Some(DurationPart::Minutes(m))) = (
+                parse_compact_duration_token(a),
+                parse_compact_duration_token(b),
+            ) {
+                return h.checked_add(m);
+            }
+            None
+        }
+        [a, b, c] => {
+            if let (Some(DurationPart::WholeHours(h)), Some(DurationPart::Minutes(m))) = (
+                parse_compact_duration_token(a),
+                parse_spaced_duration_pair(b, c),
+            ) {
+                return h.checked_add(m);
+            }
+            if let (Some(DurationPart::WholeHours(h)), Some(DurationPart::Minutes(m))) = (
+                parse_spaced_duration_pair(a, b),
+                parse_compact_duration_token(c),
+            ) {
+                return h.checked_add(m);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_clock_time(s: &str) -> Option<(i8, i8)> {
+    match s {
+        "noon" => return Some((12, 0)),
+        "midnight" => return Some((0, 0)),
+        _ => {}
+    }
+
+    if let Some((time_part, is_pm)) = s
+        .strip_suffix("am")
+        .map(|rest| (rest.trim_end(), false))
+        .or_else(|| s.strip_suffix("pm").map(|rest| (rest.trim_end(), true)))
+    {
+        let (hour12, minute) = if let Some((h_str, m_str)) = time_part.split_once(':') {
+            (parse_1_or_2_digits(h_str)?, parse_2_digits(m_str)?)
+        } else {
+            (parse_1_or_2_digits(time_part)?, 0)
+        };
+        if !(1..=12).contains(&hour12) || minute > 59 {
+            return None;
+        }
+        let hour24 = match (hour12, is_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        return Some((hour24 as i8, minute as i8));
+    }
+
+    let (h_str, m_str) = s.split_once(':')?;
+    let hour = parse_1_or_2_digits(h_str)?;
+    let minute = parse_2_digits(m_str)?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour as i8, minute as i8))
+}
+
+fn parse_1_or_2_digits(s: &str) -> Option<u8> {
+    if !(1..=2).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_2_digits(s: &str) -> Option<u8> {
+    if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn resolve_civil_in_tz(date: Date, hour: i8, minute: i8, tz: &TimeZone) -> Option<ZonedDateTime> {
+    date.at(hour, minute, 0, 0)
+        .to_zoned_datetime(tz.clone())
+        .ok()
+}
+
 fn parse_iso_date(s: &str) -> Option<Date> {
     let parts: Vec<&str> = s.split('-').collect();
     if parts.len() != 3 || parts[0].len() != 4 {

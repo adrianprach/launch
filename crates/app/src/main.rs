@@ -1,4 +1,6 @@
 mod answer_card;
+mod caffeinate;
+mod caffeinate_view;
 mod clipboard_view;
 mod icons;
 mod notes_view;
@@ -8,6 +10,7 @@ mod settings;
 mod shortcut_ui;
 mod snippets_view;
 mod theme;
+mod updates;
 mod url_open;
 
 use std::borrow::Cow;
@@ -47,6 +50,8 @@ use rune::{
     col, el, row, spacer, text, text_input,
 };
 
+use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
+use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
 use quicklinks_view::{QuicklinksLink, QuicklinksUi};
 use settings::{SettingsSection, SettingsState, SettingsUiState, settings_view};
 use shortcut_ui::{AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, format_shortcut_hint};
@@ -128,6 +133,27 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: notes_view::NOTES_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:toggle-caffeinate",
+        title: "Toggle Caffeinate",
+        subtitle: "Keep this Mac awake or let it sleep",
+        glyph: icons::Glyph::Cup,
+        tile_idx: CAFFEINATE_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:caffeinate-for",
+        title: "Caffeinate for…",
+        subtitle: "Keep Mac awake for a chosen duration",
+        glyph: icons::Glyph::Cup,
+        tile_idx: CAFFEINATE_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:decaffeinate",
+        title: "Decaffeinate",
+        subtitle: "Allow this Mac to sleep again",
+        glyph: icons::Glyph::Cup,
+        tile_idx: CAFFEINATE_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:settings",
         title: "Launch Settings",
         subtitle: "Configure preferences, themes & commands",
@@ -151,6 +177,7 @@ pub(crate) enum LauncherMode {
     Snippets,
     Notes,
     Quicklinks,
+    Caffeinate,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -263,12 +290,22 @@ pub struct Launcher {
     pub(crate) ql_link: QuicklinksLink,
     pub(crate) ql: QuicklinksUi,
     seen_quicklink_revision: u64,
+    pub(crate) caffeine: CaffeinateLink,
+    pub(crate) caff: CaffeinateUi,
+    seen_caffeine_revision: u64,
+    pub(crate) caff_top: Option<SearchItem>,
     /// Web search rows above (`!bang`) and below (fallback) the filtered items.
     pub(crate) web_top: Vec<SearchItem>,
     pub(crate) web_bottom: Vec<SearchItem>,
 }
 
-fn builtin_command_items(data_dir: &Path, prefs: &UserPrefs) -> Vec<SearchItem> {
+fn builtin_command_items(
+    data_dir: &Path,
+    prefs: &UserPrefs,
+    caffeine: &CaffeinateLink,
+    now_secs: i64,
+) -> Vec<SearchItem> {
+    let caff_status = caffeine.state_at(now_secs).status_label(now_secs);
     let mut items: Vec<SearchItem> = list_available_themes(data_dir)
         .into_iter()
         .filter_map(|entry| {
@@ -383,6 +420,38 @@ fn builtin_command_items(data_dir: &Path, prefs: &UserPrefs) -> Vec<SearchItem> 
                 Action::SearchNotes,
                 "N",
             ),
+            "builtin:toggle-caffeinate" => (
+                vec![
+                    "caffeinate".to_owned(),
+                    "awake".to_owned(),
+                    "sleep".to_owned(),
+                    "coffee".to_owned(),
+                    "amphetamine".to_owned(),
+                ],
+                Action::ToggleCaffeinate,
+                "caff",
+            ),
+            "builtin:caffeinate-for" => (
+                vec![
+                    "caffeinate".to_owned(),
+                    "awake".to_owned(),
+                    "timer".to_owned(),
+                    "duration".to_owned(),
+                    "keep awake".to_owned(),
+                ],
+                Action::CaffeinateMenu,
+                "caff",
+            ),
+            "builtin:decaffeinate" => (
+                vec![
+                    "decaffeinate".to_owned(),
+                    "sleep".to_owned(),
+                    "stop caffeinate".to_owned(),
+                    "allow sleep".to_owned(),
+                ],
+                Action::Decaffeinate,
+                "caff",
+            ),
             "builtin:settings" => (
                 vec![
                     "settings".to_owned(),
@@ -405,11 +474,18 @@ fn builtin_command_items(data_dir: &Path, prefs: &UserPrefs) -> Vec<SearchItem> 
             ),
             _ => continue,
         };
+        let subtitle = match (meta.id, caff_status.as_deref()) {
+            ("builtin:toggle-caffeinate", Some(label)) => {
+                format!("{label} — press Enter to stop")
+            }
+            ("builtin:decaffeinate", Some(label)) => format!("Stop ({label})"),
+            _ => meta.subtitle.to_owned(),
+        };
         items.push(SearchItem {
             id: ItemId(meta.id.to_owned()),
             kind: ItemKind::Builtin,
             title: meta.title.to_owned(),
-            subtitle: meta.subtitle.to_owned(),
+            subtitle,
             icon: IconRef::Symbol(symbol),
             keywords,
             actions: vec![action],
@@ -470,14 +546,17 @@ fn merge_items(
     apps: &[SearchItem],
     snippet_store: &Arc<Mutex<SnippetStore>>,
     ql_link: &QuicklinksLink,
+    caffeine: &CaffeinateLink,
+    now_secs: i64,
     data_dir: &Path,
     prefs: &UserPrefs,
 ) -> (usize, Arc<Vec<SearchItem>>) {
     let app_count = apps.len();
     let mut combined = apps.to_vec();
-    combined.extend(builtin_command_items(data_dir, prefs));
+    combined.extend(builtin_command_items(data_dir, prefs, caffeine, now_secs));
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
+    combined.extend(updates::update_command_items(prefs));
     (app_count, Arc::new(combined))
 }
 
@@ -536,6 +615,7 @@ impl Launcher {
         tray_slot: Arc<Mutex<Option<Tray>>>,
         notes: notes_view::NotesLink,
         ql_link: QuicklinksLink,
+        caffeine: CaffeinateLink,
     ) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
@@ -544,8 +624,15 @@ impl Launcher {
         } else {
             RecentsStore::default()
         };
-        let (app_count, items) =
-            merge_items(&apps_items, &snippet_store, &ql_link, &data_dir, &prefs);
+        let (app_count, items) = merge_items(
+            &apps_items,
+            &snippet_store,
+            &ql_link,
+            &caffeine,
+            caffeinate::now_unix_secs(),
+            &data_dir,
+            &prefs,
+        );
         let initial_filtered = if prefs.show_suggestions {
             recents.rank_indices(&items, app_count)
         } else {
@@ -562,6 +649,7 @@ impl Launcher {
         let seen_clip_rev = clipboard_revision.load(Ordering::Acquire);
         let seen_snip_rev = snippet_revision.load(Ordering::Acquire);
         let seen_ql_rev = ql_link.revision();
+        let seen_caff_rev = caffeine.revision();
         Self {
             mode: LauncherMode::Root,
             query,
@@ -619,6 +707,10 @@ impl Launcher {
             ql_link,
             ql: QuicklinksUi::default(),
             seen_quicklink_revision: seen_ql_rev,
+            caffeine,
+            caff: CaffeinateUi::default(),
+            seen_caffeine_revision: seen_caff_rev,
+            caff_top: None,
             web_top: Vec::new(),
             web_bottom: Vec::new(),
         }
@@ -697,6 +789,12 @@ impl Launcher {
                     tx.focus_when_shown("notes-query", false);
                 }
             }
+            LauncherMode::Caffeinate => {
+                self.caff.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("caff-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -732,6 +830,8 @@ impl Launcher {
             self.ql.flash = None;
             self.clipboard_query.clear();
             self.snippet_query.clear();
+            self.caff.query.clear();
+            self.caff.picked = 0;
             self.query.clear();
             self.search.cancel();
             self.clear_all_field_focus();
@@ -812,6 +912,10 @@ impl Launcher {
                 self.notes_search.query.focused = true;
                 Some("notes-query")
             }
+            LauncherMode::Caffeinate => {
+                self.caff.query.focused = true;
+                Some("caff-query")
+            }
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -852,6 +956,10 @@ impl Launcher {
             || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
         tx.color_motion(tok::motion::CALM);
+        self.caffeine.set_keep_display(
+            self.prefs.caffeinate_keep_display_awake,
+            self.current_now_secs(),
+        );
         self.sync_tray_visibility();
         self.refresh_tray_menu();
         if clip_cfg_changed {
@@ -886,10 +994,13 @@ impl Launcher {
     }
 
     pub(crate) fn refresh_items_from_prefs(&mut self) {
+        let now_secs = self.current_now_secs();
         let (app_count, combined) = merge_items(
             &self.root_apps,
             &self.snippet_store,
             &self.ql_link,
+            &self.caffeine,
+            now_secs,
             &self.data_dir,
             &self.prefs,
         );
@@ -954,6 +1065,19 @@ impl Launcher {
             }
             "builtin:cycle-theme" => {
                 self.cycle_theme(tx);
+            }
+            "builtin:toggle-caffeinate" => {
+                self.toggle_caffeinate(tx);
+            }
+            "builtin:caffeinate-for" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_caffeinate_mode(Some(tx));
+                self.place_launcher();
+                self.me.open();
+            }
+            "builtin:decaffeinate" => {
+                self.stop_caffeinate(tx);
             }
             _ => {}
         }
@@ -1071,6 +1195,7 @@ impl Launcher {
         self.snippet_query.focused = false;
         self.notes_search.query.focused = false;
         self.ql.clear_focus();
+        self.caff.clear_focus();
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -1247,6 +1372,9 @@ impl Launcher {
         }
         if self.prefs.snippets_shortcut == canon {
             return Some(format!("{caps} is already used by Snippets."));
+        }
+        if self.prefs.caffeinate_shortcut == canon {
+            return Some(format!("{caps} is already used by Toggle Caffeinate."));
         }
         for (cmd_id, pref) in &self.prefs.commands {
             if pref.enabled && pref.hotkey == canon {
@@ -1449,10 +1577,13 @@ impl Launcher {
 
     fn on_snippets_changed(&mut self) {
         self.seen_snippet_revision = self.snippet_revision.load(Ordering::Acquire);
+        let now_secs = self.current_now_secs();
         let (app_count, combined) = merge_items(
             &self.root_apps,
             &self.snippet_store,
             &self.ql_link,
+            &self.caffeine,
+            now_secs,
             &self.data_dir,
             &self.prefs,
         );
@@ -1519,6 +1650,10 @@ impl Launcher {
                     AppShortcutSlot::Snippets,
                     self.prefs.snippets_shortcut.as_str(),
                 ),
+                (
+                    AppShortcutSlot::Caffeinate,
+                    self.prefs.caffeinate_shortcut.as_str(),
+                ),
             ] {
                 let parsed = raw.trim().parse::<Shortcut>().ok();
                 if let Some(sc) = parsed
@@ -1569,6 +1704,10 @@ impl Launcher {
                     st.snippets_recorder.error = Some(err);
                     st.snippets_recorder.unregistered = true;
                 }
+                if let Some(err) = init_errors.remove(&AppShortcutSlot::Caffeinate) {
+                    st.caffeinate_recorder.error = Some(err);
+                    st.caffeinate_recorder.unregistered = true;
+                }
             });
         }
     }
@@ -1582,22 +1721,34 @@ impl Launcher {
         };
         if self.prefs.show_menu_bar {
             if guard.is_none() {
-                *guard = create_tray(self.me.clone(), self.settings.clone(), &self.prefs);
+                *guard = create_tray(
+                    self.me.clone(),
+                    self.settings.clone(),
+                    &self.prefs,
+                    self.caffeine.clone(),
+                );
             }
         } else {
             drop(guard.take());
         }
     }
 
-    fn refresh_tray_menu(&self) {
+    pub(crate) fn refresh_tray_menu(&self) {
         if let Ok(guard) = self.tray_slot.lock()
             && let Some(tray) = guard.as_ref()
         {
-            tray.set_menu(build_tray_menu(&self.prefs));
-            tray.set_tooltip(format!(
-                "Launch — {}",
-                format_shortcut_hint(&self.prefs.launcher_shortcut)
-            ));
+            let now_secs = self.current_now_secs();
+            let state = self.caffeine.state_at(now_secs);
+            tray.set_menu(build_tray_menu(&self.prefs, state, now_secs));
+            let tooltip = if let Some(label) = state.status_label(now_secs) {
+                format!("Launch — {label}")
+            } else {
+                format!(
+                    "Launch — {}",
+                    format_shortcut_hint(&self.prefs.launcher_shortcut)
+                )
+            };
+            tray.set_tooltip(tooltip);
         }
     }
 
@@ -1787,6 +1938,14 @@ impl Launcher {
         )
     }
 
+    fn refresh_caff_top(&mut self) {
+        self.caff_top = caffeinate_view::query_search_item(
+            &self.query.text,
+            &self.current_now(),
+            self.prefs.time_format,
+        );
+    }
+
     fn recompute_filter_sync(&mut self) {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let now = self.current_now();
@@ -1799,6 +1958,7 @@ impl Launcher {
         } else {
             None
         };
+        self.refresh_caff_top();
         self.refresh_web_rows();
         self.filtered = if self.query.text.trim().is_empty() {
             if self.prefs.show_suggestions {
@@ -1843,6 +2003,7 @@ impl Launcher {
         };
         let sensitivity = self.prefs.search_sensitivity;
         let aliases = self.all_aliases();
+        self.refresh_caff_top();
         self.refresh_web_rows();
         self.search.request(q, move |query| {
             let mut matcher = Matcher::new(Config::DEFAULT);
@@ -1868,10 +2029,13 @@ impl Launcher {
 
     fn apply_items(&mut self, items: Vec<SearchItem>) {
         self.root_apps = items;
+        let now_secs = self.current_now_secs();
         let (app_count, combined) = merge_items(
             &self.root_apps,
             &self.snippet_store,
             &self.ql_link,
+            &self.caffeine,
+            now_secs,
             &self.data_dir,
             &self.prefs,
         );
@@ -1888,12 +2052,22 @@ impl Launcher {
         self.answer_slots() + self.list_len()
     }
 
-    /// Rows in the root list: `!bang` rows, filtered items, then the web fallback.
+    /// Rows in the root list: Caffeinate natural-language row, `!bang` rows, filtered items, then the web fallback.
     pub(crate) fn list_len(&self) -> usize {
-        self.web_top.len() + self.filtered.len() + self.web_bottom.len()
+        usize::from(self.caff_top.is_some())
+            + self.web_top.len()
+            + self.filtered.len()
+            + self.web_bottom.len()
     }
 
     pub(crate) fn list_item(&self, i: usize) -> Option<&SearchItem> {
+        let mut i = i;
+        if let Some(caff) = self.caff_top.as_ref() {
+            if i == 0 {
+                return Some(caff);
+            }
+            i -= 1;
+        }
         if let Some(item) = self.web_top.get(i) {
             return Some(item);
         }
@@ -1906,7 +2080,8 @@ impl Launcher {
 
     /// Tile colour slot for row `i`: the item's catalogue index, so colours stay put.
     fn list_tile_idx(&self, i: usize) -> usize {
-        i.checked_sub(self.web_top.len())
+        let prefix = usize::from(self.caff_top.is_some()) + self.web_top.len();
+        i.checked_sub(prefix)
             .and_then(|j| self.filtered.get(j).copied())
             .unwrap_or(i)
     }
@@ -2017,15 +2192,27 @@ pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
     }
 }
 
+pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
+    s.toggle_caffeinate(tx);
+}
+
 fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.action_panel.close();
     s.ql.prompt = None;
     s.ql.editor = None;
     s.clipboard_filter_open = false;
     s.snippet_filter_open = false;
+    s.caff.query.clear();
+    s.caff.picked = 0;
     s.exit_snippets_mode(Some(tx));
     s.query.clear();
-    s.recompute_filter_sync();
+    let caff_rev = s.caffeine.revision();
+    if caff_rev != s.seen_caffeine_revision {
+        s.seen_caffeine_revision = caff_rev;
+        s.refresh_items_from_prefs();
+    } else {
+        s.recompute_filter_sync();
+    }
     s.sync_window_size(tx);
     s.last_hidden_at = Some(Instant::now());
     tx.close_window();
@@ -2132,6 +2319,28 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::CompleteQuery(text_value)) => {
             let text_value = text_value.clone();
             s.complete_query(&text_value, tx);
+        }
+        Some(Action::ToggleCaffeinate) => {
+            s.record_recent(&item.id.0);
+            s.toggle_caffeinate(tx);
+        }
+        Some(Action::CaffeinateMenu) => {
+            s.record_recent(&item.id.0);
+            s.enter_caffeinate_mode(Some(tx));
+        }
+        Some(Action::CaffeinateFor(minutes)) => {
+            let minutes = *minutes;
+            s.start_caffeinate_for(minutes, tx);
+        }
+        Some(Action::CaffeinateUntil(deadline)) => {
+            let deadline = *deadline;
+            s.start_caffeinate_until(deadline, tx);
+        }
+        Some(Action::Decaffeinate) => {
+            if item.id.0 == "builtin:decaffeinate" {
+                s.record_recent(&item.id.0);
+            }
+            s.stop_caffeinate(tx);
         }
         _ => {
             reset_and_close(s, tx);
@@ -2573,6 +2782,10 @@ enum PanelActionId {
     QlNew,
     WebOpen(String),
     WebCopyUrl(String),
+    CaffStart(Option<u32>),
+    CaffUntil(i64),
+    CaffToggleDisplay,
+    CaffStop,
 }
 
 #[derive(Clone, Debug)]
@@ -2606,6 +2819,10 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::SearchQuicklinks) => "Search Quicklinks",
         Some(Action::OpenUrl(_)) => "Open in Browser",
         Some(Action::CompleteQuery(_)) => "Use Bang",
+        Some(Action::ToggleCaffeinate) => "Toggle Caffeinate",
+        Some(Action::CaffeinateMenu) => "Choose Duration",
+        Some(Action::CaffeinateFor(_)) | Some(Action::CaffeinateUntil(_)) => "Keep Awake",
+        Some(Action::Decaffeinate) => "Decaffeinate",
         _ => "Open",
     }
 }
@@ -2733,6 +2950,51 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             keycaps: &["⌘", ","],
                             destructive: false,
                         });
+                    }
+                    Some(
+                        Action::ToggleCaffeinate
+                        | Action::CaffeinateMenu
+                        | Action::CaffeinateFor(_)
+                        | Action::CaffeinateUntil(_)
+                        | Action::Decaffeinate,
+                    ) => {
+                        let now_secs = s.current_now_secs();
+                        let is_active = s.caffeine.state_at(now_secs).is_active_at(now_secs);
+                        let is_stop = matches!(item.actions.first(), Some(Action::Decaffeinate));
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootExecutePicked { alt: false },
+                            group: 0,
+                            label: root_primary_action_label(s).to_owned(),
+                            keycaps: &["↵"],
+                            destructive: is_stop,
+                        });
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::CaffToggleDisplay,
+                            group: 1,
+                            label: if s.prefs.caffeinate_keep_display_awake {
+                                "Allow Display to Sleep".to_owned()
+                            } else {
+                                "Keep Display Awake".to_owned()
+                            },
+                            keycaps: &["⌘", "D"],
+                            destructive: false,
+                        });
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::OpenSettings,
+                            group: 1,
+                            label: "Open Settings".to_owned(),
+                            keycaps: &["⌘", ","],
+                            destructive: false,
+                        });
+                        if is_active && !is_stop {
+                            actions.push(PanelActionItem {
+                                id: PanelActionId::CaffStop,
+                                group: 2,
+                                label: "Decaffeinate".to_owned(),
+                                keycaps: &[],
+                                destructive: true,
+                            });
+                        }
                     }
                     _ => {
                         actions.push(PanelActionItem {
@@ -2955,6 +3217,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                 ("Quicklinks".to_owned(), actions)
             }
         },
+        LauncherMode::Caffeinate => caffeinate_view::caffeinate_panel_actions(s),
     }
 }
 
@@ -3067,6 +3330,12 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::WebOpen(_)
         | PanelActionId::WebCopyUrl(_)) => {
             quicklinks_view::execute_quicklink_action(s, other, tx);
+        }
+        other @ (PanelActionId::CaffStart(_)
+        | PanelActionId::CaffUntil(_)
+        | PanelActionId::CaffToggleDisplay
+        | PanelActionId::CaffStop) => {
+            caffeinate_view::execute_caffeinate_action(s, other, tx);
         }
     }
 }
@@ -3332,6 +3601,15 @@ fn item_icon(
             p.accent_text,
         );
     }
+    if matches!(item.icon, IconRef::Symbol("caff")) {
+        return icons::render_tile_glyph(
+            icons::Glyph::Cup,
+            tile_size,
+            6.0,
+            p.tile(CAFFEINATE_TILE),
+            p.accent_text,
+        );
+    }
     if let Some(tile) = quicklinks_view::root_item_tile(item, tile_size, p) {
         return tile;
     }
@@ -3385,6 +3663,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Snippets => snippets_view::render_snippets_view(s, system_dark, &p),
         LauncherMode::Notes => notes_view::render_notes_search_view(s, &p),
         LauncherMode::Quicklinks => quicklinks_view::render_quicklinks_view(s, &p),
+        LauncherMode::Caffeinate => caffeinate_view::render_caffeinate_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -3675,6 +3954,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         let section_title = if s.query.text.trim().is_empty() {
             "Suggestions"
         } else if !s.filtered.is_empty()
+            && s.caff_top.is_none()
             && s.web_top.is_empty()
             && s.filtered.iter().all(|&idx| {
                 matches!(s.items[idx].kind, ItemKind::Builtin)
@@ -3764,8 +4044,8 @@ fn tray_icon() -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
 }
 
-fn build_tray_menu(prefs: &UserPrefs) -> Vec<TrayItem> {
-    vec![
+fn build_tray_menu(prefs: &UserPrefs, state: CaffeinateState, now_secs: i64) -> Vec<TrayItem> {
+    let mut items = vec![
         TrayItem::action(
             "open",
             format!(
@@ -3787,30 +4067,57 @@ fn build_tray_menu(prefs: &UserPrefs) -> Vec<TrayItem> {
                 format_shortcut_hint(&prefs.snippets_shortcut)
             ),
         ),
+        TrayItem::Separator,
+    ];
+    if let Some(label) = state.status_label(now_secs) {
+        items.push(TrayItem::check("caff_status", label, true).enabled(false));
+        items.push(TrayItem::action("caff_stop", "Stop Caffeinate"));
+    } else {
+        let label = match prefs.caffeinate_default_duration.minutes() {
+            None => "Caffeinate".to_owned(),
+            Some(_) => format!(
+                "Caffeinate for {}",
+                prefs.caffeinate_default_duration.label()
+            ),
+        };
+        items.push(TrayItem::action("caff_start", label));
+    }
+    items.extend([
+        TrayItem::Separator,
         TrayItem::action("cycle_theme", "Cycle Theme"),
         TrayItem::action("settings", "Settings…"),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Launch"),
-    ]
+    ]);
+    items
 }
 
 fn create_tray(
     launcher_handle: AppHandle<Launcher>,
     settings_handle: AppHandle<SettingsState>,
     prefs: &UserPrefs,
+    caffeine: CaffeinateLink,
 ) -> Option<Tray> {
     let l_tray = launcher_handle.clone();
     let clip_tray = launcher_handle.clone();
     let snip_tray = launcher_handle.clone();
+    let caff_tray = launcher_handle.clone();
     let c_tray = launcher_handle.clone();
     let s_tray = settings_handle;
     let q_tray = launcher_handle;
-    let spec = TraySpec::new("dev.launch.app", "Launch", tray_icon())
-        .tooltip(format!(
+    let now_secs = caffeinate::now_unix_secs();
+    let initial_state = caffeine.state_at(now_secs);
+    let initial_tooltip = if let Some(label) = initial_state.status_label(now_secs) {
+        format!("Launch — {label}")
+    } else {
+        format!(
             "Launch — {}",
             format_shortcut_hint(&prefs.launcher_shortcut)
-        ))
-        .menu(build_tray_menu(prefs));
+        )
+    };
+    let spec = TraySpec::new("dev.launch.app", "Launch", tray_icon())
+        .tooltip(initial_tooltip)
+        .menu(build_tray_menu(prefs, initial_state, now_secs));
     match Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
             l_tray.update(toggle_launcher);
@@ -3839,6 +4146,27 @@ fn create_tray(
                     s.enter_snippets_mode(Some(tx));
                     s.place_launcher();
                     s.me.open();
+                });
+            }
+            "caff_stop" => {
+                caff_tray.update(|s, _| {
+                    s.caffeine.stop();
+                    s.seen_caffeine_revision = s.caffeine.revision();
+                    s.refresh_items_from_prefs();
+                    s.on_caffeinate_changed();
+                });
+            }
+            "caff_start" => {
+                caff_tray.update(|s, _| {
+                    let now_secs = s.current_now_secs();
+                    s.caffeine.start(
+                        s.prefs.caffeinate_default_duration.minutes(),
+                        s.prefs.caffeinate_keep_display_awake,
+                        now_secs,
+                    );
+                    s.seen_caffeine_revision = s.caffeine.revision();
+                    s.refresh_items_from_prefs();
+                    s.on_caffeinate_changed();
                 });
             }
             "cycle_theme" => {
@@ -3948,6 +4276,8 @@ fn main() {
     } else {
         QuicklinkStore::open(data_dir.clone())
     });
+    // Real power assertions only for the interactive app; headless scenes and tests never touch them.
+    let caffeine = CaffeinateLink::new(!headless);
     let notes_window: Arc<Mutex<Option<rune::WindowHandle>>> = Arc::new(Mutex::new(None));
     let notes_shortcut_id = Arc::new(Mutex::new(None));
     let shortcut_registry = Arc::new(Mutex::new(ShortcutRegistry::default()));
@@ -4000,6 +4330,16 @@ fn main() {
                     *st.quicklinks.lock() =
                         QuicklinkStore::in_memory(launch_quicklinks::sample_quicklinks());
                     st.ql_ui = settings::QuicklinksSettingsUi::default();
+                }),
+                ("caffeinate", |st| {
+                    st.ui.section = SettingsSection::Caffeinate;
+                    st.caffeine.set_scene_state(CaffeinateState {
+                        active: true,
+                        mode: CaffeinateMode::Indefinite,
+                        started_at: Some(caffeinate::now_unix_secs()),
+                        deadline: None,
+                        keep_display: st.prefs.caffeinate_keep_display_awake,
+                    });
                 }),
                 ("notes", |st| {
                     st.ui.section = SettingsSection::Notes;
@@ -4060,13 +4400,24 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
+                let caff_rev = s.caffeine.revision();
+                if caff_rev != s.seen_caffeine_revision {
+                    s.seen_caffeine_revision = caff_rev;
+                    s.refresh_items_from_prefs();
+                    s.refresh_tray_menu();
+                    tx.instant();
+                    changed = true;
+                }
                 let snip_rev = s.snippet_revision.load(Ordering::Acquire);
                 if snip_rev != s.seen_snippet_revision {
                     s.seen_snippet_revision = snip_rev;
+                    let now_secs = s.current_now_secs();
                     let (app_count, combined) = merge_items(
                         &s.root_apps,
                         &s.snippet_store,
                         &s.ql_link,
+                        &s.caffeine,
+                        now_secs,
                         &s.data_dir,
                         &s.prefs,
                     );
@@ -4192,6 +4543,11 @@ fn main() {
                 ("websearch-fallback", |s| {
                     quicklinks_view::load_websearch_scene(s, "rust borrow checker");
                 }),
+                ("caffeinate-on", caffeinate_view::load_caffeinate_on_scene),
+                (
+                    "caffeinate-durations",
+                    caffeinate_view::load_caffeinate_durations_scene,
+                ),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -4244,6 +4600,8 @@ fn main() {
         let l_notes = notes_link.clone();
         let s_ql = ql_link.clone();
         let l_ql = ql_link.clone();
+        let s_caff = caffeine.clone();
+        let l_caff = caffeine.clone();
         let n_prefs = initial_prefs.clone();
         let n_store = Arc::clone(&note_store);
         let n_window = Arc::clone(&notes_window);
@@ -4257,6 +4615,8 @@ fn main() {
             launcher_recorder: ShortcutRecorderModel::from_accel(&s_prefs.launcher_shortcut),
             clipboard_recorder: ShortcutRecorderModel::from_accel(&s_prefs.clipboard_shortcut),
             snippets_recorder: ShortcutRecorderModel::from_accel(&s_prefs.snippets_shortcut),
+            caffeinate_recorder: ShortcutRecorderModel::from_accel(&s_prefs.caffeinate_shortcut),
+            caffeine: s_caff,
             prefs: s_prefs,
             data_dir: s_dir,
             persist_prefs,
@@ -4292,6 +4652,7 @@ fn main() {
                     l_tray_slot,
                     l_notes,
                     l_ql,
+                    l_caff,
                 )
             })
             .on_focus(|s, focused, tx| {
@@ -4324,6 +4685,7 @@ fn main() {
                     launcher_handle.clone(),
                     settings_handle.clone(),
                     &initial_prefs,
+                    caffeine.clone(),
                 )
                 && let Ok(mut guard) = tray_holder.lock()
             {
@@ -4333,6 +4695,18 @@ fn main() {
             launcher_handle.update(|s, _| {
                 s.register_startup_shortcuts();
             });
+            // A timed session can end on the assertion worker thread; wake the launcher so the
+            // root rows, tray menu and Settings pick up the new state.
+            let caff_wake = launcher_handle.clone();
+            caffeine.subscribe(Arc::new(move |_state| {
+                caff_wake.update(|s, _| {
+                    if s.caffeine.revision() != s.seen_caffeine_revision {
+                        s.seen_caffeine_revision = s.caffeine.revision();
+                        s.refresh_items_from_prefs();
+                        s.on_caffeinate_changed();
+                    }
+                });
+            }));
             notes_view::register_startup_shortcut(&notes_link);
         }
 
@@ -4420,6 +4794,7 @@ mod tests {
             QuicklinksLink::new(QuicklinkStore::in_memory(
                 launch_quicklinks::sample_quicklinks(),
             )),
+            CaffeinateLink::in_memory(),
         );
         state.fixed_now = Some(scene_fixed_now());
         state.query = TextEdit::new(query_text);
@@ -4673,6 +5048,8 @@ mod tests {
             launcher_recorder: ShortcutRecorderModel::from_accel(&prefs.launcher_shortcut),
             clipboard_recorder: ShortcutRecorderModel::from_accel(&prefs.clipboard_shortcut),
             snippets_recorder: ShortcutRecorderModel::from_accel(&prefs.snippets_shortcut),
+            caffeinate_recorder: ShortcutRecorderModel::from_accel(&prefs.caffeinate_shortcut),
+            caffeine: CaffeinateLink::in_memory(),
             prefs,
             data_dir: temp_dir.clone(),
             persist_prefs: true,
@@ -5638,5 +6015,99 @@ mod tests {
         rt.frame(0.016);
         assert_eq!(rt.state.mode, LauncherMode::Quicklinks);
         assert!(rt.state.ql.editor.is_some());
+    }
+
+    #[test]
+    fn caffeinate_query_row_starts_session_and_tray_stays_minimal() {
+        let state = test_launcher(apps::sample_apps(), "caffeinate 45m");
+        assert_eq!(
+            state.list_item(0).map(|item| item.title.as_str()),
+            Some("Caffeinate for 45 minutes")
+        );
+        let now_secs = state.current_now_secs();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        let st = rt.state.caffeine.state_at(now_secs);
+        assert!(st.active);
+        assert_eq!(st.mode, CaffeinateMode::Timed);
+        assert_eq!(st.deadline, Some(now_secs + 45 * 60));
+        assert_eq!(
+            rt.state.seen_caffeine_revision,
+            rt.state.caffeine.revision()
+        );
+
+        // Root rows reflect the live session.
+        let toggle = rt
+            .state
+            .items
+            .iter()
+            .find(|item| item.id.0 == "builtin:toggle-caffeinate")
+            .expect("toggle command");
+        assert!(toggle.subtitle.starts_with("Awake · 45 min left"));
+
+        // Tray: status + Stop while active, a single start entry otherwise.
+        let ids = |items: &[TrayItem]| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    TrayItem::Action { id, .. } | TrayItem::Check { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .filter(|id| id.starts_with("caff_"))
+                .collect::<Vec<_>>()
+        };
+        let menu = build_tray_menu(&rt.state.prefs, st, now_secs);
+        assert_eq!(ids(&menu), ["caff_status", "caff_stop"]);
+        let menu = build_tray_menu(&rt.state.prefs, CaffeinateState::inactive(true), now_secs);
+        assert_eq!(ids(&menu), ["caff_start"]);
+
+        // "caffeinate stop" synthesises Decaffeinate.
+        rt.state.query = TextEdit::new("caffeinate stop");
+        rt.state.recompute_filter_sync();
+        rt.frame(0.032);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.048);
+        assert!(!rt.state.caffeine.state_at(now_secs).active);
+    }
+
+    #[test]
+    fn caffeinate_for_command_opens_duration_picker() {
+        let state = test_launcher(apps::sample_apps(), "Caffeinate for");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Caffeinate for…")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Caffeinate);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
     }
 }

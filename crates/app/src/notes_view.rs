@@ -2240,7 +2240,12 @@ mod tests {
 
     #[test]
     fn root_commands_include_notes() {
-        let items = crate::builtin_command_items(&PathBuf::new(), &UserPrefs::default());
+        let items = crate::builtin_command_items(
+            &PathBuf::new(),
+            &UserPrefs::default(),
+            &crate::caffeinate::CaffeinateLink::in_memory(),
+            0,
+        );
         let find = |id: &str| {
             items
                 .iter()
