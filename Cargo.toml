@@ -7,6 +7,7 @@ members = [
     "crates/snippets",
     "crates/notes",
     "crates/quicklinks",
+    "crates/macos-ffi",
     "crates/app",
 ]
 
@@ -25,6 +26,7 @@ launch-clipboard = { path = "crates/clipboard" }
 launch-snippets = { path = "crates/snippets" }
 launch-notes = { path = "crates/notes" }
 launch-quicklinks = { path = "crates/quicklinks" }
+launch-macos-ffi = { path = "crates/macos-ffi" }
 core-graphics = "0.25"
 core-foundation = "0.10"
 rune = { git = "https://github.com/anomalyco/rune", rev = "7a7ed14e93ef00782a6c7c9a672608a9ba778cdb", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }

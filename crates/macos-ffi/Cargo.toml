@@ -1,0 +1,18 @@
+[package]
+name = "launch-macos-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover and AppKit notification observers behind a safe API."
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+block2 = "0.6"
+objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSValue", "block2"] }
+objc2-app-kit = { workspace = true, features = ["NSEvent", "NSGraphics", "NSScreen", "NSTrackingArea", "NSView"] }
+objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGDisplayConfiguration", "libc"] }
+
+# The one exception to the workspace-wide `unsafe_code = "forbid"` (see AGENTS.md): `deny`, so
+# every unsafe item needs its own `#[allow(unsafe_code)]` and a `// SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"

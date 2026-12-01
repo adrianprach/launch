@@ -1,0 +1,133 @@
+//! `launch-macos-ffi`: the one crate in Launch that may use `unsafe`.
+//!
+//! Every other crate keeps `unsafe_code = "forbid"`. This crate sets `unsafe_code = "deny"` and
+//! allows it only on the narrow items below, each with a `// SAFETY:` comment:
+//!
+//! - [`track_hover`]: an `NSTrackingArea` (`MouseEnteredAndExited | ActiveAlways |
+//!   InVisibleRect`) on a window's content view, so hover is heard while Launch is inactive,
+//!   without polling, timers or a global event monitor.
+//! - [`on_screen_parameters_change`] / [`on_active_space_change`]: `NSNotificationCenter`
+//!   observers for `NSApplicationDidChangeScreenParametersNotification` and
+//!   `NSWorkspaceActiveSpaceDidChangeNotification`, delivered on the main queue.
+//!
+//! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
+//! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
+//! runs) and on other platforms: constructors return `None` and queries return empty lists.
+//! No child processes, no network, no polling.
+
+mod geometry;
+#[cfg(target_os = "macos")]
+mod macos;
+
+pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
+
+/// Keeps an `NSTrackingArea` installed; dropping it removes the area.
+pub struct HoverTracker {
+    #[cfg(target_os = "macos")]
+    _inner: macos::HoverInner,
+}
+
+/// Keeps a notification observer registered; dropping it unregisters it.
+pub struct Observer {
+    #[cfg(target_os = "macos")]
+    _inner: macos::ObserverInner,
+}
+
+/// Calls `on_change(true)` when the pointer enters the window with this window number
+/// (`OverlayHandle::window_number`) and `on_change(false)` when it leaves. Works while Launch is
+/// not the active app. `None` off the main thread, on other platforms, or if no such window.
+#[allow(unused_variables)]
+pub fn track_hover(window_number: u32, on_change: impl Fn(bool) + 'static) -> Option<HoverTracker> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::track_hover(window_number, Box::new(on_change))
+            .map(|inner| HoverTracker { _inner: inner })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Calls `f` on the main thread whenever displays are added, removed, rearranged or resized.
+#[allow(unused_variables)]
+pub fn on_screen_parameters_change(f: impl Fn() + 'static) -> Option<Observer> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::observe(
+            macos::Center::App,
+            "NSApplicationDidChangeScreenParametersNotification",
+            Box::new(f),
+        )
+        .map(|inner| Observer { _inner: inner })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Calls `f` on the main thread whenever the active Space changes (including entering or
+/// leaving a fullscreen app's Space).
+#[allow(unused_variables)]
+pub fn on_active_space_change(f: impl Fn() + 'static) -> Option<Observer> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::observe(
+            macos::Center::Workspace,
+            "NSWorkspaceActiveSpaceDidChangeNotification",
+            Box::new(f),
+        )
+        .map(|inner| Observer { _inner: inner })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The connected screens with their menu-bar height and hardware notch, in AppKit order (the
+/// first holds the menu bar). Empty off the main thread or on other platforms.
+pub fn screens() -> Vec<ScreenInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::screens()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Whether the window may show over fullscreen apps' Spaces. `false` drops
+/// `FullScreenAuxiliary` from its collection behaviour, so a window on every Space stays off
+/// fullscreen Spaces (where the menu bar is hidden). Returns whether the window was found.
+#[allow(unused_variables)]
+pub fn set_shows_in_fullscreen(window_number: u32, shows: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_shows_in_fullscreen(window_number, shows)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_is_a_no_op_off_the_main_thread() {
+        // `cargo test` runs tests on worker threads, where AppKit must not be touched.
+        let handle = std::thread::spawn(|| {
+            assert!(track_hover(1, |_| {}).is_none());
+            assert!(on_screen_parameters_change(|| {}).is_none());
+            assert!(on_active_space_change(|| {}).is_none());
+            assert!(screens().is_empty());
+            assert!(!set_shows_in_fullscreen(1, false));
+        });
+        handle.join().expect("no panic off the main thread");
+    }
+}
