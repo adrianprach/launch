@@ -14,6 +14,7 @@ pub enum AppShortcutSlot {
     Launcher,
     Clipboard,
     Snippets,
+    Caffeinate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,26 +412,28 @@ impl ShortcutRegistry {
         slot: AppShortcutSlot,
         next: Option<&Shortcut>,
     ) -> Result<(), String> {
-        let new_id = if let Some(shortcut) = next {
-            let res = match slot {
-                AppShortcutSlot::Launcher => {
-                    handle.register_shortcut(shortcut.clone(), crate::toggle_launcher)
+        let new_id =
+            if let Some(shortcut) = next {
+                let res =
+                    match slot {
+                        AppShortcutSlot::Launcher => {
+                            handle.register_shortcut(shortcut.clone(), crate::toggle_launcher)
+                        }
+                        AppShortcutSlot::Clipboard => handle
+                            .register_shortcut(shortcut.clone(), crate::open_clipboard_launcher),
+                        AppShortcutSlot::Snippets => handle
+                            .register_shortcut(shortcut.clone(), crate::open_snippets_launcher),
+                        AppShortcutSlot::Caffeinate => handle
+                            .register_shortcut(shortcut.clone(), crate::toggle_caffeinate_launcher),
+                    };
+                match res {
+                    Ok(id) => Some(id),
+                    Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
+                    Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
                 }
-                AppShortcutSlot::Clipboard => {
-                    handle.register_shortcut(shortcut.clone(), crate::open_clipboard_launcher)
-                }
-                AppShortcutSlot::Snippets => {
-                    handle.register_shortcut(shortcut.clone(), crate::open_snippets_launcher)
-                }
+            } else {
+                None
             };
-            match res {
-                Ok(id) => Some(id),
-                Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
-                Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
-            }
-        } else {
-            None
-        };
 
         if let Some(old_id) = self.app_ids.remove(&slot)
             && let Err(err) = handle.unregister_shortcut(old_id)

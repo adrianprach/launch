@@ -3,7 +3,7 @@ pub mod calculator;
 pub mod calendar;
 
 pub use apps::AppCatalog;
-pub use calendar::CalendarOptions;
+pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};
 use jiff::ZonedDateTime;
 use launch_core::AnswerCard;
 
@@ -641,5 +641,160 @@ mod tests {
         assert!(!epoch_24.primary.contains("AM"));
         let epoch_12 = evaluate_answer_at_with("epoch 1700000000", &now, opts_12).unwrap();
         assert!(epoch_12.primary.contains("8:43 AM"));
+    }
+
+    #[test]
+    fn parse_duration_minutes_accepts_natural_and_compact_forms() {
+        assert_eq!(parse_duration_minutes("45m"), Some(45));
+        assert_eq!(parse_duration_minutes("45 min"), Some(45));
+        assert_eq!(parse_duration_minutes("45 mins"), Some(45));
+        assert_eq!(parse_duration_minutes("45 minutes"), Some(45));
+        assert_eq!(parse_duration_minutes("90m"), Some(90));
+        assert_eq!(parse_duration_minutes("1h"), Some(60));
+        assert_eq!(parse_duration_minutes("1 hr"), Some(60));
+        assert_eq!(parse_duration_minutes("1 hour"), Some(60));
+        assert_eq!(parse_duration_minutes("2h 30m"), Some(150));
+        assert_eq!(parse_duration_minutes("2h30m"), Some(150));
+        assert_eq!(parse_duration_minutes("1 hour 15 minutes"), Some(75));
+        assert_eq!(parse_duration_minutes("1 hour and 15 minutes"), Some(75));
+        assert_eq!(parse_duration_minutes("1h 30 min"), Some(90));
+        assert_eq!(parse_duration_minutes("1 hour 30m"), Some(90));
+        assert_eq!(parse_duration_minutes("an hour"), Some(60));
+        assert_eq!(parse_duration_minutes("a minute"), Some(1));
+        assert_eq!(parse_duration_minutes("half an hour"), Some(30));
+        assert_eq!(parse_duration_minutes("half hour"), Some(30));
+        assert_eq!(parse_duration_minutes("1.5h"), Some(90));
+        assert_eq!(parse_duration_minutes("1.5 hours"), Some(90));
+        assert_eq!(parse_duration_minutes("0.5h"), Some(30));
+        assert_eq!(parse_duration_minutes("  2H   30M  "), Some(150));
+        assert_eq!(parse_duration_minutes("10080m"), Some(10_080));
+        assert_eq!(parse_duration_minutes("7 days"), Some(10_080));
+    }
+
+    #[test]
+    fn parse_duration_minutes_rejects_invalid_and_out_of_range() {
+        for invalid in [
+            "", "   ", "0m", "0 hours", "0.0h", "-5m", "+5m", "45", "1.5", "safari", "10081m",
+            "999999m", "8 days", "5pm",
+        ] {
+            assert_eq!(
+                parse_duration_minutes(invalid),
+                None,
+                "expected None for '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_until_time_resolves_clock_times_and_date_prefixes() {
+        let now = fixed_now(); // Fri Nov 27, 2026 14:30 Australia/Adelaide
+        let evening = date(2026, 11, 27)
+            .at(18, 0, 0, 0)
+            .in_tz("Australia/Adelaide")
+            .unwrap();
+
+        let five_pm_today = parse_until_time("5pm", &now).unwrap();
+        assert_eq!(five_pm_today.date(), date(2026, 11, 27));
+        assert_eq!((five_pm_today.hour(), five_pm_today.minute()), (17, 0));
+
+        let five_pm_tomorrow = parse_until_time("5pm", &evening).unwrap();
+        assert_eq!(five_pm_tomorrow.date(), date(2026, 11, 28));
+        assert_eq!(
+            (five_pm_tomorrow.hour(), five_pm_tomorrow.minute()),
+            (17, 0)
+        );
+
+        let at_five_thirty = parse_until_time("at 5:30 pm", &now).unwrap();
+        assert_eq!(at_five_thirty.date(), date(2026, 11, 27));
+        assert_eq!((at_five_thirty.hour(), at_five_thirty.minute()), (17, 30));
+
+        let five_thirty = parse_until_time("5:30 pm", &now).unwrap();
+        assert_eq!(five_thirty.date(), date(2026, 11, 27));
+        assert_eq!((five_thirty.hour(), five_thirty.minute()), (17, 30));
+
+        let h24 = parse_until_time("17:45", &now).unwrap();
+        assert_eq!(h24.date(), date(2026, 11, 27));
+        assert_eq!((h24.hour(), h24.minute()), (17, 45));
+
+        let morning_rolls = parse_until_time("09:30", &now).unwrap();
+        assert_eq!(morning_rolls.date(), date(2026, 11, 28));
+        assert_eq!((morning_rolls.hour(), morning_rolls.minute()), (9, 30));
+
+        let single_digit_24h = parse_until_time("9:05", &now).unwrap();
+        assert_eq!(single_digit_24h.date(), date(2026, 11, 28));
+        assert_eq!((single_digit_24h.hour(), single_digit_24h.minute()), (9, 5));
+
+        let noon = parse_until_time("noon", &now).unwrap();
+        assert_eq!(noon.date(), date(2026, 11, 28));
+        assert_eq!((noon.hour(), noon.minute()), (12, 0));
+
+        let midnight = parse_until_time("midnight", &now).unwrap();
+        assert_eq!(midnight.date(), date(2026, 11, 28));
+        assert_eq!((midnight.hour(), midnight.minute()), (0, 0));
+
+        let twelve_am = parse_until_time("12am", &now).unwrap();
+        assert_eq!(twelve_am.date(), date(2026, 11, 28));
+        assert_eq!((twelve_am.hour(), twelve_am.minute()), (0, 0));
+
+        let twelve_pm = parse_until_time("12pm", &now).unwrap();
+        assert_eq!(twelve_pm.date(), date(2026, 11, 28));
+        assert_eq!((twelve_pm.hour(), twelve_pm.minute()), (12, 0));
+
+        let tmr_9am = parse_until_time("tomorrow 9am", &now).unwrap();
+        assert_eq!(tmr_9am.date(), date(2026, 11, 28));
+        assert_eq!((tmr_9am.hour(), tmr_9am.minute()), (9, 0));
+
+        let tmr_at_5pm = parse_until_time("tomorrow at 5pm", &now).unwrap();
+        assert_eq!(tmr_at_5pm.date(), date(2026, 11, 28));
+        assert_eq!((tmr_at_5pm.hour(), tmr_at_5pm.minute()), (17, 0));
+
+        let fri_6pm = parse_until_time("friday 6pm", &now).unwrap();
+        assert_eq!(fri_6pm.date(), date(2026, 12, 4));
+        assert_eq!((fri_6pm.hour(), fri_6pm.minute()), (18, 0));
+
+        let iso = parse_until_time("2026-12-02 09:00", &now).unwrap();
+        assert_eq!(iso.date(), date(2026, 12, 2));
+        assert_eq!((iso.hour(), iso.minute()), (9, 0));
+
+        // Works with non-IANA fixed-offset time zones too.
+        let fixed_tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(5));
+        let fixed_now_dt = date(2026, 11, 27)
+            .at(10, 0, 0, 0)
+            .to_zoned_datetime(fixed_tz)
+            .unwrap();
+        let fixed_res = parse_until_time("5pm", &fixed_now_dt).unwrap();
+        assert_eq!(fixed_res.date(), date(2026, 11, 27));
+        assert_eq!((fixed_res.hour(), fixed_res.minute()), (17, 0));
+        assert_eq!(fixed_res.offset(), fixed_now_dt.offset());
+    }
+
+    #[test]
+    fn parse_until_time_rejects_past_explicit_dates_and_invalid_strings() {
+        let now = fixed_now(); // Fri Nov 27, 2026 14:30 Australia/Adelaide
+
+        for invalid in [
+            "",
+            "   ",
+            "yesterday 5pm",
+            "today 1pm",
+            "today 14:30",
+            "2026-11-26 23:00",
+            "25:00",
+            "24:00",
+            "13pm",
+            "0am",
+            "5:99pm",
+            "5:5pm",
+            "9:5",
+            "5",
+            "tomorrow",
+            "safari",
+        ] {
+            assert_eq!(
+                parse_until_time(invalid, &now),
+                None,
+                "expected None for '{invalid}'"
+            );
+        }
     }
 }

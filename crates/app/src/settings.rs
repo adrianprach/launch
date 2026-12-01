@@ -85,19 +85,21 @@ pub enum SettingsSection {
     Snippets,
     Quicklinks,
     Notes,
+    Caffeinate,
     Commands,
     Advanced,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 9] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
         SettingsSection::Snippets,
         SettingsSection::Quicklinks,
         SettingsSection::Notes,
+        SettingsSection::Caffeinate,
         SettingsSection::Commands,
         SettingsSection::Advanced,
         SettingsSection::About,
@@ -111,6 +113,7 @@ impl SettingsSection {
             SettingsSection::Snippets => "settings-nav-snippets",
             SettingsSection::Quicklinks => "settings-nav-quicklinks",
             SettingsSection::Notes => "settings-nav-notes",
+            SettingsSection::Caffeinate => "settings-nav-caffeinate",
             SettingsSection::Commands => "settings-nav-commands",
             SettingsSection::Advanced => "settings-nav-advanced",
             SettingsSection::About => "settings-nav-about",
@@ -125,6 +128,7 @@ impl SettingsSection {
             SettingsSection::Snippets => "Snippets",
             SettingsSection::Quicklinks => "Quicklinks",
             SettingsSection::Notes => "Notes",
+            SettingsSection::Caffeinate => "Caffeinate",
             SettingsSection::Commands => "Commands",
             SettingsSection::Advanced => "Advanced",
             SettingsSection::About => "About",
@@ -143,6 +147,9 @@ impl SettingsSection {
                 "Saved URL templates, web search bangs and default search engine."
             }
             SettingsSection::Notes => "Floating sticky notes, toggle hotkey and local storage.",
+            SettingsSection::Caffeinate => {
+                "Keep your Mac awake without a background helper. State resets when Launch quits."
+            }
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
             }
@@ -159,6 +166,7 @@ impl SettingsSection {
             SettingsSection::Snippets => 4,
             SettingsSection::Quicklinks => crate::quicklinks_view::QUICKLINKS_TILE,
             SettingsSection::Notes => crate::notes_view::NOTES_TILE,
+            SettingsSection::Caffeinate => crate::caffeinate_view::CAFFEINATE_TILE,
             SettingsSection::Commands => 3,
             SettingsSection::Advanced => 5,
             SettingsSection::About => 0,
@@ -173,6 +181,7 @@ impl SettingsSection {
             SettingsSection::Snippets => Glyph::Code,
             SettingsSection::Quicklinks => Glyph::Link,
             SettingsSection::Notes => Glyph::TextLines,
+            SettingsSection::Caffeinate => Glyph::Cup,
             SettingsSection::Commands => Glyph::Terminal,
             SettingsSection::Advanced => Glyph::Sliders,
             SettingsSection::About => Glyph::Info,
@@ -251,6 +260,18 @@ impl SettingsSection {
             ],
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
+            ],
+            SettingsSection::Caffeinate => &[
+                "caffeinate",
+                "awake",
+                "sleep",
+                "display",
+                "screen",
+                "battery",
+                "decaffeinate",
+                "hotkey",
+                "duration",
+                "power",
             ],
             SettingsSection::Commands => &[
                 "commands",
@@ -332,6 +353,13 @@ impl SettingsSection {
                 "Font size",
                 "Location",
                 "Saved notes",
+            ],
+            SettingsSection::Caffeinate => &[
+                "Toggle Caffeinate hotkey",
+                "Default duration",
+                "Keep display awake",
+                "Stop when battery below 20%",
+                "Status",
             ],
             SettingsSection::Commands => &["Built-in commands", "Application search scope"],
             SettingsSection::Advanced => &[
@@ -524,6 +552,7 @@ pub enum SettingsDropdown {
     MaxItems,
     PopToRoot,
     DefaultSearchEngine,
+    CaffeinateDuration,
 }
 
 #[derive(Default)]
@@ -636,6 +665,8 @@ pub struct SettingsState {
     pub notes_recorder: ShortcutRecorderModel,
     pub quicklinks: crate::quicklinks_view::QuicklinksLink,
     pub ql_ui: QuicklinksSettingsUi,
+    pub caffeine: crate::caffeinate::CaffeinateLink,
+    pub caffeinate_recorder: ShortcutRecorderModel,
 }
 
 fn sync_quicklinks_to_launcher(st: &mut SettingsState) {
@@ -781,6 +812,11 @@ fn check_shortcut_collision(
             st.prefs.snippets_shortcut.as_str(),
             "Snippets",
         ),
+        (
+            AppShortcutSlot::Caffeinate,
+            st.prefs.caffeinate_shortcut.as_str(),
+            "Toggle Caffeinate",
+        ),
     ];
     for (app_slot, raw, owner) in app_slots {
         if slot != ShortcutSlot::App(app_slot) && same_shortcut(raw, next) {
@@ -834,6 +870,7 @@ fn handle_app_shortcut_change(
         AppShortcutSlot::Launcher => st.prefs.launcher_shortcut = canon,
         AppShortcutSlot::Clipboard => st.prefs.clipboard_shortcut = canon,
         AppShortcutSlot::Snippets => st.prefs.snippets_shortcut = canon,
+        AppShortcutSlot::Caffeinate => st.prefs.caffeinate_shortcut = canon,
     }
     sync_prefs_and_launcher(st, tx);
     Ok(())
@@ -1427,7 +1464,7 @@ fn text_button(
         )
 }
 
-fn status_pill(label: &'static str, color: Color, p: &Palette) -> El {
+fn status_pill(label: impl Into<String>, color: Color, p: &Palette) -> El {
     row()
         .h(24.0)
         .px(8.0)
@@ -1437,7 +1474,11 @@ fn status_pill(label: &'static str, color: Color, p: &Palette) -> El {
         .fill(p.bg)
         .border(1.0, p.border)
         .child(el().w(6.0).h(6.0).radius(3.0).fill(color))
-        .child(text(label).font(TextStyle::new(11.5, 500.0)).color(color))
+        .child(
+            text(label.into())
+                .font(TextStyle::new(11.5, 500.0))
+                .color(color),
+        )
 }
 
 fn format_retention_label(days: u32) -> String {
@@ -3405,6 +3446,30 @@ fn render_open_dropdown(
                 },
             ))
         }
+        (SettingsSection::Caffeinate, Some(SettingsDropdown::CaffeinateDuration)) => {
+            let options = launch_core::CaffeinateDuration::ALL
+                .iter()
+                .map(|&dur| {
+                    (
+                        dur.label().to_owned(),
+                        s.prefs.caffeinate_default_duration == dur,
+                    )
+                })
+                .collect();
+            Some(dropdown_popover(
+                "menu-caff-duration",
+                "dropdown-caff-duration",
+                "Default duration",
+                options,
+                p,
+                |st, idx, tx| {
+                    if let Some(&dur) = launch_core::CaffeinateDuration::ALL.get(idx) {
+                        st.prefs.caffeinate_default_duration = dur;
+                        sync_prefs_and_launcher(st, tx);
+                    }
+                },
+            ))
+        }
         _ => None,
     }
 }
@@ -3451,6 +3516,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Snippets => render_snippets_section(s, &p),
         SettingsSection::Quicklinks => render_quicklinks_section(s, &p),
         SettingsSection::Notes => render_notes_section(s, &p),
+        SettingsSection::Caffeinate => render_caffeinate_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
         SettingsSection::About => render_about_section(&p),
@@ -4274,6 +4340,144 @@ fn render_notes_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ]
 }
 
+// ----- Caffeinate (WS 12) -------------------------------------------------------------------
+
+fn render_caffeinate_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let session_card = settings_card(
+        "caffeinate-session-card",
+        vec![
+            setting_row(
+                "Toggle Caffeinate hotkey",
+                Some("Global shortcut to toggle Caffeinate on or off".to_owned()),
+                render_shortcut_recorder_hug(
+                    "shortcut-caffeinate",
+                    "Toggle Caffeinate hotkey",
+                    &s.caffeinate_recorder,
+                    p,
+                    |st: &mut SettingsState| &mut st.caffeinate_recorder,
+                    |st: &mut SettingsState, next, tx| {
+                        handle_app_shortcut_change(st, AppShortcutSlot::Caffeinate, next, tx)
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Default duration",
+                Some("Used by Toggle Caffeinate and the hotkey".to_owned()),
+                dropdown_trigger(
+                    "dropdown-caff-duration",
+                    "Default duration",
+                    s.prefs.caffeinate_default_duration.label().to_owned(),
+                    s.ui.open_dropdown == Some(SettingsDropdown::CaffeinateDuration),
+                    Some(SettingsDropdown::CaffeinateDuration),
+                    true,
+                    p,
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Keep display awake",
+                Some("Also prevent the screen from dimming and sleeping".to_owned()),
+                toggle_switch(
+                    "toggle-caff-display",
+                    "Keep display awake",
+                    s.prefs.caffeinate_keep_display_awake,
+                    true,
+                    p,
+                    |st, tx| {
+                        st.prefs.caffeinate_keep_display_awake =
+                            !st.prefs.caffeinate_keep_display_awake;
+                        let keep = st.prefs.caffeinate_keep_display_awake;
+                        st.caffeine
+                            .set_keep_display(keep, crate::caffeinate::now_unix_secs());
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
+        ],
+        p,
+    );
+
+    let safeguards_card = settings_card(
+        "caffeinate-safeguards-card",
+        vec![setting_row(
+            "Stop when battery below 20%",
+            Some(HINT_COMING_SOON.to_owned()),
+            toggle_switch(
+                "toggle-caff-battery",
+                "Stop when battery below 20%",
+                false,
+                false,
+                p,
+                |_, _| {},
+            ),
+            false,
+            p,
+        )],
+        p,
+    );
+
+    let now = crate::caffeinate::now_unix_secs();
+    let state = s.caffeine.state_at(now);
+    let active_label = state.status_label(now);
+    let status_controls = row()
+        .gap(8.0)
+        .center_y()
+        .child(status_pill(
+            active_label.unwrap_or_else(|| "Inactive".to_owned()),
+            if state.active {
+                p.success
+            } else {
+                p.text_muted
+            },
+            p,
+        ))
+        .child(secondary_button(
+            "caff-settings-toggle",
+            if state.active { "Stop" } else { "Start" },
+            state.active,
+            true,
+            p,
+            |st, tx| {
+                st.caffeine.toggle(
+                    st.prefs.caffeinate_default_duration,
+                    st.prefs.caffeinate_keep_display_awake,
+                    crate::caffeinate::now_unix_secs(),
+                );
+                st.launcher.update(|l, _| l.on_caffeinate_changed());
+                tx.instant();
+            },
+        ));
+
+    let status_card = settings_card(
+        "caffeinate-status-card",
+        vec![setting_row(
+            "Status",
+            Some("Active state is not persisted across app restarts".to_owned()),
+            status_controls,
+            true,
+            p,
+        )],
+        p,
+    );
+
+    vec![
+        group_with(
+            "Awake session",
+            Some("Sleep assertions end automatically if Launch quits".to_owned()),
+            None,
+            session_card,
+            p,
+        ),
+        group("Power safeguards", safeguards_card, p),
+        group("Current session", status_card, p),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4317,6 +4521,7 @@ mod tests {
                 launcher_recorder: ShortcutRecorderModel::from_accel(&prefs.launcher_shortcut),
                 clipboard_recorder: ShortcutRecorderModel::from_accel(&prefs.clipboard_shortcut),
                 snippets_recorder: ShortcutRecorderModel::from_accel(&prefs.snippets_shortcut),
+                caffeinate_recorder: ShortcutRecorderModel::from_accel(&prefs.caffeinate_shortcut),
                 prefs,
                 data_dir: dir.clone(),
                 persist_prefs: true,
@@ -4330,6 +4535,7 @@ mod tests {
                     ),
                 ),
                 ql_ui: QuicklinksSettingsUi::default(),
+                caffeine: crate::caffeinate::CaffeinateLink::in_memory(),
                 clipboard_store: Arc::new(Mutex::new(ClipboardStore::in_memory(
                     Vec::new(),
                     None,
@@ -4416,6 +4622,7 @@ mod tests {
                 Glyph::Code,
                 Glyph::Link,
                 Glyph::TextLines,
+                Glyph::Cup,
                 Glyph::Terminal,
                 Glyph::Sliders,
                 Glyph::Info,
@@ -4760,7 +4967,7 @@ mod tests {
     fn sidebar_search_filters_sections_and_selects_a_result() {
         let mut h = Harness::new("search");
         // Sidebar order: General, Themes, Clipboard History, Snippets, Quicklinks, Notes,
-        // Commands, Advanced, About.
+        // Caffeinate, Commands, Advanced, About.
         assert_eq!(
             SettingsSection::ALL.map(SettingsSection::title),
             [
@@ -4770,6 +4977,7 @@ mod tests {
                 "Snippets",
                 "Quicklinks",
                 "Notes",
+                "Caffeinate",
                 "Commands",
                 "Advanced",
                 "About"
@@ -5102,6 +5310,121 @@ mod tests {
                 .lock()
                 .get_by_id(&created_id)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn caffeinate_settings_controls_persist_and_toggle_session() {
+        use launch_core::CaffeinateDuration;
+
+        let mut h = Harness::new("caffeinate");
+        h.open_section(SettingsSection::Caffeinate);
+        assert!(h.has_key("shortcut-caffeinate"));
+        assert!(h.has_key("dropdown-caff-duration"));
+        assert!(h.has_key("caff-settings-toggle"));
+        assert_eq!(
+            h.rt.state.prefs.caffeinate_default_duration,
+            CaffeinateDuration::Indefinite
+        );
+        assert!(h.rt.state.prefs.caffeinate_keep_display_awake);
+        assert_eq!(h.toggled("toggle-caff-display"), Some(Toggled::True));
+        assert_eq!(h.toggled("toggle-caff-battery"), Some(Toggled::False));
+
+        // Open default duration dropdown and select 1 hour (index 3 in CaffeinateDuration::ALL).
+        h.click("dropdown-caff-duration");
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::CaffeinateDuration)
+        );
+        h.click("menu-caff-duration-opt-3");
+        assert_eq!(h.rt.state.ui.open_dropdown, None);
+        assert_eq!(
+            h.rt.state.prefs.caffeinate_default_duration,
+            CaffeinateDuration::Hours1
+        );
+        assert_eq!(
+            h.saved().caffeinate_default_duration,
+            CaffeinateDuration::Hours1
+        );
+
+        // Start a session with the configured default duration and keep_display_awake=true.
+        assert!(!h.rt.state.caffeine.state().active);
+        h.click("caff-settings-toggle");
+        let started = h.rt.state.caffeine.state();
+        assert!(started.active);
+        assert_eq!(started.mode, crate::caffeinate::CaffeinateMode::Timed);
+        assert!(started.keep_display);
+
+        // Toggle keep_display_awake off; persists and updates the active caffeine session.
+        h.click("toggle-caff-display");
+        assert!(!h.rt.state.prefs.caffeinate_keep_display_awake);
+        assert_eq!(h.toggled("toggle-caff-display"), Some(Toggled::False));
+        assert!(!h.saved().caffeinate_keep_display_awake);
+        let updated = h.rt.state.caffeine.state();
+        assert!(updated.active);
+        assert!(!updated.keep_display);
+
+        // Disabled battery safeguard toggle stays off and ignores clicks.
+        let before = h.rt.state.prefs.clone();
+        let _ =
+            h.rt.accessibility_action("toggle-caff-battery", Action::Click, None);
+        h.frame();
+        assert_eq!(h.toggled("toggle-caff-battery"), Some(Toggled::False));
+        assert_eq!(h.rt.state.prefs, before);
+
+        // Stop the active session.
+        h.click("caff-settings-toggle");
+        assert!(!h.rt.state.caffeine.state().active);
+    }
+
+    #[test]
+    fn caffeinate_sidebar_search_and_shortcut_collision() {
+        let caff_hits = search_settings("caffeinate");
+        let caff_hit = caff_hits
+            .iter()
+            .find(|hit| hit.section == SettingsSection::Caffeinate)
+            .expect("caffeinate search finds Caffeinate section");
+        assert!(caff_hit.rows.contains(&(
+            "Toggle Caffeinate hotkey".to_owned(),
+            "row-toggle-caffeinate-hotkey".to_owned(),
+        )));
+
+        let battery_hits = search_settings("battery");
+        let battery_hit = battery_hits
+            .iter()
+            .find(|hit| hit.section == SettingsSection::Caffeinate)
+            .expect("battery search finds Caffeinate section");
+        assert!(battery_hit.rows.contains(&(
+            "Stop when battery below 20%".to_owned(),
+            "row-stop-when-battery-below-20".to_owned(),
+        )));
+
+        let mut h = Harness::new("caff-collision");
+        let st = &mut h.rt.state;
+        let caff_sc: Shortcut = "cmd+shift+c".parse().expect("caffeinate accel");
+        st.prefs.caffeinate_shortcut = caff_sc.to_string();
+
+        let err =
+            check_shortcut_collision(st, ShortcutSlot::App(AppShortcutSlot::Launcher), &caff_sc)
+                .expect_err("caffeinate shortcut collides with launcher");
+        assert!(err.contains("Toggle Caffeinate"), "{err}");
+        assert!(
+            check_shortcut_collision(st, ShortcutSlot::Command("builtin:clipboard"), &caff_sc)
+                .is_err()
+        );
+        assert!(
+            check_shortcut_collision(st, ShortcutSlot::App(AppShortcutSlot::Caffeinate), &caff_sc)
+                .is_ok()
+        );
+
+        let launcher_sc: Shortcut = st.prefs.launcher_shortcut.parse().expect("launcher accel");
+        assert!(
+            check_shortcut_collision(
+                st,
+                ShortcutSlot::App(AppShortcutSlot::Caffeinate),
+                &launcher_sc,
+            )
+            .is_err()
         );
     }
 }

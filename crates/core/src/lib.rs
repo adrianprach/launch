@@ -155,6 +155,15 @@ pub enum Action {
     SearchQuicklinks,
     /// Replace the root query with this text (completing a `!bang`).
     CompleteQuery(String),
+    /// Toggle Caffeinate with the default duration.
+    ToggleCaffeinate,
+    /// Show the Caffeinate duration choices.
+    CaffeinateMenu,
+    /// Keep the Mac awake for this many minutes, or indefinitely for `None`.
+    CaffeinateFor(Option<u32>),
+    /// Keep the Mac awake until this Unix time (seconds).
+    CaffeinateUntil(i64),
+    Decaffeinate,
 }
 
 static CLIPBOARD_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
@@ -485,6 +494,92 @@ impl TimeFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaffeinateDuration {
+    #[default]
+    Indefinite,
+    Minutes15,
+    Minutes30,
+    Hours1,
+    Hours2,
+    Hours4,
+}
+
+impl CaffeinateDuration {
+    pub const ALL: [CaffeinateDuration; 6] = [
+        Self::Indefinite,
+        Self::Minutes15,
+        Self::Minutes30,
+        Self::Hours1,
+        Self::Hours2,
+        Self::Hours4,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Indefinite => "indefinite",
+            Self::Minutes15 => "15m",
+            Self::Minutes30 => "30m",
+            Self::Hours1 => "1h",
+            Self::Hours2 => "2h",
+            Self::Hours4 => "4h",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "indefinite" | "indefinitely" | "forever" | "none" => Some(Self::Indefinite),
+            "15m" | "15" | "15 min" | "15min" | "15 mins" | "15 minutes" | "15minutes" => {
+                Some(Self::Minutes15)
+            }
+            "30m" | "30" | "30 min" | "30min" | "30 mins" | "30 minutes" | "30minutes" => {
+                Some(Self::Minutes30)
+            }
+            "1h" | "1 h" | "1hr" | "1 hr" | "1 hour" | "1hour" | "60" | "60m" | "60 min"
+            | "60min" | "60 minutes" => Some(Self::Hours1),
+            "2h" | "2 h" | "2hr" | "2 hr" | "2 hours" | "2hours" | "120" | "120m" | "120 min"
+            | "120min" => Some(Self::Hours2),
+            "4h" | "4 h" | "4hr" | "4 hr" | "4 hours" | "4hours" | "240" | "240m" | "240 min"
+            | "240min" => Some(Self::Hours4),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Indefinite => "Indefinitely",
+            Self::Minutes15 => "15 minutes",
+            Self::Minutes30 => "30 minutes",
+            Self::Hours1 => "1 hour",
+            Self::Hours2 => "2 hours",
+            Self::Hours4 => "4 hours",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Indefinite => "Indefinite",
+            Self::Minutes15 => "15 min",
+            Self::Minutes30 => "30 min",
+            Self::Hours1 => "1 h",
+            Self::Hours2 => "2 h",
+            Self::Hours4 => "4 h",
+        }
+    }
+
+    pub const fn minutes(self) -> Option<u32> {
+        match self {
+            Self::Indefinite => None,
+            Self::Minutes15 => Some(15),
+            Self::Minutes30 => Some(30),
+            Self::Hours1 => Some(60),
+            Self::Hours2 => Some(120),
+            Self::Hours4 => Some(240),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -573,6 +668,10 @@ pub struct UserPrefs {
     pub answer_cards: bool,
     pub week_start: WeekStart,
     pub time_format: TimeFormat,
+    // Caffeinate
+    pub caffeinate_default_duration: CaffeinateDuration,
+    pub caffeinate_keep_display_awake: bool,
+    pub caffeinate_shortcut: String,
 }
 
 impl UserPrefs {
@@ -616,6 +715,9 @@ impl Default for UserPrefs {
             answer_cards: true,
             week_start: WeekStart::Monday,
             time_format: TimeFormat::H24,
+            caffeinate_default_duration: CaffeinateDuration::Indefinite,
+            caffeinate_keep_display_awake: true,
+            caffeinate_shortcut: String::new(),
         }
     }
 }
@@ -772,6 +874,20 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let time_format = json_str(obj, "time_format")
         .and_then(TimeFormat::from_id)
         .unwrap_or(defaults.time_format);
+    let caffeinate_default_duration = obj
+        .get("caffeinate_default_duration")
+        .and_then(|value| {
+            value
+                .as_str()
+                .and_then(CaffeinateDuration::from_id)
+                .or_else(|| serde_json::from_value::<CaffeinateDuration>(value.clone()).ok())
+        })
+        .unwrap_or(defaults.caffeinate_default_duration);
+    let caffeinate_keep_display_awake = json_bool(obj, "caffeinate_keep_display_awake")
+        .unwrap_or(defaults.caffeinate_keep_display_awake);
+    let caffeinate_shortcut = json_str(obj, "caffeinate_shortcut")
+        .map(str::to_owned)
+        .unwrap_or(defaults.caffeinate_shortcut);
 
     UserPrefs {
         theme,
@@ -806,6 +922,9 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         answer_cards,
         week_start,
         time_format,
+        caffeinate_default_duration,
+        caffeinate_keep_display_awake,
+        caffeinate_shortcut,
     }
 }
 
@@ -844,6 +963,9 @@ struct SettingsFile<'a> {
     answer_cards: bool,
     week_start: WeekStart,
     time_format: TimeFormat,
+    caffeinate_default_duration: &'a str,
+    caffeinate_keep_display_awake: bool,
+    caffeinate_shortcut: &'a str,
 }
 
 /// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
@@ -891,6 +1013,9 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         answer_cards: prefs.answer_cards,
         week_start: prefs.week_start,
         time_format: prefs.time_format,
+        caffeinate_default_duration: prefs.caffeinate_default_duration.id(),
+        caffeinate_keep_display_awake: prefs.caffeinate_keep_display_awake,
+        caffeinate_shortcut: &prefs.caffeinate_shortcut,
     };
     let mut body = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
     body.push('\n');
@@ -1135,6 +1260,9 @@ mod prefs_tests {
             answer_cards: false,
             week_start: WeekStart::Sunday,
             time_format: TimeFormat::H12,
+            caffeinate_default_duration: CaffeinateDuration::Hours2,
+            caffeinate_keep_display_awake: false,
+            caffeinate_shortcut: "ctrl+opt+c".to_owned(),
         };
 
         save_prefs(&dir, &prefs).unwrap();
@@ -1203,6 +1331,118 @@ mod prefs_tests {
         assert!(loaded.answer_cards);
         assert_eq!(loaded.week_start, WeekStart::Monday);
         assert_eq!(loaded.time_format, TimeFormat::H24);
+        assert_eq!(
+            loaded.caffeinate_default_duration,
+            CaffeinateDuration::Indefinite
+        );
+        assert!(loaded.caffeinate_keep_display_awake);
+        assert!(loaded.caffeinate_shortcut.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caffeinate_duration_metadata_and_aliases() {
+        assert_eq!(CaffeinateDuration::ALL.len(), 6);
+        assert_eq!(
+            CaffeinateDuration::default(),
+            CaffeinateDuration::Indefinite
+        );
+
+        for duration in CaffeinateDuration::ALL {
+            assert_eq!(CaffeinateDuration::from_id(duration.id()), Some(duration));
+            assert!(!duration.label().is_empty());
+            assert!(!duration.short_label().is_empty());
+        }
+
+        assert_eq!(CaffeinateDuration::Indefinite.minutes(), None);
+        assert_eq!(CaffeinateDuration::Minutes15.minutes(), Some(15));
+        assert_eq!(CaffeinateDuration::Minutes30.minutes(), Some(30));
+        assert_eq!(CaffeinateDuration::Hours1.minutes(), Some(60));
+        assert_eq!(CaffeinateDuration::Hours2.minutes(), Some(120));
+        assert_eq!(CaffeinateDuration::Hours4.minutes(), Some(240));
+
+        assert_eq!(
+            CaffeinateDuration::from_id("indefinitely"),
+            Some(CaffeinateDuration::Indefinite)
+        );
+        assert_eq!(
+            CaffeinateDuration::from_id(" 15 min "),
+            Some(CaffeinateDuration::Minutes15)
+        );
+        assert_eq!(
+            CaffeinateDuration::from_id("15"),
+            Some(CaffeinateDuration::Minutes15)
+        );
+        assert_eq!(
+            CaffeinateDuration::from_id("30"),
+            Some(CaffeinateDuration::Minutes30)
+        );
+        assert_eq!(
+            CaffeinateDuration::from_id("60m"),
+            Some(CaffeinateDuration::Hours1)
+        );
+        assert_eq!(
+            CaffeinateDuration::from_id("2h"),
+            Some(CaffeinateDuration::Hours2)
+        );
+        assert_eq!(
+            CaffeinateDuration::from_id("4h"),
+            Some(CaffeinateDuration::Hours4)
+        );
+        assert_eq!(CaffeinateDuration::from_id("invalid"), None);
+    }
+
+    #[test]
+    fn save_and_load_round_trips_caffeinate_prefs_and_legacy_fallbacks() {
+        let dir = temp_dir("caffeinate-prefs");
+        for duration in CaffeinateDuration::ALL {
+            let prefs = UserPrefs {
+                caffeinate_default_duration: duration,
+                caffeinate_keep_display_awake: false,
+                caffeinate_shortcut: "alt+shift+c".to_owned(),
+                ..UserPrefs::default()
+            };
+            save_prefs(&dir, &prefs).unwrap();
+            assert!(!dir.join("settings.json.tmp").exists());
+            assert_eq!(load_prefs(&dir), prefs);
+        }
+
+        // Legacy settings.json missing all caffeinate keys falls back to defaults.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":1,"theme":"TokyoNight"}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs(&dir);
+        assert_eq!(
+            legacy.caffeinate_default_duration,
+            CaffeinateDuration::Indefinite
+        );
+        assert!(legacy.caffeinate_keep_display_awake);
+        assert_eq!(legacy.caffeinate_shortcut, "");
+
+        // Legacy serde snake_case values (e.g. "minutes15", "hours1") also deserialize cleanly.
+        for (raw, expected) in [
+            ("indefinite", CaffeinateDuration::Indefinite),
+            ("minutes15", CaffeinateDuration::Minutes15),
+            ("minutes30", CaffeinateDuration::Minutes30),
+            ("hours1", CaffeinateDuration::Hours1),
+            ("hours2", CaffeinateDuration::Hours2),
+            ("hours4", CaffeinateDuration::Hours4),
+        ] {
+            std::fs::write(
+                dir.join("settings.json"),
+                format!(
+                    r#"{{"schema_version":1,"caffeinate_default_duration":"{raw}","caffeinate_keep_display_awake":false,"caffeinate_shortcut":"cmd+opt+k"}}"#
+                ),
+            )
+            .unwrap();
+            let loaded = load_prefs(&dir);
+            assert_eq!(loaded.caffeinate_default_duration, expected, "raw={raw}");
+            assert!(!loaded.caffeinate_keep_display_awake);
+            assert_eq!(loaded.caffeinate_shortcut, "cmd+opt+k");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
