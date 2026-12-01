@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Minimal hardened-runtime entitlements for Launch (dev.launch.app).
+
+  Launch intentionally requests zero entitlements:
+  - No App Sandbox (sandboxing blocks CGEventTap and launching arbitrary apps).
+  - No JIT / unsigned executable memory / library-validation bypass (pure static
+    Rust binary linking only Apple system frameworks).
+  - No network.client (Launch makes zero background or runtime network calls).
+  - No camera, microphone, calendar, or Apple Events entitlements.
+  - Accessibility and Input Monitoring permissions are handled by macOS TCC
+    prompts directly without special entitlements.
+-->
+<dict/>
+</plist>

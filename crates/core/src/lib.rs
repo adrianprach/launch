@@ -1,4 +1,7 @@
+pub mod release;
 pub mod theme_file;
+
+pub use release::LAUNCH_RELEASES_URL;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

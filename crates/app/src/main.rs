@@ -10,6 +10,7 @@ mod settings;
 mod shortcut_ui;
 mod snippets_view;
 mod theme;
+mod updates;
 mod url_open;
 
 use std::borrow::Cow;
@@ -555,6 +556,7 @@ fn merge_items(
     combined.extend(builtin_command_items(data_dir, prefs, caffeine, now_secs));
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
+    combined.extend(updates::update_command_items(prefs));
     (app_count, Arc::new(combined))
 }
 
