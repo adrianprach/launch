@@ -1,9 +1,12 @@
 pub mod notch;
+pub mod raycast_crypto;
+pub mod raycast_import;
 pub mod release;
 pub mod theme_file;
 
 pub use notch::{
-    DEFAULT_NOTCH_SHORTCUT, NotchDisplays, NotchOpenOn, NotchSettings, NotchWithoutNotch,
+    DEFAULT_NOTCH_SHORTCUT, NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition,
+    NotchSettings, NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
 
@@ -140,6 +143,49 @@ impl ThemeSource {
     }
 }
 
+/// Visual colour styling applied to command, sidebar, and list icon tiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconTheme {
+    #[default]
+    Colourful,
+    Tinted,
+    Accent,
+    Mono,
+}
+
+impl IconTheme {
+    pub const ALL: [IconTheme; 4] = [Self::Colourful, Self::Tinted, Self::Accent, Self::Mono];
+
+    pub const fn id(&self) -> &'static str {
+        match self {
+            IconTheme::Colourful => "colourful",
+            IconTheme::Tinted => "tinted",
+            IconTheme::Accent => "accent",
+            IconTheme::Mono => "mono",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "colourful" | "colorful" => Some(IconTheme::Colourful),
+            "tinted" => Some(IconTheme::Tinted),
+            "accent" => Some(IconTheme::Accent),
+            "mono" | "monochrome" => Some(IconTheme::Mono),
+            _ => None,
+        }
+    }
+
+    pub const fn label(&self) -> &'static str {
+        match self {
+            IconTheme::Colourful => "Colourful",
+            IconTheme::Tinted => "Tinted",
+            IconTheme::Accent => "Accent",
+            IconTheme::Mono => "Mono",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenPath(PathBuf),
@@ -147,6 +193,7 @@ pub enum Action {
     CopyText(String),
     RevealInFinder(PathBuf),
     OpenSettings,
+    ImportFromRaycast,
     SetTheme(ThemeRef),
     CycleTheme,
     OpenClipboardHistory,
@@ -644,6 +691,7 @@ pub struct UserPrefs {
     pub theme_dark: ThemeRef,
     pub theme_light: ThemeRef,
     pub accent_slot: u8,
+    pub icon_theme: IconTheme,
     pub clipboard_enabled: bool,
     pub clipboard_max_items: usize,
     pub clipboard_retention_days: u32,
@@ -698,6 +746,7 @@ impl Default for UserPrefs {
             theme_dark: ThemeRef::tokyo_night(),
             theme_light: ThemeRef::light(),
             accent_slot: 4,
+            icon_theme: IconTheme::Colourful,
             clipboard_enabled: true,
             clipboard_max_items: 500,
             clipboard_retention_days: 30,
@@ -812,6 +861,9 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .and_then(|v| u8::try_from(v).ok())
         .map(|slot| slot.clamp(1, 6))
         .unwrap_or(defaults.accent_slot);
+    let icon_theme = json_str(obj, "icon_theme")
+        .and_then(IconTheme::from_id)
+        .unwrap_or(defaults.icon_theme);
     let clipboard_enabled =
         json_bool(obj, "clipboard_enabled").unwrap_or(defaults.clipboard_enabled);
     let clipboard_max_items = json_u64(obj, "clipboard_max_items")
@@ -911,6 +963,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         theme_dark,
         theme_light,
         accent_slot,
+        icon_theme,
         clipboard_enabled,
         clipboard_max_items,
         clipboard_retention_days,
@@ -953,6 +1006,7 @@ struct SettingsFile<'a> {
     theme_dark: &'a str,
     theme_light: &'a str,
     accent_slot: u8,
+    icon_theme: IconTheme,
     clipboard_enabled: bool,
     clipboard_max_items: usize,
     clipboard_retention_days: u32,
@@ -1000,6 +1054,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         theme_dark: prefs.theme_dark.as_str(),
         theme_light: prefs.theme_light.as_str(),
         accent_slot: prefs.accent_slot.clamp(1, 6),
+        icon_theme: prefs.icon_theme,
         clipboard_enabled: prefs.clipboard_enabled,
         clipboard_max_items: prefs.clipboard_max_items.clamp(50, 500),
         clipboard_retention_days: prefs.clipboard_retention_days.min(3_650),
@@ -1252,6 +1307,7 @@ mod prefs_tests {
             theme_dark: ThemeRef::night_city(),
             theme_light: ThemeRef::light(),
             accent_slot: 6,
+            icon_theme: IconTheme::Tinted,
             clipboard_enabled: false,
             clipboard_max_items: 250,
             clipboard_retention_days: 90,
@@ -1362,7 +1418,30 @@ mod prefs_tests {
         );
         assert!(loaded.caffeinate_keep_display_awake);
         assert!(loaded.caffeinate_shortcut.is_empty());
+        assert_eq!(loaded.icon_theme, IconTheme::Colourful);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_theme_round_trips_and_parses_aliases() {
+        assert_eq!(IconTheme::from_id("colourful"), Some(IconTheme::Colourful));
+        assert_eq!(IconTheme::from_id("colorful"), Some(IconTheme::Colourful));
+        assert_eq!(IconTheme::from_id("tinted"), Some(IconTheme::Tinted));
+        assert_eq!(IconTheme::from_id("accent"), Some(IconTheme::Accent));
+        assert_eq!(IconTheme::from_id("mono"), Some(IconTheme::Mono));
+        assert_eq!(IconTheme::from_id("monochrome"), Some(IconTheme::Mono));
+        assert_eq!(IconTheme::from_id("unknown"), None);
+
+        let dir = temp_dir("icon-theme-rt");
+        for variant in IconTheme::ALL {
+            let prefs = UserPrefs {
+                icon_theme: variant,
+                ..UserPrefs::default()
+            };
+            save_prefs(&dir, &prefs).unwrap();
+            assert_eq!(load_prefs(&dir).icon_theme, variant);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use launch_core::theme_file::{
     DerivedPalette, GhosttyTheme, GhosttyThemeSpec, Rgb, parse_ghostty_config_theme,
 };
-use launch_core::{ThemeRef, ThemeSource, UserPrefs};
+use launch_core::{IconTheme, ThemeRef, ThemeSource, UserPrefs};
 use rune::color::srgb_decode;
 use rune::{Color, Family};
 
@@ -40,6 +40,9 @@ pub struct Palette {
     pub success: Color,
     pub warning: Color,
     pub tiles: [Color; 6],
+    pub tile_fg: [Color; 6],
+    pub raw_tiles: [Color; 6],
+    pub icon_theme: IconTheme,
 }
 
 pub fn rgb_to_color(rgb: Rgb) -> Color {
@@ -70,12 +73,62 @@ impl Palette {
             success: rgb_to_color(d.success),
             warning: rgb_to_color(d.warning),
             tiles: d.tiles.map(rgb_to_color),
+            tile_fg: d.tile_fg.map(rgb_to_color),
+            raw_tiles: d.raw_tiles.map(rgb_to_color),
+            icon_theme: d.icon_theme,
         }
     }
 
     #[allow(dead_code)]
     pub fn tile(&self, idx: usize) -> Color {
         self.tiles[idx % self.tiles.len()]
+    }
+
+    /// Background and foreground colour pair for a list/sidebar/command icon tile.
+    pub fn tile_pair(&self, idx: usize) -> (Color, Color) {
+        let i = idx % self.tiles.len();
+        (self.tiles[i], self.tile_fg[i])
+    }
+
+    /// Background and foreground colour pair tuned for the pure-black Notch panel.
+    pub fn notch_tile_pair(&self, idx: usize) -> (Color, Color) {
+        let i = idx % self.raw_tiles.len();
+        match self.icon_theme {
+            IconTheme::Colourful => (
+                self.raw_tiles[i],
+                Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            ),
+            IconTheme::Tinted => {
+                let raw = self.raw_tiles[i];
+                (Color { a: 0.22, ..raw }, raw)
+            }
+            IconTheme::Accent => (
+                Color {
+                    a: 0.22,
+                    ..self.accent
+                },
+                self.accent,
+            ),
+            IconTheme::Mono => (
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.14,
+                },
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.90,
+                },
+            ),
+        }
     }
 }
 
@@ -189,6 +242,7 @@ struct ThemeCacheKey {
     theme_dark: ThemeRef,
     theme_light: ThemeRef,
     accent_slot: u8,
+    icon_theme: IconTheme,
     data_dir: PathBuf,
 }
 
@@ -201,6 +255,7 @@ impl ThemeCacheKey {
             theme_dark: prefs.theme_dark.clone(),
             theme_light: prefs.theme_light.clone(),
             accent_slot: prefs.accent_slot.clamp(1, 6),
+            icon_theme: prefs.icon_theme,
             data_dir: data_dir.to_path_buf(),
         }
     }
@@ -322,7 +377,8 @@ impl ThemeCache {
         let (requested_name, config_mtime) = resolve_requested_theme(prefs, &paths, system_dark);
         let (theme, resolved_name, source_path, source_mtime) =
             load_theme_by_name(&paths, &requested_name);
-        let palette = Palette::from_derived(theme.derive(prefs.accent_slot));
+        let palette =
+            Palette::from_derived(theme.derive_with_icons(prefs.accent_slot, prefs.icon_theme));
 
         self.cached_key = Some((ThemeCacheKey::from_prefs(prefs, data_dir), system_dark));
         self.cached_palette = Some(palette);
@@ -348,8 +404,13 @@ pub fn ghostty_detected_theme(system_dark: bool) -> Option<String> {
 
 #[allow(dead_code)]
 pub fn bundled_palette(name: &str, accent_slot: u8) -> Palette {
+    bundled_palette_with_icons(name, accent_slot, IconTheme::Colourful)
+}
+
+#[allow(dead_code)]
+pub fn bundled_palette_with_icons(name: &str, accent_slot: u8, icon_theme: IconTheme) -> Palette {
     let (_, conf) = match_bundled(name).unwrap_or((ThemeRef::TOKYO_NIGHT, TOKYO_NIGHT_CONF));
-    Palette::from_derived(GhosttyTheme::parse(conf).derive(accent_slot))
+    Palette::from_derived(GhosttyTheme::parse(conf).derive_with_icons(accent_slot, icon_theme))
 }
 
 fn ghostty_config_dir() -> Option<PathBuf> {

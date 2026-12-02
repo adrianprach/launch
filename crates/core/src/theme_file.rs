@@ -132,6 +132,9 @@ pub struct DerivedPalette {
     pub success: Rgb,
     pub warning: Rgb,
     pub tiles: [Rgb; 6],
+    pub tile_fg: [Rgb; 6],
+    pub raw_tiles: [Rgb; 6],
+    pub icon_theme: crate::IconTheme,
 }
 
 impl GhosttyTheme {
@@ -240,10 +243,53 @@ impl GhosttyTheme {
     }
 
     pub fn derive(&self, accent_slot: u8) -> DerivedPalette {
+        self.derive_with_icons(accent_slot, crate::IconTheme::Colourful)
+    }
+
+    pub fn derive_with_icons(
+        &self,
+        accent_slot: u8,
+        icon_theme: crate::IconTheme,
+    ) -> DerivedPalette {
         let bg = self.background;
         let fg = self.foreground;
         let dark = bg.relative_luminance() < 0.5;
         let slot = usize::from(accent_slot.clamp(1, 6));
+        let accent = self.palette[slot];
+        let badge_bg = Rgb::mix(fg, bg, 0.11);
+        let raw_tiles = [
+            self.palette[4],
+            self.palette[2],
+            self.palette[5],
+            self.palette[1],
+            self.palette[3],
+            self.palette[6],
+        ];
+        let tile_bg_t = if dark { 0.20 } else { 0.14 };
+        let accent_bg_t = if dark { 0.22 } else { 0.15 };
+
+        let (tiles, tile_fg) = match icon_theme {
+            crate::IconTheme::Colourful => (raw_tiles, [bg; 6]),
+            crate::IconTheme::Tinted => {
+                let mut bgs = [bg; 6];
+                let mut fgs = [fg; 6];
+                for i in 0..6 {
+                    let tile_bg = Rgb::mix(raw_tiles[i], bg, tile_bg_t);
+                    bgs[i] = tile_bg;
+                    fgs[i] = tinted_fg_for_tile(raw_tiles[i], tile_bg, fg, 0.92);
+                }
+                (bgs, fgs)
+            }
+            crate::IconTheme::Accent => {
+                let tile_bg = Rgb::mix(accent, bg, accent_bg_t);
+                let tile_fg_c = tinted_fg_for_tile(accent, tile_bg, fg, 0.95);
+                ([tile_bg; 6], [tile_fg_c; 6])
+            }
+            crate::IconTheme::Mono => {
+                let tile_fg_c = Rgb::mix_with_contrast(fg, badge_bg, 0.85, 4.5);
+                ([badge_bg; 6], [tile_fg_c; 6])
+            }
+        };
 
         DerivedPalette {
             dark,
@@ -253,24 +299,35 @@ impl GhosttyTheme {
             hover: Rgb::derive_hover(self.selection_background, fg, bg),
             separator: Rgb::mix(fg, bg, 0.08),
             border: Rgb::mix(fg, bg, 0.14),
-            badge_bg: Rgb::mix(fg, bg, 0.11),
+            badge_bg,
             text_muted: Rgb::mix_with_contrast(fg, bg, 0.62, 4.5),
             text_faint: Rgb::mix_with_contrast(fg, bg, 0.48, 3.5),
-            accent: self.palette[slot],
+            accent,
             accent_text: bg,
             danger: self.palette[1],
             success: self.palette[2],
             warning: self.palette[3],
-            tiles: [
-                self.palette[4],
-                self.palette[2],
-                self.palette[5],
-                self.palette[1],
-                self.palette[3],
-                self.palette[6],
-            ],
+            tiles,
+            tile_fg,
+            raw_tiles,
+            icon_theme,
         }
     }
+}
+
+fn tinted_fg_for_tile(hue: Rgb, tile_bg: Rgb, ink: Rgb, start_t: f32) -> Rgb {
+    let cand = Rgb::mix_with_contrast(hue, tile_bg, start_t, 4.5);
+    if Rgb::contrast_ratio(cand, tile_bg) >= 4.5 {
+        return cand;
+    }
+    for step in (1..=20).rev() {
+        let u = step as f32 * 0.05;
+        let tinted_ink = Rgb::mix(hue, ink, u);
+        if Rgb::contrast_ratio(tinted_ink, tile_bg) >= 4.5 {
+            return tinted_ink;
+        }
+    }
+    ink
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,5 +645,38 @@ theme =
                 dark: "Tokyo Night".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn icon_theme_variants_meet_contrast_on_dark_and_light_themes() {
+        let dark_theme = GhosttyTheme::tokyo_night_defaults();
+        let light_theme = GhosttyTheme::parse(
+            "background = #fafafa\nforeground = #1f2328\n\
+             palette = 1=#cf222e\npalette = 2=#1a7f37\n\
+             palette = 3=#d79921\npalette = 4=#0969da\n\
+             palette = 5=#8250df\npalette = 6=#1b7c83\n",
+        );
+
+        for theme in [&dark_theme, &light_theme] {
+            let colourful = theme.derive_with_icons(4, crate::IconTheme::Colourful);
+            assert_eq!(colourful.tiles, colourful.raw_tiles);
+            assert_eq!(colourful.tile_fg, [theme.background; 6]);
+
+            for icon_theme in [
+                crate::IconTheme::Tinted,
+                crate::IconTheme::Accent,
+                crate::IconTheme::Mono,
+            ] {
+                let d = theme.derive_with_icons(4, icon_theme);
+                assert_eq!(d.icon_theme, icon_theme);
+                for i in 0..6 {
+                    let ratio = Rgb::contrast_ratio(d.tile_fg[i], d.tiles[i]);
+                    assert!(
+                        ratio >= 4.5,
+                        "expected contrast >= 4.5 for {icon_theme:?} slot {i}, got {ratio}"
+                    );
+                }
+            }
+        }
     }
 }

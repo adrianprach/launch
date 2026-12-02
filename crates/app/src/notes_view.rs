@@ -773,6 +773,39 @@ fn handle_action_key(s: &mut NotesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+fn execute_picked_action(s: &mut NotesState, tx: &mut Tx) {
+    let (_, actions) = filtered_actions(s);
+    if let Some(item) = actions.get(s.action_panel.picked.min(actions.len().saturating_sub(1))) {
+        execute_action(s, item.id, tx);
+    }
+}
+
+/// Window-level keyboard fallback so Esc and notes shortcuts work even when focus is on a
+/// button/trigger rather than a text field.
+fn handle_notes_window_key(s: &mut NotesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.switcher_open {
+        if handle_switcher_key(s, ev, tx) {
+            return true;
+        }
+        if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            s.open_switcher_pick(tx);
+            return true;
+        }
+        return false;
+    }
+    if s.action_panel.open {
+        if handle_action_key(s, ev, tx) {
+            return true;
+        }
+        if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            execute_picked_action(s, tx);
+            return true;
+        }
+        return false;
+    }
+    handle_editor_key(s, ev, tx)
+}
+
 // ----- view ---------------------------------------------------------------------------------
 
 pub fn notes_view(s: &NotesState, cx: &mut Cx<NotesState>) -> El {
@@ -1340,14 +1373,7 @@ fn render_action_panel(s: &NotesState, p: &Palette) -> El {
         .on_edit(|s: &mut NotesState| &mut s.action_panel.query)
         .on_input_change(|s: &mut NotesState, _| s.action_panel.picked = 0)
         .on_input_key(handle_action_key)
-        .on_submit(|s: &mut NotesState, tx| {
-            let (_, actions) = filtered_actions(s);
-            if let Some(item) =
-                actions.get(s.action_panel.picked.min(actions.len().saturating_sub(1)))
-            {
-                execute_action(s, item.id, tx);
-            }
-        });
+        .on_submit(|s: &mut NotesState, tx| execute_picked_action(s, tx));
 
     popover_shell("notes-action-panel", p)
         .label("Actions")
@@ -1552,6 +1578,7 @@ pub(crate) fn handle_notes_search_key(s: &mut crate::Launcher, ev: &KeyEvent, tx
             s.notes_search.query.clear();
             s.notes_search.picked = 0;
             s.recompute_notes_filter();
+            s.refocus_active_input(Some(tx));
         }
         return true;
     }
@@ -1668,13 +1695,16 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
                         s.open_picked_note(tx);
                     }
                 })
-                .child(crate::icons::render_tile_glyph(
-                    Glyph::TextLines,
-                    (22.0 * scale).round(),
-                    6.0,
-                    p.tile(NOTES_TILE),
-                    p.accent_text,
-                ))
+                .child({
+                    let (tile_bg, tile_fg) = p.tile_pair(NOTES_TILE);
+                    crate::icons::render_tile_glyph(
+                        Glyph::TextLines,
+                        (22.0 * scale).round(),
+                        6.0,
+                        tile_bg,
+                        tile_fg,
+                    )
+                })
                 .child(
                     col()
                         .grow(1.0)
@@ -1855,6 +1885,7 @@ fn render_note_preview(s: &crate::Launcher, now: i64, scale: f32, p: &Palette) -
 /// The notes `App`: windowless until first shown, kept alive while hidden.
 pub(crate) fn build_notes_app() -> App<NotesState> {
     let spec = AppSpec::<NotesState> {
+        on_key: Some(handle_notes_window_key),
         poll: Some(|s, _, tx| s.poll_autosave(tx)),
         scenes: &[
             ("notes", |s| {
@@ -2272,5 +2303,88 @@ mod tests {
         let body = "text\n```\nopen";
         let (_, _, fills) = markdown_decorations(body, 14.0, &p);
         assert_eq!(fills.len(), 1);
+    }
+
+    #[test]
+    fn notes_window_key_escapes_popovers_when_unfocused() {
+        let mut store = NoteStore::in_memory(vec![]);
+        store.create("First\nBody".to_owned(), SCENE_NOW_SECS);
+        let mut rt = runtime_with(store);
+        rt.on_key = Some(handle_notes_window_key);
+        let mut t = 0.016;
+
+        // 1. Unfocused editor: first Esc cancels confirm_delete, second Esc invokes hide_notes.
+        rt.pointer_down(2.0, 2.0);
+        t += 0.016;
+        rt.frame(t);
+        rt.pointer_up(2.0, 2.0);
+        t += 0.016;
+        rt.frame(t);
+        rt.update(|s, _| {
+            s.editor.focused = false;
+            s.confirm_delete = true;
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.presented_focus_key(), None);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.confirm_delete);
+        assert_eq!(rt.shell_request, None);
+
+        rt.update(|s, tx| {
+            s.editor.focused = false;
+            assert!(handle_notes_window_key(
+                s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.confirm_delete);
+
+        // 2. Window key dismisses open switcher & action panel popovers even without input focus
+        //    and refocuses the editor.
+        rt.update(|s, tx| {
+            s.editor.focused = false;
+            s.switcher_open = true;
+            assert!(handle_notes_window_key(
+                s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.switcher_open);
+        assert!(rt.state.editor.focused);
+
+        rt.update(|s, tx| {
+            s.editor.focused = false;
+            s.action_panel.open = true;
+            assert!(handle_notes_window_key(
+                s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.action_panel.open);
+        assert!(rt.state.editor.focused);
     }
 }

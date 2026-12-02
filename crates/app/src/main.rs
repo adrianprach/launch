@@ -8,6 +8,7 @@ mod notch_host;
 mod notes_view;
 mod platform_dialogs;
 mod quicklinks_view;
+mod raycast_import;
 mod settings;
 mod shortcut_ui;
 mod snippets_view;
@@ -34,7 +35,7 @@ use launch_core::{
     ItemId, ItemKind, NavStyle, RecentsStore, SearchItem, ThemeRef, UserPrefs, WindowMode,
     WindowPosition, default_app_search_paths, load_prefs, load_recents, save_prefs, save_recents,
 };
-use launch_quicklinks::QuicklinkStore;
+use launch_quicklinks::{OpenTarget, QuicklinkStore, resolve_target};
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
@@ -46,10 +47,10 @@ use nucleo_matcher::{Config, Matcher};
 use rune::tok;
 use rune::{
     Align, AnyWindowSpec, App, AppHandle, AppSpec, ClipboardContent, ClipboardImage, Color, Cx,
-    DisplayTarget, El, GpuMemoryPolicy, GrowthSpec, Image, ImageCache, Key, KeyEvent, Latest,
-    OverlayPlacement, RunOptions, ScreenEdge, ScrollSpec, Shortcut, SurfaceFit, TextEdit,
-    TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowOptions, WindowSpec,
-    col, el, row, spacer, text, text_input,
+    DisplayTarget, DragItem, DragOutcome, El, GpuMemoryPolicy, GrowthSpec, Image, ImageCache, Key,
+    KeyEvent, Latest, OverlayPlacement, RunOptions, ScreenEdge, ScrollSpec, Shortcut, SurfaceFit,
+    TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowOptions,
+    WindowSpec, col, el, row, spacer, text, text_input,
 };
 
 use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
@@ -169,6 +170,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Palette,
         tile_idx: 5,
     },
+    BuiltinCommandMeta {
+        id: "builtin:import-raycast",
+        title: "Import from Raycast",
+        subtitle: "Import snippets, quicklinks, notes & hotkeys",
+        glyph: icons::Glyph::Download,
+        tile_idx: 1,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,6 +275,8 @@ pub struct Launcher {
     seen_clipboard_revision: u64,
     pub(crate) clipboard_filter: ClipboardFilter,
     pub(crate) clipboard_filter_open: bool,
+    /// In-app Quick Look: the clipboard item fills the whole panel (⌘L).
+    pub(crate) clip_zoom: bool,
     pub(crate) clipboard_filtered: Vec<usize>,
     pub(crate) clipboard_filter_version: u64,
     pub(crate) clipboard_picked: usize,
@@ -301,6 +311,10 @@ pub struct Launcher {
     /// Web search rows above (`!bang`) and below (fallback) the filtered items.
     pub(crate) web_top: Vec<SearchItem>,
     pub(crate) web_bottom: Vec<SearchItem>,
+    /// True while a native OS drag-out session (e.g. clipboard image/file drag) is active.
+    pub(crate) dragging_out: bool,
+    /// Deferred focus-loss hide requested while `dragging_out` was active.
+    pub(crate) close_after_drag: bool,
 }
 
 fn builtin_command_items(
@@ -475,6 +489,18 @@ fn builtin_command_items(
                 ],
                 Action::CycleTheme,
                 "T",
+            ),
+            "builtin:import-raycast" => (
+                vec![
+                    "import".to_owned(),
+                    "raycast".to_owned(),
+                    "rayconfig".to_owned(),
+                    "snippets".to_owned(),
+                    "quicklinks".to_owned(),
+                    "migrate".to_owned(),
+                ],
+                Action::ImportFromRaycast,
+                "I",
             ),
             _ => continue,
         };
@@ -686,6 +712,7 @@ impl Launcher {
             seen_clipboard_revision: seen_clip_rev,
             clipboard_filter: ClipboardFilter::All,
             clipboard_filter_open: false,
+            clip_zoom: false,
             clipboard_filtered: initial_clip_indices,
             clipboard_filter_version: 1,
             clipboard_picked: 0,
@@ -718,6 +745,8 @@ impl Launcher {
             notch: notch_host::NotchLink::default(),
             web_top: Vec::new(),
             web_bottom: Vec::new(),
+            dragging_out: false,
+            close_after_drag: false,
         }
     }
 
@@ -750,7 +779,7 @@ impl Launcher {
         }
     }
 
-    fn refocus_active_input(&mut self, tx: Option<&mut Tx>) {
+    pub(crate) fn refocus_active_input(&mut self, tx: Option<&mut Tx>) {
         self.clear_all_field_focus();
         if self.action_panel.open {
             self.action_panel.query.focused = true;
@@ -824,6 +853,7 @@ impl Launcher {
         let should_reset =
             should_pop_to_root(self.prefs.pop_to_root_secs, self.last_hidden_at, now);
         self.last_hidden_at = None;
+        self.clip_zoom = false;
         if should_reset {
             self.action_panel.close();
             self.clipboard_filter_open = false;
@@ -1056,6 +1086,14 @@ impl Launcher {
                 self.settings.open();
                 self.settings.focus();
             }
+            "builtin:import-raycast" => {
+                self.settings.update(|st, _| {
+                    st.ui.section = settings::SettingsSection::Advanced;
+                    st.ui.open_dropdown = None;
+                });
+                self.settings.open();
+                self.settings.focus();
+            }
             "builtin:search-quicklinks" | "builtin:create-quicklink" => {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
@@ -1131,6 +1169,7 @@ impl Launcher {
     pub(crate) fn enter_clipboard_mode(&mut self, tx: Option<&mut Tx>) {
         self.mode = LauncherMode::Clipboard;
         self.action_panel.close();
+        self.clip_zoom = false;
         self.clipboard_filter_open = false;
         self.snippet_filter_open = false;
         self.clear_all_field_focus();
@@ -1148,6 +1187,7 @@ impl Launcher {
     pub(crate) fn exit_clipboard_mode(&mut self, tx: Option<&mut Tx>) {
         self.mode = LauncherMode::Root;
         self.action_panel.close();
+        self.clip_zoom = false;
         self.clipboard_filter_open = false;
         self.snippet_filter_open = false;
         self.clear_all_field_focus();
@@ -1597,6 +1637,13 @@ impl Launcher {
         self.sync_keyword_expander();
     }
 
+    pub(crate) fn sync_snippets_from_settings(&mut self) {
+        self.snippet_revision.fetch_add(1, Ordering::AcqRel);
+        self.on_snippets_changed();
+        self.recompute_snippet_filter();
+        self.recompute_filter_sync();
+    }
+
     pub(crate) fn sync_keyword_expander(&mut self) {
         if rune::is_headless() || cfg!(test) {
             return;
@@ -1871,6 +1918,191 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn on_clip_drag_start(&mut self) {
+        self.dragging_out = true;
+        self.close_after_drag = false;
+    }
+
+    pub(crate) fn on_clip_drag_end(&mut self, outcome: DragOutcome, tx: &mut Tx) {
+        self.dragging_out = false;
+        let should_close = self.close_after_drag || outcome != DragOutcome::Cancelled;
+        self.close_after_drag = false;
+        if should_close {
+            self.last_hidden_at = Some(Instant::now());
+            tx.close_window();
+        }
+    }
+
+    pub(crate) fn clipboard_drag_item(&self, item_id: &str) -> Option<DragItem> {
+        let (item, abs_path) = {
+            let store = self
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let item = store.items().iter().find(|i| i.id == item_id)?.clone();
+            let path = if item.kind == ClipboardKind::Image {
+                store.resolve_image_path(&item)
+            } else {
+                None
+            };
+            (item, path)
+        };
+
+        match item.kind {
+            ClipboardKind::Image => {
+                let abs_path = abs_path?;
+                if !abs_path.is_file() {
+                    return None;
+                }
+                let mut drag = DragItem::new().file(&abs_path);
+                if std::fs::metadata(&abs_path).is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
+                    && let Ok(bytes) = std::fs::read(&abs_path)
+                {
+                    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        drag = drag.png(bytes);
+                    } else if let Some(ext) = abs_path.extension().and_then(|e| e.to_str()) {
+                        match ext.to_ascii_lowercase().as_str() {
+                            "jpg" | "jpeg" => drag = drag.data("image/jpeg", bytes),
+                            "tif" | "tiff" => drag = drag.data("image/tiff", bytes),
+                            "webp" => drag = drag.data("image/webp", bytes),
+                            "gif" => drag = drag.data("image/gif", bytes),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(drag)
+            }
+            ClipboardKind::File => {
+                let paths: Vec<PathBuf> = item
+                    .file_paths()
+                    .into_iter()
+                    .filter(|p| p.exists())
+                    .collect();
+                if paths.is_empty() {
+                    return None;
+                }
+                let mut drag = DragItem::new();
+                for path in paths {
+                    drag = drag.file(path);
+                }
+                Some(drag)
+            }
+            ClipboardKind::Text | ClipboardKind::Link => {
+                (!item.content.is_empty()).then(|| DragItem::new().text(&item.content))
+            }
+        }
+    }
+
+    pub(crate) fn preview_selected_clipboard(&mut self, tx: &mut Tx) -> bool {
+        let Some(item) = self.selected_clipboard_item() else {
+            return false;
+        };
+        let result = match item.kind {
+            ClipboardKind::Image => {
+                let abs_path = {
+                    let store = self
+                        .clipboard_store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    store.resolve_image_path(&item)
+                };
+                let Some(path) = abs_path.filter(|p| p.is_file()) else {
+                    return false;
+                };
+                let target = OpenTarget::File(path);
+                url_open::open(&target, Some(MACOS_PREVIEW_BUNDLE_ID))
+                    .or_else(|_| url_open::open(&target, None))
+            }
+            ClipboardKind::File => {
+                let Some(first_path) = item.file_paths().into_iter().find(|p| p.exists()) else {
+                    return false;
+                };
+                let target = OpenTarget::File(first_path.clone());
+                if is_macos_preview_extension(&first_path) {
+                    url_open::open(&target, Some(MACOS_PREVIEW_BUNDLE_ID))
+                        .or_else(|_| url_open::open(&target, None))
+                } else {
+                    url_open::open(&target, None)
+                }
+            }
+            ClipboardKind::Link => {
+                let target = resolve_target(&item.content)
+                    .unwrap_or_else(|| OpenTarget::Url(item.content.clone()));
+                url_open::open(&target, None)
+            }
+            ClipboardKind::Text => {
+                let sanitized: String = item
+                    .id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect();
+                let stem = if sanitized.is_empty() {
+                    "entry"
+                } else {
+                    sanitized.as_str()
+                };
+                let preview_dir = self.data_dir.join("preview");
+                let path = preview_dir.join(format!("clip-{stem}.txt"));
+                if !cfg!(test) && !rune::is_headless() {
+                    if std::fs::create_dir_all(&preview_dir).is_err() {
+                        return false;
+                    }
+                    if std::fs::write(&path, item.content.as_bytes()).is_err() {
+                        return false;
+                    }
+                }
+                url_open::open(&OpenTarget::File(path), None)
+            }
+        };
+        if result.is_ok() {
+            self.action_panel.close();
+            self.clip_zoom = false;
+            self.last_hidden_at = Some(Instant::now());
+            tx.close_window();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// ⌘L: shows the selected clipboard item across the whole panel, or goes back to the list.
+    pub(crate) fn toggle_clip_zoom(&mut self, tx: &mut Tx) -> bool {
+        if self.clip_zoom {
+            self.clip_zoom = false;
+        } else if self.selected_clipboard_item().is_some() {
+            self.clip_zoom = true;
+            self.action_panel.close();
+            self.clipboard_filter_open = false;
+        } else {
+            return false;
+        }
+        self.refocus_active_input(Some(tx));
+        true
+    }
+
+    /// The image the Quick Look view draws: an image entry, or the first file of a file entry
+    /// when it is a raster image Rune can decode.
+    pub(crate) fn clip_zoom_image_for(&self, item: &ClipboardItem) -> Option<Image> {
+        match item.kind {
+            ClipboardKind::Image => self.clip_image_for(item),
+            ClipboardKind::File => {
+                let path = item
+                    .file_paths()
+                    .into_iter()
+                    .find(|p| is_decodable_image_extension(p) && p.is_file())?;
+                let cache = self.icon_cache.as_ref()?;
+                Some(self.clip_image_lru.borrow_mut().get_or_load(path, |p| {
+                    let img = cache.file(p, 720.0, 2.0);
+                    if cfg!(test) || rune::is_headless() {
+                        let _ = img.wait();
+                    }
+                    img
+                }))
+            }
+            ClipboardKind::Text | ClipboardKind::Link => None,
+        }
+    }
+
     pub(crate) fn clip_image_for(&self, item: &ClipboardItem) -> Option<Image> {
         let abs_path = {
             let store = self
@@ -1882,7 +2114,7 @@ impl Launcher {
         let cache = self.icon_cache.as_ref()?;
         Some(self.clip_image_lru.borrow_mut().get_or_load(abs_path, |p| {
             let img = cache.file(p, 260.0, 2.0);
-            if rune::is_headless() {
+            if cfg!(test) || rune::is_headless() {
                 let _ = img.wait();
             }
             img
@@ -2119,6 +2351,61 @@ impl Launcher {
     }
 }
 
+pub(crate) const MACOS_PREVIEW_BUNDLE_ID: &str = "com.apple.Preview";
+
+/// Raster formats Rune's image decoder handles (what Quick Look can draw for a file).
+fn is_decodable_image_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "tif" | "tiff"
+        )
+    })
+}
+
+fn is_macos_preview_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "heic"
+            | "heif"
+            | "tiff"
+            | "tif"
+            | "bmp"
+            | "pdf"
+            | "psd"
+            | "icns"
+            | "ico"
+            | "svg"
+    )
+}
+
+pub(crate) fn clipboard_preview_action_label(item: &ClipboardItem) -> &'static str {
+    match item.kind {
+        ClipboardKind::Image => "Open in Preview",
+        ClipboardKind::File => {
+            if item
+                .file_paths()
+                .first()
+                .is_some_and(|p| is_macos_preview_extension(p))
+            {
+                "Open in Preview"
+            } else {
+                "Open File"
+            }
+        }
+        ClipboardKind::Link => "Open Link",
+        ClipboardKind::Text => "Open Full Text",
+    }
+}
+
 fn scene_fixed_now() -> ZonedDateTime {
     jiff::civil::date(2026, 11, 27)
         .at(14, 30, 0, 0)
@@ -2310,6 +2597,7 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
 
 fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.action_panel.close();
+    s.clip_zoom = false;
     s.ql.prompt = None;
     s.ql.editor = None;
     s.clipboard_filter_open = false;
@@ -2391,6 +2679,15 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         }
         Some(Action::OpenSettings) => {
             s.record_recent(&item.id.0);
+            s.settings.open();
+            s.settings.focus();
+        }
+        Some(Action::ImportFromRaycast) => {
+            s.record_recent(&item.id.0);
+            s.settings.update(|st, _| {
+                st.ui.section = settings::SettingsSection::Advanced;
+                st.ui.open_dropdown = None;
+            });
             s.settings.open();
             s.settings.focus();
         }
@@ -2620,6 +2917,14 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
         s.toggle_pin_selected_clipboard();
         return true;
     }
+    if is_cmd_char(ev, 'y') {
+        s.preview_selected_clipboard(tx);
+        return true;
+    }
+    if is_cmd_char(ev, 'l') {
+        s.toggle_clip_zoom(tx);
+        return true;
+    }
     if (ev.key == Key::Backspace || ev.key == Key::Delete) && ev.mods.cmd {
         s.delete_selected_clipboard();
         return true;
@@ -2642,11 +2947,16 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
         return true;
     }
     if ev.key == Key::Escape {
-        if s.clipboard_filter_open {
+        if s.clip_zoom {
+            s.clip_zoom = false;
+            s.refocus_active_input(Some(tx));
+        } else if s.clipboard_filter_open {
             s.clipboard_filter_open = false;
+            s.refocus_active_input(Some(tx));
         } else if !s.clipboard_query.text.is_empty() {
             s.clipboard_query.clear();
             s.recompute_clipboard_filter();
+            s.refocus_active_input(Some(tx));
         } else {
             s.exit_clipboard_mode(Some(tx));
         }
@@ -2718,9 +3028,11 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
     if ev.key == Key::Escape {
         if s.snippet_filter_open {
             s.snippet_filter_open = false;
+            s.refocus_active_input(Some(tx));
         } else if !s.snippet_query.text.is_empty() {
             s.snippet_query.clear();
             s.recompute_snippet_filter();
+            s.refocus_active_input(Some(tx));
         } else {
             s.exit_snippets_mode(Some(tx));
         }
@@ -2892,6 +3204,8 @@ enum PanelActionId {
     ClipCopy,
     ClipPaste,
     ClipTogglePin,
+    ClipPreview,
+    ClipQuickLook,
     ClipOpenUrl(String),
     ClipRevealInFinder(PathBuf),
     ClipDelete,
@@ -2944,6 +3258,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::CreateSnippet) => "New Snippet",
         Some(Action::RunSnippet(_)) => "Copy Snippet",
         Some(Action::OpenSettings) => "Open Settings",
+        Some(Action::ImportFromRaycast) => "Import",
         Some(Action::OpenNotes) => "Open Notes",
         Some(Action::CreateNote) => "New Note",
         Some(Action::SearchNotes) => "Search Notes",
@@ -3225,6 +3540,20 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                     keycaps: &["⌘", "P"],
                     destructive: false,
                 });
+                actions.push(PanelActionItem {
+                    id: PanelActionId::ClipQuickLook,
+                    group: 1,
+                    label: "Quick Look".to_owned(),
+                    keycaps: &["⌘", "L"],
+                    destructive: false,
+                });
+                actions.push(PanelActionItem {
+                    id: PanelActionId::ClipPreview,
+                    group: 1,
+                    label: clipboard_preview_action_label(&item).to_owned(),
+                    keycaps: &["⌘", "Y"],
+                    destructive: false,
+                });
                 if item.kind == ClipboardKind::Link {
                     actions.push(PanelActionItem {
                         id: PanelActionId::ClipOpenUrl(item.content.clone()),
@@ -3416,6 +3745,13 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         }
         PanelActionId::ClipTogglePin => {
             s.toggle_pin_selected_clipboard();
+        }
+        PanelActionId::ClipPreview => {
+            s.preview_selected_clipboard(tx);
+        }
+        PanelActionId::ClipQuickLook => {
+            s.action_panel.close();
+            s.toggle_clip_zoom(tx);
         }
         PanelActionId::ClipOpenUrl(url) => {
             let _ = tx.open_url(&url);
@@ -3727,34 +4063,19 @@ fn item_icon(
             .pixels_fit(img.pixels(), SurfaceFit::Fit);
     }
     if let Some(meta) = BUILTIN_COMMANDS.iter().find(|m| m.id == item.id.0) {
-        return icons::render_tile_glyph(
-            meta.glyph,
-            tile_size,
-            6.0,
-            p.tile(meta.tile_idx),
-            p.accent_text,
-        );
+        let (tile_bg, tile_fg) = p.tile_pair(meta.tile_idx);
+        return icons::render_tile_glyph(meta.glyph, tile_size, 6.0, tile_bg, tile_fg);
     }
     if matches!(item.icon, IconRef::Symbol("caff")) {
-        return icons::render_tile_glyph(
-            icons::Glyph::Cup,
-            tile_size,
-            6.0,
-            p.tile(CAFFEINATE_TILE),
-            p.accent_text,
-        );
+        let (tile_bg, tile_fg) = p.tile_pair(CAFFEINATE_TILE);
+        return icons::render_tile_glyph(icons::Glyph::Cup, tile_size, 6.0, tile_bg, tile_fg);
     }
     if let Some(tile) = quicklinks_view::root_item_tile(item, tile_size, p) {
         return tile;
     }
     if item.kind == ItemKind::Snippet {
-        return icons::render_tile_glyph(
-            icons::Glyph::Code,
-            tile_size,
-            6.0,
-            p.tile(4),
-            p.accent_text,
-        );
+        let (tile_bg, tile_fg) = p.tile_pair(4);
+        return icons::render_tile_glyph(icons::Glyph::Code, tile_size, 6.0, tile_bg, tile_fg);
     }
     let symbol = match item.icon {
         IconRef::Symbol(sym) => {
@@ -3772,15 +4093,16 @@ fn item_icon(
             .to_uppercase()
             .to_string(),
     };
+    let (tile_bg, tile_fg) = p.tile_pair(item_idx);
     el().size(tile_size, tile_size)
         .radius(6.0)
         .clip_rounded(6.0)
-        .fill(p.tile(item_idx))
+        .fill(tile_bg)
         .center()
         .child(
             text(symbol)
                 .font(TextStyle::new(11.5 * scale, 600.0))
-                .color(p.accent_text),
+                .color(tile_fg),
         )
 }
 
@@ -3808,6 +4130,225 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
     root
 }
 
+fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_cmd_char(ev, 'k') {
+        s.toggle_action_panel(tx);
+        return true;
+    }
+    if is_nav_down(ev, s.prefs.nav_style) {
+        move_selection(s, 1, tx);
+        return true;
+    }
+    if is_nav_up(ev, s.prefs.nav_style) {
+        move_selection(s, -1, tx);
+        return true;
+    }
+    if quicklinks_view::handle_root_quicklink_key(s, ev, tx) {
+        return true;
+    }
+    if is_cmd_shift_char(ev, 't') {
+        s.cycle_theme(tx);
+        return true;
+    }
+    if is_cmd_shift_char(ev, 'v') {
+        s.enter_clipboard_mode(Some(tx));
+        return true;
+    }
+    if is_cmd_shift_char(ev, 's') {
+        s.enter_snippets_mode(Some(tx));
+        return true;
+    }
+    if ev.key == Key::Enter
+        && ev.mods.cmd
+        && !ev.mods.shift
+        && let Some(Action::OpenPath(path)) = s
+            .picked_app_item()
+            .and_then(|it| it.actions.first())
+            .cloned()
+    {
+        let _ = tx.reveal_path(&path);
+        reset_and_close(s, tx);
+        return true;
+    }
+    if ev.key == Key::Enter && ev.mods.shift {
+        if s.answer.is_some() && s.picked == 0 {
+            return copy_answer(s, tx, true);
+        }
+        if s.picked_app_item()
+            .is_some_and(|it| matches!(it.actions.first(), Some(Action::RunSnippet(_))))
+        {
+            execute_picked(s, tx, true);
+            return true;
+        }
+    }
+    if is_cmd_shift_char(ev, 'c') {
+        if s.answer.is_some() {
+            return copy_answer(s, tx, true);
+        }
+        if let Some(Action::OpenPath(path)) = s
+            .picked_app_item()
+            .and_then(|it| it.actions.first())
+            .cloned()
+        {
+            tx.copy(path.display().to_string());
+            reset_and_close(s, tx);
+            return true;
+        }
+    }
+    if ev.is_command('c')
+        && !ev.mods.shift
+        && s.query.selected().is_empty()
+        && s.answer.is_some()
+        && s.picked == 0
+    {
+        return copy_answer(s, tx, false);
+    }
+    if ev.key == Key::Escape {
+        s.action_panel.close();
+        s.last_hidden_at = Some(Instant::now());
+        tx.close_window();
+        return true;
+    }
+    if ev.is_command(',') {
+        s.settings.open();
+        s.settings.focus();
+        return true;
+    }
+    false
+}
+
+impl Launcher {
+    /// Window-level keyboard fallback so `Esc`, action-panel shortcuts, and view navigation work
+    /// even when focus has moved away from a `text_input` (e.g. after clicking a button or pane).
+    pub(crate) fn handle_window_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.action_panel.open {
+            if is_nav_down(ev, self.prefs.nav_style) {
+                move_action_panel_selection(self, 1);
+                return true;
+            }
+            if is_nav_up(ev, self.prefs.nav_style) {
+                move_action_panel_selection(self, -1);
+                return true;
+            }
+            if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                execute_picked_panel_action(self, tx);
+                return true;
+            }
+            if ev.key == Key::Escape || is_cmd_char(ev, 'k') {
+                self.close_action_panel(Some(tx));
+                return true;
+            }
+            return false;
+        }
+
+        if self.mode == LauncherMode::Clipboard
+            && self.clipboard_filter_open
+            && ev.key == Key::Escape
+        {
+            self.clipboard_filter_open = false;
+            self.refocus_active_input(Some(tx));
+            return true;
+        }
+        if self.mode == LauncherMode::Snippets
+            && matches!(self.snippet_subview, SnippetSubview::Browse)
+            && self.snippet_filter_open
+            && ev.key == Key::Escape
+        {
+            self.snippet_filter_open = false;
+            self.refocus_active_input(Some(tx));
+            return true;
+        }
+
+        let plain_enter =
+            ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+
+        match self.mode {
+            LauncherMode::Clipboard => {
+                if handle_clipboard_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    let paste = clipboard_paste_on_enter(self, false);
+                    return copy_or_paste_clipboard_picked(self, tx, paste);
+                }
+                false
+            }
+            LauncherMode::Snippets => match self.snippet_subview {
+                SnippetSubview::Browse => {
+                    if handle_snippet_browse_key(self, ev, tx) {
+                        return true;
+                    }
+                    if plain_enter {
+                        return run_selected_snippet(self, tx, false);
+                    }
+                    false
+                }
+                SnippetSubview::Edit(_) => {
+                    snippets_view::handle_snippet_editor_key(self, None, ev, tx)
+                }
+                SnippetSubview::PromptArgs(_) => {
+                    snippets_view::handle_snippet_arg_key(self, None, ev, tx)
+                }
+            },
+            LauncherMode::Notes => {
+                if notes_view::handle_notes_search_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.open_picked_note(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Quicklinks => {
+                if self.ql.editor.is_some() {
+                    quicklinks_view::handle_editor_key(self, None, ev, tx)
+                } else {
+                    if quicklinks_view::handle_browse_key(self, ev, tx) {
+                        return true;
+                    }
+                    if plain_enter {
+                        self.open_picked_browse_quicklink(tx);
+                        return true;
+                    }
+                    false
+                }
+            }
+            LauncherMode::Caffeinate => {
+                if caffeinate_view::handle_caffeinate_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.execute_picked_caffeinate_option(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Root => {
+                if self.ql.prompt.is_some() {
+                    if quicklinks_view::handle_prompt_key(self, None, ev, tx) {
+                        return true;
+                    }
+                    if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                        self.confirm_quicklink_prompt(tx);
+                        return true;
+                    }
+                    false
+                } else {
+                    if handle_root_key(self, ev, tx) {
+                        return true;
+                    }
+                    if plain_enter {
+                        execute_picked(self, tx, false);
+                        return true;
+                    }
+                    false
+                }
+            }
+        }
+    }
+}
+
 fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     let p = *p;
     let scale = s.prefs.text_scale.factor();
@@ -3829,92 +4370,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         s.request_filter();
         s.sync_window_size(tx);
     })
-    .on_input_key(|s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx| {
-        if is_cmd_char(ev, 'k') {
-            s.toggle_action_panel(tx);
-            return true;
-        }
-        if is_nav_down(ev, s.prefs.nav_style) {
-            move_selection(s, 1, tx);
-            return true;
-        }
-        if is_nav_up(ev, s.prefs.nav_style) {
-            move_selection(s, -1, tx);
-            return true;
-        }
-        if quicklinks_view::handle_root_quicklink_key(s, ev, tx) {
-            return true;
-        }
-        if is_cmd_shift_char(ev, 't') {
-            s.cycle_theme(tx);
-            return true;
-        }
-        if is_cmd_shift_char(ev, 'v') {
-            s.enter_clipboard_mode(Some(tx));
-            return true;
-        }
-        if is_cmd_shift_char(ev, 's') {
-            s.enter_snippets_mode(Some(tx));
-            return true;
-        }
-        if ev.key == Key::Enter
-            && ev.mods.cmd
-            && !ev.mods.shift
-            && let Some(Action::OpenPath(path)) = s
-                .picked_app_item()
-                .and_then(|it| it.actions.first())
-                .cloned()
-        {
-            let _ = tx.reveal_path(&path);
-            reset_and_close(s, tx);
-            return true;
-        }
-        if ev.key == Key::Enter && ev.mods.shift {
-            if s.answer.is_some() && s.picked == 0 {
-                return copy_answer(s, tx, true);
-            }
-            if s.picked_app_item()
-                .is_some_and(|it| matches!(it.actions.first(), Some(Action::RunSnippet(_))))
-            {
-                execute_picked(s, tx, true);
-                return true;
-            }
-        }
-        if is_cmd_shift_char(ev, 'c') {
-            if s.answer.is_some() {
-                return copy_answer(s, tx, true);
-            }
-            if let Some(Action::OpenPath(path)) = s
-                .picked_app_item()
-                .and_then(|it| it.actions.first())
-                .cloned()
-            {
-                tx.copy(path.display().to_string());
-                reset_and_close(s, tx);
-                return true;
-            }
-        }
-        if ev.is_command('c')
-            && !ev.mods.shift
-            && s.query.selected().is_empty()
-            && s.answer.is_some()
-            && s.picked == 0
-        {
-            return copy_answer(s, tx, false);
-        }
-        if ev.key == Key::Escape {
-            s.action_panel.close();
-            s.last_hidden_at = Some(Instant::now());
-            tx.close_window();
-            return true;
-        }
-        if ev.is_command(',') {
-            s.settings.open();
-            s.settings.focus();
-            return true;
-        }
-        false
-    })
+    .on_input_key(handle_root_key)
     .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
 
     let prompt = s.ql.prompt.as_ref();
@@ -4367,7 +4823,64 @@ fn load_snippets_scene(s: &mut Launcher, theme: ThemeRef, picked: usize, editing
     }
 }
 
+fn maybe_run_cli_import() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let pos = args.iter().position(|a| a == "--import-rayconfig")?;
+    let files: Vec<PathBuf> = args[pos + 1..]
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .collect();
+    if files.is_empty() {
+        eprintln!(
+            "Usage: launch --import-rayconfig <FILE>... [--password-file <PW_FILE> | --password-stdin]"
+        );
+        return Some(2);
+    }
+
+    let mut password: Option<String> = None;
+    if let Some(pw_pos) = args.iter().position(|a| a == "--password-file") {
+        let Some(pw_path) = args.get(pw_pos + 1).filter(|a| !a.starts_with("--")) else {
+            eprintln!("--password-file requires a file path");
+            return Some(2);
+        };
+        match std::fs::read_to_string(pw_path) {
+            Ok(raw) => {
+                password = Some(raw.trim_end_matches(['\r', '\n']).to_owned());
+            }
+            Err(err) => {
+                eprintln!("Failed reading password file: {err}");
+                return Some(1);
+            }
+        }
+    } else if args.iter().any(|a| a == "--password-stdin") {
+        use std::io::Read as _;
+        let mut raw = String::new();
+        if let Err(err) = std::io::stdin().read_to_string(&mut raw) {
+            eprintln!("Failed reading password from stdin: {err}");
+            return Some(1);
+        }
+        password = Some(raw.trim_end_matches(['\r', '\n']).to_owned());
+    }
+
+    let data_dir = DataDir::resolve();
+    match raycast_import::import_raycast_files_into_data_dir(&files, password.as_deref(), &data_dir)
+    {
+        Ok(report) => {
+            println!("{}", report.summary());
+            Some(0)
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    if let Some(code) = maybe_run_cli_import() {
+        std::process::exit(code);
+    }
     let headless = rune::is_headless();
     let data_dir = DataDir::resolve();
     let clipboard_dir = DataDir::resolve_clipboard();
@@ -4509,6 +5022,7 @@ fn main() {
             .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
 
         let launcher_spec = AppSpec::<Launcher> {
+            on_key: Some(Launcher::handle_window_key),
             setup: Some(Launcher::setup),
             poll: Some(|s, _, tx| {
                 let mut changed = false;
@@ -4653,6 +5167,14 @@ fn main() {
                 }),
                 ("clipboard-light", |s| {
                     load_clipboard_scene(s, ThemeRef::light(), 2);
+                }),
+                ("clipboard-zoom-image", |s| {
+                    load_clipboard_scene(s, ThemeRef::tokyo_night(), 2);
+                    s.clip_zoom = true;
+                }),
+                ("clipboard-zoom-text", |s| {
+                    load_clipboard_scene(s, ThemeRef::tokyo_night(), 0);
+                    s.clip_zoom = true;
                 }),
                 ("snippets", |s| {
                     load_snippets_scene(s, ThemeRef::tokyo_night(), 0, false);
@@ -4811,7 +5333,10 @@ fn main() {
             })
             .on_focus(|s, focused, tx| {
                 if focused {
+                    s.close_after_drag = false;
                     s.recheck_theme_on_show();
+                } else if s.dragging_out {
+                    s.close_after_drag = true;
                 } else {
                     s.last_hidden_at = Some(Instant::now());
                     tx.close_window();
@@ -6288,5 +6813,624 @@ mod tests {
         });
         rt.frame(0.032);
         assert_eq!(rt.state.mode, LauncherMode::Root);
+    }
+
+    struct LocalTempDir(PathBuf);
+
+    impl LocalTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("launch-test-{label}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for LocalTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn esc_works_without_input_focus_across_modes_and_popovers() {
+        let dir = LocalTempDir::new("esc-unfocused");
+        let state = test_launcher_with_dirs(apps::sample_apps(), "saf", Some(dir.0.clone()));
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+
+        let blur_at = |rt: &mut Runtime<Launcher>, x: f32, y: f32, t: &mut f64| {
+            rt.pointer_down(x, y);
+            *t += 0.016;
+            rt.frame(*t);
+            rt.pointer_up(x, y);
+            *t += 0.016;
+            rt.frame(*t);
+            rt.update(|s, _| s.clear_all_field_focus());
+            *t += 0.016;
+            rt.frame(*t);
+            assert_eq!(
+                rt.presented_focus_key(),
+                None,
+                "expected no input focused after clicking ({x}, {y})"
+            );
+        };
+        let press_esc = |rt: &mut Runtime<Launcher>, t: &mut f64| {
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+
+        // 1. Action panel open in Root: window-level fallback closes action panel without focus.
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.is_action_panel_open());
+        rt.update(|s, tx| {
+            assert!(s.handle_window_key(
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+                tx
+            ));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.is_action_panel_open());
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert_eq!(rt.shell_request, None);
+
+        // 2. Root unfocused -> Esc closes window.
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        rt.shell_request = None;
+
+        // 4. Clipboard: filter popover -> query -> Root.
+        rt.update(|s, tx| {
+            s.enter_clipboard_mode(Some(tx));
+            s.clipboard_query = TextEdit::new("clip");
+            s.recompute_clipboard_filter();
+        });
+        t += 0.016;
+        rt.frame(t);
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        rt.update(|s, _| s.clipboard_filter_open = true);
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.presented_focus_key(), Some("clip-filter-popover"));
+        press_esc(&mut rt, &mut t);
+        assert!(!rt.state.clipboard_filter_open);
+        assert_eq!(rt.state.mode, LauncherMode::Clipboard);
+        assert_eq!(rt.state.clipboard_query.text, "clip");
+        assert_eq!(rt.presented_focus_key(), Some("clip-query"));
+
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert!(rt.state.clipboard_query.text.is_empty());
+        assert_eq!(rt.state.mode, LauncherMode::Clipboard);
+
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        // 5. Snippets: filter popover -> Edit -> PromptArgs -> Browse -> Root.
+        rt.update(|s, tx| s.enter_snippets_mode(Some(tx)));
+        t += 0.016;
+        rt.frame(t);
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        rt.update(|s, _| s.snippet_filter_open = true);
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.presented_focus_key(), Some("snip-filter-popover"));
+        press_esc(&mut rt, &mut t);
+        assert!(!rt.state.snippet_filter_open);
+        assert_eq!(rt.state.mode, LauncherMode::Snippets);
+
+        rt.key(KeyEvent {
+            key: Key::Command('n'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(matches!(rt.state.snippet_subview, SnippetSubview::Edit(_)));
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert!(matches!(rt.state.snippet_subview, SnippetSubview::Browse));
+
+        rt.key(KeyEvent {
+            key: Key::Command('n'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.update(|s, _| {
+            if let SnippetSubview::Edit(ed) = &mut s.snippet_subview {
+                ed.title.text = "Arg Test".to_owned();
+                ed.keyword.text = ";arg".to_owned();
+                ed.content.text = "Hi {argument name=\"who\" default=\"Ada\"}".to_owned();
+            }
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Command('s'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(matches!(rt.state.snippet_subview, SnippetSubview::Browse));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(matches!(
+            rt.state.snippet_subview,
+            SnippetSubview::PromptArgs(_)
+        ));
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert!(matches!(rt.state.snippet_subview, SnippetSubview::Browse));
+
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        // 6. Quicklinks: Browse -> Root, Editor -> Browse, inline Prompt -> Root.
+        rt.update(|s, tx| s.enter_quicklinks_mode(Some(tx)));
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Quicklinks);
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        rt.update(|s, tx| s.enter_quicklinks_mode(Some(tx)));
+        rt.update(|s, tx| s.open_quicklink_editor(None, Some(tx)));
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.ql.editor.is_some());
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert!(rt.state.ql.editor.is_none());
+        assert_eq!(rt.state.mode, LauncherMode::Quicklinks);
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        rt.update(|s, _| {
+            s.query = TextEdit::new("gh");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.ql.prompt.is_some());
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert!(rt.state.ql.prompt.is_none());
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        // 7. Notes search mode -> Root.
+        rt.update(|s, tx| s.enter_notes_mode(Some(tx)));
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Notes);
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        // 8. Caffeinate duration picker -> Root.
+        rt.update(|s, tx| s.enter_caffeinate_mode(Some(tx)));
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Caffeinate);
+        blur_at(&mut rt, 2.0, 2.0, &mut t);
+        press_esc(&mut rt, &mut t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+    }
+
+    #[test]
+    fn clipboard_drag_out_provides_image_file_and_text_and_defers_close() {
+        let dir = LocalTempDir::new("clip-drag");
+        let img_dir = dir.0.join("images");
+        let files_dir = dir.0.join("files");
+        std::fs::create_dir_all(&img_dir).expect("create images dir");
+        std::fs::create_dir_all(&files_dir).expect("create files dir");
+        let mut store = launch_clipboard::ClipboardStore::in_memory(
+            launch_clipboard::sample_items(Some(&img_dir)),
+            Some(img_dir),
+            launch_clipboard::ClipboardConfig::default(),
+        );
+        let pdf_path = files_dir.join("spec.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("write pdf");
+        let pdf_id = store
+            .ingest(
+                launch_clipboard::ClipboardCapture {
+                    files: vec![pdf_path.clone()],
+                    ..Default::default()
+                },
+                1_795_820_500,
+            )
+            .expect("ingest pdf");
+
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.icon_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.update(|s, tx| {
+            *s.clipboard_store.lock().unwrap() = store;
+            s.clipboard_revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            s.enter_clipboard_mode(Some(tx));
+        });
+        rt.frame(0.016);
+
+        let img_drag = rt
+            .state
+            .clipboard_drag_item("clip-003")
+            .expect("image drag item");
+        assert_eq!(img_drag.paths().len(), 1);
+        assert!(img_drag.paths()[0].exists());
+        assert_eq!(
+            img_drag.paths()[0].extension().and_then(|e| e.to_str()),
+            Some("png")
+        );
+        assert!(
+            img_drag
+                .png_data()
+                .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
+
+        let file_drag = rt
+            .state
+            .clipboard_drag_item(&pdf_id)
+            .expect("file drag item");
+        assert_eq!(file_drag.paths(), vec![pdf_path]);
+
+        let text_drag = rt
+            .state
+            .clipboard_drag_item("clip-001")
+            .expect("text drag item");
+        assert!(text_drag.plain_text().is_some());
+
+        rt.update(|s, _| {
+            let store = s.clipboard_store.lock().unwrap();
+            let pos = s
+                .clipboard_filtered
+                .iter()
+                .position(|&idx| store.items()[idx].id == "clip-003")
+                .expect("clip-003 filtered");
+            s.clipboard_picked = pos;
+        });
+        rt.frame(0.032);
+
+        let els = rt.elements();
+        assert!(
+            els.iter()
+                .any(|e| e.key.as_deref() == Some("clip-image-preview") && e.drag_out),
+            "expected clip-image-preview to expose drag_out"
+        );
+        assert!(
+            els.iter()
+                .any(|e| e.key.as_deref() == Some("clip-003") && e.drag_out),
+            "expected clip-003 row to expose drag_out"
+        );
+
+        // Drag start + deferred focus loss + cancelled drop closes window afterwards.
+        rt.update(|s, _| {
+            s.on_clip_drag_start();
+            assert!(s.dragging_out);
+            s.close_after_drag = true;
+        });
+        rt.update(|s, tx| s.on_clip_drag_end(DragOutcome::Cancelled, tx));
+        rt.frame(0.048);
+        assert!(!rt.state.dragging_out);
+        assert!(!rt.state.close_after_drag);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+
+        // Cancelled drop without focus loss keeps launcher open.
+        rt.shell_request = None;
+        rt.update(|s, tx| {
+            s.on_clip_drag_start();
+            s.on_clip_drag_end(DragOutcome::Cancelled, tx);
+        });
+        rt.frame(0.064);
+        assert_eq!(rt.shell_request, None);
+
+        // Accepted drop closes launcher even if focus never left first.
+        rt.update(|s, tx| {
+            s.on_clip_drag_start();
+            s.on_clip_drag_end(DragOutcome::Copied, tx);
+        });
+        rt.frame(0.08);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn clipboard_quick_look_toggles_with_shortcut_button_and_escape() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.update(|s, tx| s.enter_clipboard_mode(Some(tx)));
+        let mut t = 0.016;
+        rt.frame(t);
+        assert!(!rt.state.clip_zoom);
+
+        let cmd_l = KeyEvent {
+            key: Key::Command('l'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        rt.key(cmd_l.clone());
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.clip_zoom, "Cmd+L opens Quick Look");
+        assert!(rt.accessibility_action("clip-zoom-close", rune::accesskit::Action::Click, None));
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.clip_zoom, "Back button closes it");
+
+        rt.key(cmd_l);
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.clip_zoom);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.clip_zoom, "Esc closes Quick Look first");
+        assert_eq!(
+            rt.state.mode,
+            LauncherMode::Clipboard,
+            "and stays in history"
+        );
+
+        rt.update(|s, tx| {
+            s.toggle_clip_zoom(tx);
+            s.exit_clipboard_mode(Some(tx));
+        });
+        assert!(!rt.state.clip_zoom, "leaving clipboard mode resets it");
+    }
+
+    #[test]
+    fn clipboard_preview_button_and_shortcut_open_macos_preview_and_targets() {
+        let dir = LocalTempDir::new("clip-preview");
+        let img_dir = dir.0.join("images");
+        let files_dir = dir.0.join("files");
+        std::fs::create_dir_all(&img_dir).expect("create images dir");
+        std::fs::create_dir_all(&files_dir).expect("create files dir");
+        let mut store = launch_clipboard::ClipboardStore::in_memory(
+            launch_clipboard::sample_items(Some(&img_dir)),
+            Some(img_dir),
+            launch_clipboard::ClipboardConfig::default(),
+        );
+        let img_item = store
+            .items()
+            .iter()
+            .find(|i| i.id == "clip-003")
+            .cloned()
+            .expect("sample image");
+        let img_path = store
+            .resolve_image_path(&img_item)
+            .expect("resolved image path");
+
+        let pdf_path = files_dir.join("deck.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("write pdf");
+        let pdf_id = store
+            .ingest(
+                launch_clipboard::ClipboardCapture {
+                    files: vec![pdf_path.clone()],
+                    ..Default::default()
+                },
+                1_795_820_500,
+            )
+            .expect("ingest pdf");
+
+        let rs_path = files_dir.join("snippet.rs");
+        std::fs::write(&rs_path, b"fn main() {}\n").expect("write rs");
+        let rs_id = store
+            .ingest(
+                launch_clipboard::ClipboardCapture {
+                    files: vec![rs_path.clone()],
+                    ..Default::default()
+                },
+                1_795_820_501,
+            )
+            .expect("ingest rs");
+
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.data_dir = dir.0.clone();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.update(|s, tx| {
+            *s.clipboard_store.lock().unwrap() = store;
+            s.clipboard_revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            s.enter_clipboard_mode(Some(tx));
+        });
+        let mut t = 0.016;
+        rt.frame(t);
+
+        let select_clip = |rt: &mut Runtime<Launcher>, target_id: &str, t: &mut f64| {
+            let target_id = target_id.to_owned();
+            rt.update(move |s, _| {
+                let store = s.clipboard_store.lock().unwrap();
+                let pos = s
+                    .clipboard_filtered
+                    .iter()
+                    .position(|&idx| store.items()[idx].id == target_id)
+                    .expect("clip item present");
+                s.clipboard_picked = pos;
+            });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let cmd_y = KeyEvent {
+            key: Key::Command('y'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+
+        // 1. Image item -> Preview button & Cmd+Y both target Apple Preview.
+        select_clip(&mut rt, "clip-003", &mut t);
+        let _ = url_open::take_requests();
+        assert!(
+            rt.accessibility_action("clip-preview-btn", rune::accesskit::Action::Click, None),
+            "expected clip-preview-btn click to succeed"
+        );
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            url_open::take_requests(),
+            vec![url_open::OpenRequest {
+                target: launch_quicklinks::OpenTarget::File(img_path.clone()),
+                app: Some(MACOS_PREVIEW_BUNDLE_ID.to_owned()),
+            }]
+        );
+
+        let _ = url_open::take_requests();
+        rt.key(cmd_y.clone());
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            url_open::take_requests(),
+            vec![url_open::OpenRequest {
+                target: launch_quicklinks::OpenTarget::File(img_path),
+                app: Some(MACOS_PREVIEW_BUNDLE_ID.to_owned()),
+            }]
+        );
+
+        // 2. PDF file -> Apple Preview.
+        select_clip(&mut rt, &pdf_id, &mut t);
+        let _ = url_open::take_requests();
+        rt.key(cmd_y.clone());
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            url_open::take_requests(),
+            vec![url_open::OpenRequest {
+                target: launch_quicklinks::OpenTarget::File(pdf_path),
+                app: Some(MACOS_PREVIEW_BUNDLE_ID.to_owned()),
+            }]
+        );
+
+        // 3. Non-Preview file (.rs) -> default handler (app: None).
+        select_clip(&mut rt, &rs_id, &mut t);
+        let _ = url_open::take_requests();
+        rt.key(cmd_y.clone());
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            url_open::take_requests(),
+            vec![url_open::OpenRequest {
+                target: launch_quicklinks::OpenTarget::File(rs_path),
+                app: None,
+            }]
+        );
+
+        // 4. Link item via Cmd+K Action Panel -> OpenTarget::Url, app: None.
+        select_clip(&mut rt, "clip-002", &mut t);
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.update(|s, _| {
+            s.action_panel.query = TextEdit::new("Open Link");
+            s.action_panel.picked = 0;
+        });
+        t += 0.016;
+        rt.frame(t);
+        let _ = url_open::take_requests();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        let reqs = url_open::take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(
+            reqs[0].target,
+            launch_quicklinks::OpenTarget::Url(_)
+        ));
+        assert_eq!(reqs[0].app, None);
+
+        // 5. Text item -> temp/preview .txt file with default handler (app: None).
+        select_clip(&mut rt, "clip-001", &mut t);
+        let _ = url_open::take_requests();
+        rt.key(cmd_y);
+        t += 0.016;
+        rt.frame(t);
+        let reqs = url_open::take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].app, None);
+        match &reqs[0].target {
+            launch_quicklinks::OpenTarget::File(path) => {
+                assert_eq!(path.extension().and_then(|e| e.to_str()), Some("txt"));
+            }
+            other => panic!("expected File(.txt), got {other:?}"),
+        }
     }
 }

@@ -191,9 +191,9 @@ pub(crate) fn render_quicklink_tile(
     radius: f32,
     p: &Palette,
 ) -> El {
-    let bg = p.tile(tile_idx_for(name));
+    let (bg, fg) = p.tile_pair(tile_idx_for(name));
     if let Some(glyph) = icon_glyph(icon) {
-        return render_tile_glyph(glyph, size, radius, bg, p.accent_text);
+        return render_tile_glyph(glyph, size, radius, bg, fg);
     }
     let letter = name
         .chars()
@@ -209,7 +209,7 @@ pub(crate) fn render_quicklink_tile(
         .child(
             text(letter)
                 .font(TextStyle::new((size * 0.52).round(), 600.0))
-                .color(p.accent_text),
+                .color(fg),
         )
 }
 
@@ -223,13 +223,10 @@ pub(crate) fn root_item_tile(item: &SearchItem, size: f32, p: &Palette) -> Optio
             };
             Some(render_quicklink_tile(icon, &item.title, size, 6.0, p))
         }
-        ItemKind::WebSearch => Some(render_tile_glyph(
-            Glyph::Globe,
-            size,
-            6.0,
-            p.tile(WEB_TILE),
-            p.accent_text,
-        )),
+        ItemKind::WebSearch => {
+            let (bg, fg) = p.tile_pair(WEB_TILE);
+            Some(render_tile_glyph(Glyph::Globe, size, 6.0, bg, fg))
+        }
         _ => None,
     }
 }
@@ -1037,7 +1034,12 @@ pub(crate) fn handle_root_quicklink_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
     false
 }
 
-fn handle_prompt_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn handle_prompt_key(
+    s: &mut Launcher,
+    idx: Option<usize>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
     if is_cmd_char(ev, 'k') {
         s.toggle_action_panel(tx);
@@ -1046,10 +1048,11 @@ fn handle_prompt_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -
     if ev.key == Key::Tab && plain {
         if let Some(prompt) = s.ql.prompt.as_mut() {
             let n = prompt.inputs.len().max(1);
+            let cur = idx.unwrap_or(prompt.active).min(n - 1);
             let next = if ev.mods.shift {
-                (idx + n - 1) % n
+                (cur + n - 1) % n
             } else {
-                (idx + 1) % n
+                (cur + 1) % n
             };
             prompt.focus(next, Some(tx));
         }
@@ -1059,7 +1062,8 @@ fn handle_prompt_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -
         s.exit_quicklink_prompt(Some(tx));
         return true;
     }
-    if ev.key == Key::Backspace
+    if let Some(idx) = idx
+        && ev.key == Key::Backspace
         && plain
         && s.ql
             .prompt
@@ -1154,23 +1158,30 @@ pub(crate) fn handle_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
             s.ql.query.clear();
             s.ql.picked = 0;
             s.recompute_quicklinks_filter();
+            s.refocus_active_input(Some(tx));
         }
         return true;
     }
     false
 }
 
-fn handle_editor_key(s: &mut Launcher, field: EditField, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn handle_editor_key(
+    s: &mut Launcher,
+    field: Option<EditField>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
     if is_cmd_char(ev, 's') {
         s.save_quicklink_editor(tx);
         return true;
     }
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         if let Some(ed) = s.ql.editor.as_mut() {
+            let cur = field.unwrap_or(ed.active);
             let next = if ev.mods.shift {
-                field.prev()
+                cur.prev()
             } else {
-                field.next()
+                cur.next()
             };
             ed.focus(next, Some(tx));
         }
@@ -1299,7 +1310,7 @@ pub(crate) fn render_prompt_header(
                             None => &mut s.query,
                         }
                     }))
-                    .on_input_key(move |s, ev, tx| handle_prompt_key(s, idx, ev, tx))
+                    .on_input_key(move |s, ev, tx| handle_prompt_key(s, Some(idx), ev, tx))
                     .on_submit(|s: &mut Launcher, tx| s.confirm_quicklink_prompt(tx)),
             ),
         );
@@ -1792,7 +1803,7 @@ fn render_editor(s: &Launcher, ed: &QuicklinkEditor, scale: f32, p: &Palette) ->
                     ed.error = None;
                 }
             })
-            .on_input_key(move |s, ev, tx| handle_editor_key(s, which, ev, tx))
+            .on_input_key(move |s, ev, tx| handle_editor_key(s, Some(which), ev, tx))
             .on_submit(|s: &mut Launcher, tx| s.save_quicklink_editor(tx))
     };
 

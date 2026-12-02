@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use launch_clipboard::{ClipboardStore, now_unix_secs};
 use launch_core::{
-    ClipboardPrimaryAction, DataDir, NavStyle, SearchSensitivity, SnippetExpandTrigger, TextScale,
-    ThemeRef, ThemeSource, TimeFormat, UserPrefs, WeekStart, WindowMode, WindowPosition,
+    ClipboardPrimaryAction, DataDir, IconTheme, NavStyle, SearchSensitivity, SnippetExpandTrigger,
+    TextScale, ThemeRef, ThemeSource, TimeFormat, UserPrefs, WeekStart, WindowMode, WindowPosition,
     save_prefs,
 };
 use launch_snippets::{
@@ -218,6 +218,13 @@ impl SettingsSection {
                 "light",
                 "ghostty",
                 "accent",
+                "icon",
+                "icons",
+                "icon style",
+                "colourful",
+                "tinted",
+                "mono",
+                "monochrome",
                 "color",
                 "colour",
                 "tokyo night",
@@ -248,6 +255,10 @@ impl SettingsSection {
                 "delimiter",
                 "input monitoring",
                 "shortcut",
+                "import",
+                "raycast",
+                "json",
+                "rayconfig",
             ],
             SettingsSection::Quicklinks => &[
                 "quicklinks",
@@ -264,6 +275,10 @@ impl SettingsSection {
                 "brave",
                 "fallback",
                 "storage",
+                "import",
+                "raycast",
+                "json",
+                "rayconfig",
             ],
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
@@ -300,6 +315,8 @@ impl SettingsSection {
                 "week",
                 "time format",
                 "decimal",
+                "raycast",
+                "rayconfig",
                 "import",
                 "export",
                 "reset",
@@ -328,6 +345,7 @@ impl SettingsSection {
                 "Theme source",
                 "Match system appearance",
                 "Accent colour",
+                "Icon style",
                 "Theme library",
                 "Themes folder",
             ],
@@ -347,12 +365,14 @@ impl SettingsSection {
                 "Expansion status",
                 "Expand when",
                 "Restore clipboard after expanding",
+                "Import from Raycast",
             ],
             SettingsSection::Quicklinks => &[
                 "Default search engine",
                 "Custom search URL",
                 "Show web search fallback",
                 "Saved quicklinks",
+                "Import from Raycast",
                 "Location",
             ],
             SettingsSection::Notes => &[
@@ -378,6 +398,7 @@ impl SettingsSection {
                 "Week starts on",
                 "Time format",
                 "Decimal separator",
+                "Import from Raycast",
                 "Settings backup",
             ],
             SettingsSection::About => &[
@@ -631,6 +652,14 @@ pub struct SettingsUiState {
     pub command_recorders: HashMap<String, ShortcutRecorderModel>,
     /// Last theme import result: status text and whether it is an error.
     pub theme_import_status: Option<(String, bool)>,
+    /// Selected encrypted Raycast export awaiting an export password.
+    pub raycast_pending_path: Option<PathBuf>,
+    /// Export password typed by the user for `raycast_pending_path`.
+    pub raycast_password: TextEdit,
+    /// Last Raycast import result: status text and whether it is an error.
+    pub raycast_import_status: Option<(String, bool)>,
+    /// True while dragging a `.json` or `.rayconfig` file over the Settings window.
+    pub raycast_drop_hover: bool,
 }
 
 impl Default for SettingsUiState {
@@ -646,6 +675,10 @@ impl Default for SettingsUiState {
             command_alias_edits: HashMap::new(),
             command_recorders: HashMap::new(),
             theme_import_status: None,
+            raycast_pending_path: None,
+            raycast_password: TextEdit::new("").secure(),
+            raycast_import_status: None,
+            raycast_drop_hover: false,
         }
     }
 }
@@ -1713,13 +1746,10 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
                     st.ui.section = section;
                     st.ui.open_dropdown = None;
                 })
-                .child(icons::render_tile_glyph(
-                    section.icon(),
-                    20.0,
-                    5.0,
-                    p.tile(section.tile_index()),
-                    p.accent_text,
-                ))
+                .child({
+                    let (tile_bg, tile_fg) = p.tile_pair(section.tile_index());
+                    icons::render_tile_glyph(section.icon(), 20.0, 5.0, tile_bg, tile_fg)
+                })
                 .child(
                     text(section.title())
                         .font(TextStyle::new(13.0, if selected { 500.0 } else { 400.0 }))
@@ -2122,6 +2152,26 @@ fn render_themes_section(
                 "Accent colour",
                 Some("Used for highlights and controls".to_owned()),
                 swatches,
+                true,
+                p,
+            ),
+            setting_row(
+                "Icon style",
+                Some("Colour variant for sidebar, command and list icons".to_owned()),
+                segmented_control(
+                    "seg-icon-theme",
+                    &["Colourful", "Tinted", "Accent", "Mono"],
+                    IconTheme::ALL
+                        .iter()
+                        .position(|t| *t == s.prefs.icon_theme)
+                        .unwrap_or(0),
+                    true,
+                    p,
+                    |st, idx, tx| {
+                        st.prefs.icon_theme = IconTheme::ALL[idx.min(IconTheme::ALL.len() - 1)];
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
                 true,
                 p,
             ),
@@ -2617,15 +2667,16 @@ fn app_icon_el(s: &SettingsState, info: &AppInfo, idx: usize, p: &Palette) -> El
         .unwrap_or('•')
         .to_uppercase()
         .to_string();
+    let (tile_bg, tile_fg) = p.tile_pair(idx);
     el().size(SIZE, SIZE)
         .shrink()
         .radius(5.0)
-        .fill(p.tile(idx))
+        .fill(tile_bg)
         .center()
         .child(
             text(initial)
                 .font(TextStyle::new(11.0, 600.0))
-                .color(p.accent_text),
+                .color(tile_fg),
         )
 }
 
@@ -2798,9 +2849,21 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
+    let import_card = settings_card(
+        "snippets-import-card",
+        render_raycast_import_rows(
+            s,
+            p,
+            "snip-raycast-choose",
+            "Import Raycast snippets (.json or .rayconfig) — or drop files here",
+        ),
+        p,
+    );
+
     vec![
         group("Expansion & shortcut", main_card, p),
         group("Behaviour", behavior_card, p),
+        group("Import", import_card, p),
     ]
 }
 
@@ -2875,13 +2938,10 @@ fn render_command_row(s: &SettingsState, cmd: &crate::BuiltinCommandMeta, p: &Pa
         .py(6.0)
         .gap(10.0)
         .center_y()
-        .child(icons::render_tile_glyph(
-            cmd.glyph,
-            18.0,
-            5.0,
-            p.tile(cmd.tile_idx),
-            p.accent_text,
-        ))
+        .child({
+            let (tile_bg, tile_fg) = p.tile_pair(cmd.tile_idx);
+            icons::render_tile_glyph(cmd.glyph, 18.0, 5.0, tile_bg, tile_fg)
+        })
         .child(
             text(cmd.title)
                 .font(TextStyle::new(13.0, 400.0))
@@ -3148,49 +3208,415 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
-    let data_card = settings_card(
-        "advanced-data-card",
-        vec![setting_row(
-            "Settings backup",
-            Some(HINT_COMING_SOON.to_owned()),
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(secondary_button(
-                    "adv-import-btn",
-                    "Import…",
-                    false,
-                    false,
-                    p,
-                    |_, _| {},
-                ))
-                .child(secondary_button(
-                    "adv-export-btn",
-                    "Export…",
-                    false,
-                    false,
-                    p,
-                    |_, _| {},
-                ))
-                .child(secondary_button(
-                    "adv-reset-btn",
-                    "Reset…",
-                    true,
-                    false,
-                    p,
-                    |_, _| {},
-                )),
-            false,
-            p,
-        )],
+    let mut data_rows = render_raycast_import_rows(
+        s,
         p,
+        "adv-raycast-choose",
+        "Import snippets, quicklinks, notes and hotkeys from .rayconfig or JSON — or drop files anywhere in Settings",
     );
+
+    data_rows.push(setting_row(
+        "Settings backup",
+        Some(HINT_COMING_SOON.to_owned()),
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(secondary_button(
+                "adv-import-btn",
+                "Import…",
+                false,
+                false,
+                p,
+                |_, _| {},
+            ))
+            .child(secondary_button(
+                "adv-export-btn",
+                "Export…",
+                false,
+                false,
+                p,
+                |_, _| {},
+            ))
+            .child(secondary_button(
+                "adv-reset-btn",
+                "Reset…",
+                true,
+                false,
+                p,
+                |_, _| {},
+            )),
+        false,
+        p,
+    ));
+
+    let data_card = settings_card("advanced-data-card", data_rows, p);
 
     vec![
         group("Search & answer cards", search_card, p),
         group("Calendar & calculator", locale_card, p),
         group("Import, export & reset", data_card, p),
     ]
+}
+
+fn render_raycast_import_rows(
+    s: &SettingsState,
+    p: &Palette,
+    choose_key: &str,
+    hint: &str,
+) -> Vec<El> {
+    let mut rows = vec![setting_row(
+        "Import from Raycast",
+        Some(hint.to_owned()),
+        secondary_button(choose_key, "Choose files…", false, true, p, |st, tx| {
+            let paths = crate::platform_dialogs::pick_files("Import from Raycast");
+            if paths.is_empty() {
+                return;
+            }
+            start_raycast_import_from_paths(st, paths, tx);
+        }),
+        true,
+        p,
+    )];
+
+    if let Some(pending) = &s.ui.raycast_pending_path {
+        let fname = pending
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.rayconfig");
+        let pw_input = text_input(&s.ui.raycast_password, TextStyle::new(12.5, 400.0))
+            .key("adv-raycast-password")
+            .label("Raycast export password")
+            .single_line()
+            .secure()
+            .w_full()
+            .color(p.text)
+            .placeholder("Export password…", p.text_faint)
+            .on_edit(|st: &mut SettingsState| &mut st.ui.raycast_password)
+            .on_submit(|st: &mut SettingsState, tx| submit_raycast_password_import(st, tx));
+
+        let pw_controls = row()
+            .gap(8.0)
+            .center_y()
+            .child(compact_input_box(170.0, p, pw_input))
+            .child(secondary_button(
+                "adv-raycast-import",
+                "Import",
+                false,
+                !s.ui.raycast_password.text.is_empty(),
+                p,
+                submit_raycast_password_import,
+            ))
+            .child(secondary_button(
+                "adv-raycast-cancel",
+                "Cancel",
+                false,
+                true,
+                p,
+                |st, _| {
+                    st.ui.raycast_pending_path = None;
+                    st.ui.raycast_password = TextEdit::new("").secure();
+                    st.ui.raycast_import_status = None;
+                },
+            ));
+
+        rows.push(setting_row(
+            "Export password",
+            Some(format!("Unlock \"{fname}\" locally")),
+            pw_controls,
+            true,
+            p,
+        ));
+    }
+
+    if let Some((msg, is_err)) = &s.ui.raycast_import_status {
+        let color = if *is_err { p.danger } else { p.success };
+        rows.push(
+            row()
+                .key("adv-raycast-status")
+                .w_full()
+                .min_h(36.0)
+                .px(ROW_PAD_X)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(color))
+                .child(
+                    text(msg.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(color)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    rows
+}
+
+#[cfg(test)]
+fn start_raycast_import_from_path(st: &mut SettingsState, src_path: PathBuf, tx: &mut Tx) {
+    start_raycast_import_from_paths(st, vec![src_path], tx);
+}
+
+fn apply_raycast_bytes_to_state(
+    st: &mut SettingsState,
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<crate::raycast_import::RaycastApplyReport, String> {
+    let val = launch_core::raycast_import::decrypt_rayconfig_json(bytes, password)
+        .map_err(|err| err.to_string())?;
+    let bundle = launch_core::raycast_import::parse_raycast_value(&val);
+    let mut next_prefs = st.prefs.clone();
+    let report = {
+        let mut snip_store = st.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ql_store = st.quicklinks.lock();
+        let mut notes_guard = st.notes.as_ref().map(|link| link.lock());
+        crate::raycast_import::apply_raycast_bundle(
+            &bundle,
+            &mut next_prefs,
+            &mut snip_store,
+            &mut ql_store,
+            notes_guard.as_deref_mut(),
+            launch_snippets::now_unix_secs(),
+        )
+    };
+    st.prefs = next_prefs;
+    Ok(report)
+}
+
+fn finalize_raycast_apply(
+    st: &mut SettingsState,
+    old_launcher: &str,
+    old_clipboard: &str,
+    old_snippets: &str,
+    old_notes: Option<&str>,
+    old_commands: &std::collections::BTreeMap<String, launch_core::CommandPref>,
+    tx: &mut Tx,
+) {
+    st.launcher_recorder = ShortcutRecorderModel::from_accel(&st.prefs.launcher_shortcut);
+    st.clipboard_recorder = ShortcutRecorderModel::from_accel(&st.prefs.clipboard_shortcut);
+    st.snippets_recorder = ShortcutRecorderModel::from_accel(&st.prefs.snippets_shortcut);
+    if let Some(notes) = &st.notes {
+        let settings = notes.settings();
+        st.notes_recorder = ShortcutRecorderModel::from_accel(&settings.shortcut);
+        notes.apply_settings(settings);
+    }
+    st.ui.command_recorders.clear();
+    st.ui.command_alias_edits.clear();
+
+    rebind_imported_shortcuts(
+        st,
+        old_launcher,
+        old_clipboard,
+        old_snippets,
+        old_notes,
+        old_commands,
+    );
+
+    sync_prefs_and_refresh_items(st, tx);
+    st.launcher.update(|l, _| {
+        l.sync_snippets_from_settings();
+        l.recompute_notes_filter();
+    });
+    sync_quicklinks_to_launcher(st);
+}
+
+fn start_raycast_import_from_paths(st: &mut SettingsState, paths: Vec<PathBuf>, tx: &mut Tx) {
+    if paths.is_empty() {
+        return;
+    }
+
+    let old_launcher = st.prefs.launcher_shortcut.clone();
+    let old_clipboard = st.prefs.clipboard_shortcut.clone();
+    let old_snippets = st.prefs.snippets_shortcut.clone();
+    let old_notes = st.notes.as_ref().map(|n| n.settings().shortcut);
+    let old_commands = st.prefs.commands.clone();
+
+    let mut total = crate::raycast_import::RaycastApplyReport::default();
+    let mut applied_any = false;
+    let mut pending_encrypted: Option<PathBuf> = None;
+    let mut errors: Vec<String> = Vec::new();
+
+    for src_path in paths {
+        let fname = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let bytes = match std::fs::read(&src_path) {
+            Ok(b) => b,
+            Err(err) => {
+                errors.push(format!("{fname}: {err}"));
+                continue;
+            }
+        };
+        if launch_core::raycast_import::needs_password(&bytes) {
+            if pending_encrypted.is_none() {
+                pending_encrypted = Some(src_path);
+            } else {
+                errors.push(format!("{fname}: password prompt already pending"));
+            }
+            continue;
+        }
+        match apply_raycast_bytes_to_state(st, &bytes, None) {
+            Ok(report) => {
+                total.merge_from(&report);
+                applied_any = true;
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    if applied_any {
+        finalize_raycast_apply(
+            st,
+            &old_launcher,
+            &old_clipboard,
+            &old_snippets,
+            old_notes.as_deref(),
+            &old_commands,
+            tx,
+        );
+    }
+
+    st.ui.raycast_password = TextEdit::new("").secure();
+    if let Some(pending) = pending_encrypted {
+        st.ui.raycast_pending_path = Some(pending);
+        st.ui.raycast_password.focused = true;
+        st.ui.raycast_import_status = if applied_any {
+            Some((
+                format!("{}; enter password for encrypted export", total.summary()),
+                false,
+            ))
+        } else if !errors.is_empty() {
+            Some((errors.join("; "), true))
+        } else {
+            None
+        };
+        tx.focus_when_shown("adv-raycast-password", false);
+    } else {
+        st.ui.raycast_pending_path = None;
+        if applied_any && errors.is_empty() {
+            st.ui.raycast_import_status = Some((total.summary(), false));
+        } else if applied_any {
+            st.ui.raycast_import_status = Some((
+                format!(
+                    "{} (some files failed: {})",
+                    total.summary(),
+                    errors.join("; ")
+                ),
+                false,
+            ));
+        } else if !errors.is_empty() {
+            st.ui.raycast_import_status = Some((errors.join("; "), true));
+        }
+    }
+}
+
+pub(crate) fn submit_raycast_password_import(st: &mut SettingsState, tx: &mut Tx) {
+    let Some(path) = st.ui.raycast_pending_path.clone() else {
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => {
+            st.ui.raycast_import_status = Some((format!("Could not read file: {err}"), true));
+            return;
+        }
+    };
+    let old_launcher = st.prefs.launcher_shortcut.clone();
+    let old_clipboard = st.prefs.clipboard_shortcut.clone();
+    let old_snippets = st.prefs.snippets_shortcut.clone();
+    let old_notes = st.notes.as_ref().map(|n| n.settings().shortcut);
+    let old_commands = st.prefs.commands.clone();
+    let password = st.ui.raycast_password.text.clone();
+
+    match apply_raycast_bytes_to_state(st, &bytes, Some(&password)) {
+        Ok(report) => {
+            finalize_raycast_apply(
+                st,
+                &old_launcher,
+                &old_clipboard,
+                &old_snippets,
+                old_notes.as_deref(),
+                &old_commands,
+                tx,
+            );
+            st.ui.raycast_pending_path = None;
+            st.ui.raycast_password = TextEdit::new("").secure();
+            st.ui.raycast_import_status = Some((report.summary(), false));
+        }
+        Err(err) => {
+            st.ui.raycast_import_status = Some((err, true));
+        }
+    }
+}
+
+fn rebind_imported_shortcuts(
+    st: &SettingsState,
+    old_launcher: &str,
+    old_clipboard: &str,
+    old_snippets: &str,
+    old_notes: Option<&str>,
+    old_commands: &std::collections::BTreeMap<String, launch_core::CommandPref>,
+) {
+    let parse_opt = |raw: &str| {
+        let t = raw.trim();
+        if t.is_empty() {
+            None
+        } else {
+            t.parse::<Shortcut>().ok()
+        }
+    };
+    {
+        let mut reg = st
+            .shortcut_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (slot, old, new) in [
+            (
+                AppShortcutSlot::Launcher,
+                old_launcher,
+                st.prefs.launcher_shortcut.as_str(),
+            ),
+            (
+                AppShortcutSlot::Clipboard,
+                old_clipboard,
+                st.prefs.clipboard_shortcut.as_str(),
+            ),
+            (
+                AppShortcutSlot::Snippets,
+                old_snippets,
+                st.prefs.snippets_shortcut.as_str(),
+            ),
+        ] {
+            if old != new {
+                let sc = parse_opt(new);
+                let _ = reg.rebind_app_slot(&st.launcher, slot, sc.as_ref());
+            }
+        }
+        for (cmd_id, pref) in &st.prefs.commands {
+            let prev = old_commands.get(cmd_id);
+            let prev_hk = prev.map_or("", |p| p.hotkey.as_str());
+            let prev_en = prev.is_none_or(|p| p.enabled);
+            if prev_hk != pref.hotkey || prev_en != pref.enabled {
+                if pref.enabled {
+                    let sc = parse_opt(&pref.hotkey);
+                    let _ = reg.rebind_command(&st.launcher, cmd_id, sc.as_ref());
+                } else {
+                    reg.unregister_command(&st.launcher, cmd_id);
+                }
+            }
+        }
+    }
+    if let Some(notes) = &st.notes {
+        let new_notes = notes.settings().shortcut;
+        if old_notes != Some(new_notes.as_str()) {
+            let sc = parse_opt(&new_notes);
+            let _ = notes.rebind_shortcut(sc.as_ref());
+        }
+    }
 }
 
 fn render_about_section(p: &Palette) -> Vec<El> {
@@ -3569,7 +3995,24 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         .fill(p.bg)
         .child(render_sidebar(s, &p))
         .child(el().w(1.0).h_full().fill(p.separator))
-        .child(content);
+        .child(content)
+        .accepts_extensions(&["json", "rayconfig"])
+        .on_drop_hover(|st: &mut SettingsState, over, _| {
+            st.ui.raycast_drop_hover = over;
+        })
+        .on_drop_files(|st: &mut SettingsState, paths: &[PathBuf], tx: &mut Tx| {
+            st.ui.raycast_drop_hover = false;
+            start_raycast_import_from_paths(st, paths.to_vec(), tx);
+            if !matches!(
+                st.ui.section,
+                SettingsSection::Advanced | SettingsSection::Snippets | SettingsSection::Quicklinks
+            ) {
+                st.ui.section = SettingsSection::Advanced;
+            }
+        });
+    if s.ui.raycast_drop_hover {
+        root = root.outline(2.0, -2.0, p.accent);
+    }
 
     if let Some(popover) = render_open_dropdown(s, &available_themes, &p) {
         root = root.child(popover);
@@ -4187,6 +4630,17 @@ fn render_quicklinks_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
+    let import_card = settings_card(
+        "quicklinks-import-card",
+        render_raycast_import_rows(
+            s,
+            p,
+            "ql-raycast-choose",
+            "Import Raycast quicklinks (.json or .rayconfig) — or drop files here",
+        ),
+        p,
+    );
+
     vec![
         group_with(
             "Web search",
@@ -4209,6 +4663,7 @@ fn render_quicklinks_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             saved_body,
             p,
         ),
+        group("Import", import_card, p),
         group("Storage", storage_card, p),
     ]
 }
@@ -5470,5 +5925,233 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn raycast_importer_search_and_encrypted_ui_flow() {
+        let hits = search_settings("raycast");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.section == SettingsSection::Advanced),
+            "expected 'raycast' search query to hit Advanced settings"
+        );
+
+        let mut h = Harness::new("raycast-import");
+        h.open_section(SettingsSection::Advanced);
+        assert!(h.has_key("adv-raycast-choose"));
+
+        let json_bytes = br#"{
+            "builtin_command_hotkey": {
+                "builtin_package_clipboardHistory": {
+                    "hotkey": "Command-Shift-B"
+                }
+            },
+            "builtInExportedData": {
+                "snippets": [
+                    {
+                        "name": "Raycast Greeting",
+                        "keyword": ";rcgreet",
+                        "text": "Hello {cursor}"
+                    }
+                ],
+                "quicklinks": [
+                    {
+                        "name": "Raycast Docs",
+                        "link": "https://manual.raycast.com/?q={argument name=\"query\"}"
+                    }
+                ],
+                "notes": [
+                    {
+                        "title": "Imported Note",
+                        "content": "Captured from Raycast"
+                    }
+                ]
+            }
+        }"#;
+        let key = launch_core::raycast_crypto::sha256(b"test-pw");
+        let iv = [7u8; 16];
+        let mut encrypted = iv.to_vec();
+        encrypted.extend_from_slice(&launch_core::raycast_crypto::aes256_cbc_encrypt(
+            &key, &iv, json_bytes,
+        ));
+        let cfg_path = h.dir.join("sample.rayconfig");
+        std::fs::write(&cfg_path, &encrypted).expect("write encrypted rayconfig");
+
+        let path_for_start = cfg_path.clone();
+        h.rt.update(move |st, tx| {
+            start_raycast_import_from_path(st, path_for_start, tx);
+        });
+        h.frame();
+        assert!(h.has_key("adv-raycast-password"));
+        assert!(h.has_key("adv-raycast-import"));
+        assert!(h.has_key("adv-raycast-cancel"));
+
+        // Wrong password keeps pending path and reports an error.
+        assert!(h.rt.accessibility_action(
+            "adv-raycast-password",
+            Action::SetValue,
+            Some(ActionData::Value("wrong-pw".into())),
+        ));
+        h.frame();
+        h.click("adv-raycast-import");
+        assert!(h.rt.state.ui.raycast_pending_path.is_some());
+        assert!(
+            matches!(h.rt.state.ui.raycast_import_status, Some((_, true))),
+            "expected error status on wrong password, got {:?}",
+            h.rt.state.ui.raycast_import_status
+        );
+
+        // Correct password clears pending password/path, imports entries, and saves prefs.
+        assert!(h.rt.accessibility_action(
+            "adv-raycast-password",
+            Action::SetValue,
+            Some(ActionData::Value("test-pw".into())),
+        ));
+        h.frame();
+        h.click("adv-raycast-import");
+
+        assert!(h.rt.state.ui.raycast_pending_path.is_none());
+        assert!(h.rt.state.ui.raycast_password.text.is_empty());
+        assert!(
+            matches!(
+                &h.rt.state.ui.raycast_import_status,
+                Some((msg, false)) if msg.contains("Imported")
+            ),
+            "expected Imported success status, got {:?}",
+            h.rt.state.ui.raycast_import_status
+        );
+        assert!(
+            h.rt.state
+                .snippet_store
+                .lock()
+                .unwrap()
+                .items()
+                .iter()
+                .any(|s| s.keyword == ";rcgreet")
+        );
+        assert!(
+            h.rt.state
+                .quicklinks
+                .lock()
+                .items()
+                .iter()
+                .any(|q| q.name == "Raycast Docs")
+        );
+        assert_eq!(h.saved().clipboard_shortcut, "shift+super+b");
+    }
+
+    #[test]
+    fn icon_theme_control_updates_and_persists() {
+        let mut h = Harness::new("icon-theme");
+        h.open_section(SettingsSection::Themes);
+        assert_eq!(h.rt.state.prefs.icon_theme, IconTheme::Colourful);
+
+        h.click("seg-icon-theme-1");
+        assert_eq!(h.rt.state.prefs.icon_theme, IconTheme::Tinted);
+        assert_eq!(h.saved().icon_theme, IconTheme::Tinted);
+
+        h.click("seg-icon-theme-2");
+        assert_eq!(h.rt.state.prefs.icon_theme, IconTheme::Accent);
+
+        h.click("seg-icon-theme-3");
+        assert_eq!(h.rt.state.prefs.icon_theme, IconTheme::Mono);
+        assert_eq!(h.saved().icon_theme, IconTheme::Mono);
+    }
+
+    #[test]
+    fn notch_position_alignment_and_without_notch_controls_persist() {
+        use launch_core::{NotchAlignment, NotchPosition, NotchWithoutNotch};
+
+        let mut h = Harness::new("notch-edge");
+        h.open_section(SettingsSection::Notch);
+
+        h.click("notch-position-1");
+        h.click("notch-alignment-0");
+        h.click("notch-without-0");
+
+        let saved = h.saved().notch;
+        assert_eq!(h.rt.state.prefs.notch.position, NotchPosition::Left);
+        assert_eq!(saved.position, NotchPosition::Left);
+        assert_eq!(saved.alignment, NotchAlignment::Start);
+        assert_eq!(saved.without_notch, NotchWithoutNotch::EdgeBar);
+    }
+
+    #[test]
+    fn multi_file_raycast_import_and_drop_files() {
+        let mut h = Harness::new("multi-drop");
+        let ql_path = h.dir.join("quicklinks.json");
+        let snip_path = h.dir.join("snippets.json");
+        std::fs::write(
+            &ql_path,
+            r#"[{"name":"Google Arg","link":"https://google.com/search?q={argument}"}]"#,
+        )
+        .expect("write quicklinks json");
+        std::fs::write(
+            &snip_path,
+            r#"[{"name":"Drop Snippet","keyword":"!drop","text":"hello world"}]"#,
+        )
+        .expect("write snippets json");
+
+        // Multi-file import via Snippets import path.
+        h.open_section(SettingsSection::Snippets);
+        assert!(h.has_key("snip-raycast-choose"));
+        let ql_arg = ql_path.clone();
+        let snip_arg = snip_path.clone();
+        h.rt.update(move |st, tx| {
+            start_raycast_import_from_paths(st, vec![ql_arg, snip_arg], tx);
+        });
+        h.frame();
+        assert!(
+            matches!(
+                &h.rt.state.ui.raycast_import_status,
+                Some((msg, false)) if msg.contains("Imported")
+            ),
+            "expected multi-file success status, got {:?}",
+            h.rt.state.ui.raycast_import_status
+        );
+        assert!(
+            h.rt.state
+                .quicklinks
+                .lock()
+                .items()
+                .iter()
+                .any(|q| q.name == "Google Arg"
+                    && q.url_template == "https://google.com/search?q={argument name=\"query\"}")
+        );
+        assert!(
+            h.rt.state
+                .snippet_store
+                .lock()
+                .unwrap()
+                .items()
+                .iter()
+                .any(|s| s.keyword == "!drop")
+        );
+
+        // Drag-and-drop onto General switches to Advanced and runs the importer cleanly.
+        let ql2 = h.dir.join("quicklinks2.json");
+        std::fs::write(
+            &ql2,
+            r#"[{"name":"Dropped Link","link":"https://example.com/{arg}"}]"#,
+        )
+        .expect("write dropped quicklinks json");
+        h.open_section(SettingsSection::General);
+        h.rt.drop_files(vec![ql2], None);
+        h.t += 0.016;
+        h.rt.frame(h.t);
+        h.frame();
+        assert_eq!(h.rt.state.ui.section, SettingsSection::Advanced);
+        assert!(
+            h.rt.state
+                .quicklinks
+                .lock()
+                .items()
+                .iter()
+                .any(|q| q.name == "Dropped Link")
+        );
+        assert!(matches!(
+            h.rt.state.ui.raycast_import_status,
+            Some((_, false))
+        ));
     }
 }

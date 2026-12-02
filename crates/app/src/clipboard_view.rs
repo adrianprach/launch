@@ -13,6 +13,7 @@ use crate::theme::{MONO_FAMILY, Palette};
 
 const CLIP_ROW_HEIGHT: f32 = 40.0;
 const PREVIEW_TEXT_MAX_CHARS: usize = 4_000;
+const ZOOM_TEXT_MAX_CHARS: usize = 40_000;
 
 pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> El {
     let scale = s.prefs.text_scale.factor();
@@ -177,15 +178,23 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         .child(list_body);
 
     let selected_item = s.selected_clipboard_item();
-    let preview_pane = render_preview_pane(s, selected_item.as_ref(), now_secs, scale, p);
+    let preview_pane = if s.clip_zoom {
+        el()
+    } else {
+        render_preview_pane(s, selected_item.as_ref(), now_secs, scale, p)
+    };
 
-    let split_body = row()
-        .key("clip-body")
-        .grow(1.0)
-        .min_h(0.0)
-        .child(list_pane)
-        .child(el().w(1.0).h_full().fill(p.separator))
-        .child(preview_pane);
+    let split_body = if s.clip_zoom {
+        render_zoom_pane(s, selected_item.as_ref(), now_secs, scale, p)
+    } else {
+        row()
+            .key("clip-body")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(list_pane)
+            .child(el().w(1.0).h_full().fill(p.separator))
+            .child(preview_pane)
+    };
 
     let context = if s.prefs.clipboard_enabled {
         format!("Clipboard History · {total_count} items")
@@ -254,8 +263,9 @@ fn render_filter_popover(current: ClipboardFilter, scale: f32, p: &Palette) -> E
         .fill(p.surface)
         .border(1.0, p.border)
         .shadow(8.0, 24.0, shadow_color)
-        .modal_tx(true, |s: &mut Launcher, _| {
+        .modal_tx(true, |s: &mut Launcher, tx| {
             s.clipboard_filter_open = false;
+            s.refocus_active_input(Some(tx));
         });
 
     for filter in ClipboardFilter::ALL {
@@ -273,9 +283,10 @@ fn render_filter_popover(current: ClipboardFilter, scale: f32, p: &Palette) -> E
             .justify_between()
             .fill(if active { p.hover } else { Color::TRANSPARENT })
             .hover(p.hover)
-            .on_press_tx(move |s: &mut Launcher, _| {
+            .on_press_tx(move |s: &mut Launcher, tx| {
                 s.set_clipboard_filter(filter);
                 s.clipboard_filter_open = false;
+                s.refocus_active_input(Some(tx));
             })
             .child(
                 text(label)
@@ -311,7 +322,8 @@ fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, scale: f32, 
         ClipboardKind::File => (1, Glyph::Document),
     };
 
-    let tile = render_tile_glyph(glyph, tile_size, 6.0, p.tile(tile_idx), p.accent_text);
+    let (tile_bg, tile_fg) = p.tile_pair(tile_idx);
+    let tile = render_tile_glyph(glyph, tile_size, 6.0, tile_bg, tile_fg);
 
     let mut row_el = row()
         .key(item.id.as_str())
@@ -325,6 +337,12 @@ fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, scale: f32, 
         .center_y()
         .fill(if on { p.hover } else { Color::TRANSPARENT })
         .hover(p.hover)
+        .drag_out({
+            let drag_id = item.id.clone();
+            move |s: &Launcher| s.clipboard_drag_item(&drag_id)
+        })
+        .on_drag_start(|s: &mut Launcher, _| s.on_clip_drag_start())
+        .on_drag_end(|s: &mut Launcher, outcome, tx| s.on_clip_drag_end(outcome, tx))
         .on_press_tx(move |s: &mut Launcher, tx| {
             let target_pos = {
                 let store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,17 +412,98 @@ fn render_preview_pane(
         .lh(20.0 * scale)
         .family(Family::Sans);
 
+    let preview_header = row()
+        .key("clip-preview-header")
+        .w_full()
+        .h((34.0 * scale).round())
+        .px(18.0)
+        .pt(6.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text("Preview")
+                .font(TextStyle::new(11.5 * scale, 600.0))
+                .color(p.text_faint),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("clip-zoom-btn")
+                        .role("button")
+                        .label("Quick Look")
+                        .h((24.0 * scale).round())
+                        .px(8.0)
+                        .gap(5.0)
+                        .radius(6.0)
+                        .center_y()
+                        .fill(p.surface)
+                        .border(1.0, p.border)
+                        .hover(p.hover)
+                        .on_press_tx(|s: &mut Launcher, tx| {
+                            s.toggle_clip_zoom(tx);
+                        })
+                        .child(crate::icons::render_glyph(
+                            Glyph::Expand,
+                            (13.0 * scale).round(),
+                            p.text_muted,
+                        ))
+                        .child(
+                            text("⌘L")
+                                .font(TextStyle::new(10.5 * scale, 500.0))
+                                .color(p.text_faint),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("clip-preview-btn")
+                        .role("button")
+                        .label(crate::clipboard_preview_action_label(item))
+                        .h((24.0 * scale).round())
+                        .px(8.0)
+                        .gap(5.0)
+                        .radius(6.0)
+                        .center_y()
+                        .fill(p.surface)
+                        .border(1.0, p.border)
+                        .hover(p.hover)
+                        .on_press_tx(|s: &mut Launcher, tx| {
+                            s.preview_selected_clipboard(tx);
+                        })
+                        .child(crate::icons::render_glyph(
+                            Glyph::Eye,
+                            (13.0 * scale).round(),
+                            p.text_muted,
+                        ))
+                        .child(
+                            text("Preview")
+                                .font(TextStyle::new(11.5 * scale, 500.0))
+                                .color(p.text),
+                        )
+                        .child(
+                            text("⌘Y")
+                                .font(TextStyle::new(10.5 * scale, 500.0))
+                                .color(p.text_faint),
+                        ),
+                ),
+        );
+
     let preview_area = match item.kind {
         ClipboardKind::Image => {
             if let Some(img) = s.clip_image_for(item).filter(|i| i.size().is_some()) {
+                let drag_id = item.id.clone();
                 col()
-                    .key("clip-image-preview")
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .padding(18.0)
+                    .px(18.0)
+                    .pt(8.0)
+                    .pb(14.0)
                     .child(
-                        el().w_full()
+                        el().key("clip-image-preview")
+                            .w_full()
                             .grow(1.0)
                             .min_h(120.0)
                             .radius(8.0)
@@ -412,6 +511,11 @@ fn render_preview_pane(
                             .border(1.0, p.border)
                             .padding(8.0)
                             .center()
+                            .drag_out(move |s: &Launcher| s.clipboard_drag_item(&drag_id))
+                            .on_drag_start(|s: &mut Launcher, _| s.on_clip_drag_start())
+                            .on_drag_end(|s: &mut Launcher, outcome, tx| {
+                                s.on_clip_drag_end(outcome, tx);
+                            })
                             .child(
                                 el().w_full()
                                     .h_full()
@@ -424,7 +528,9 @@ fn render_preview_pane(
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .padding(18.0)
+                    .px(18.0)
+                    .pt(8.0)
+                    .pb(14.0)
                     .center()
                     .child(
                         text(item.preview.clone())
@@ -449,7 +555,9 @@ fn render_preview_pane(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .padding(18.0)
+                .px(18.0)
+                .pt(8.0)
+                .pb(14.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -468,7 +576,9 @@ fn render_preview_pane(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .padding(18.0)
+                .px(18.0)
+                .pt(8.0)
+                .pb(14.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -531,9 +641,233 @@ fn render_preview_pane(
         .child(info_row("Copied", copied_age, scale, p));
 
     container
+        .child(preview_header)
         .child(preview_area)
         .child(el().h(1.0).w_full().fill(p.separator))
         .child(info_block)
+}
+
+/// In-app Quick Look: the selected item across the whole panel. Arrow keys still move the
+/// selection, ⌘L or Esc go back to the list, ⌘Y opens the item in Apple Preview.
+fn render_zoom_pane(
+    s: &Launcher,
+    item: Option<&ClipboardItem>,
+    now_secs: i64,
+    scale: f32,
+    p: &Palette,
+) -> El {
+    let container = col().key("clip-zoom").grow(1.0).min_w(0.0).min_h(0.0);
+    let Some(item) = item else {
+        return container.center().child(
+            text("Nothing to look at")
+                .font(TextStyle::new(13.0 * scale, 400.0))
+                .color(p.text_muted),
+        );
+    };
+
+    let (glyph, kind_label) = match item.kind {
+        ClipboardKind::Text => (Glyph::TextLines, "Text"),
+        ClipboardKind::Link => (Glyph::Link, "Link"),
+        ClipboardKind::Image => (Glyph::Image, "Image"),
+        ClipboardKind::File => (Glyph::Document, "File"),
+    };
+    let title = match item.kind {
+        ClipboardKind::File => item
+            .file_paths()
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.preview.clone()),
+        _ => item.preview.lines().next().unwrap_or("").to_owned(),
+    };
+
+    let header_button = |key: &'static str,
+                         label: &'static str,
+                         caps: &'static str,
+                         on_press: fn(&mut Launcher, &mut rune::Tx)| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .h((24.0 * scale).round())
+            .px(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .center_y()
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .hover(p.hover)
+            .on_press_tx(on_press)
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.5 * scale, 500.0))
+                    .color(p.text),
+            )
+            .child(
+                text(caps)
+                    .font(TextStyle::new(10.5 * scale, 500.0))
+                    .color(p.text_faint),
+            )
+    };
+
+    let header = row()
+        .key("clip-zoom-header")
+        .w_full()
+        .h((40.0 * scale).round())
+        .px(18.0)
+        .gap(10.0)
+        .center_y()
+        .child(crate::icons::render_glyph(
+            glyph,
+            (14.0 * scale).round(),
+            p.text_muted,
+        ))
+        .child(
+            text(format!("{kind_label} · {title}"))
+                .font(TextStyle::new(12.5 * scale, 600.0))
+                .color(p.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(header_button(
+            "clip-zoom-open",
+            crate::clipboard_preview_action_label(item),
+            "⌘Y",
+            |s, tx| {
+                s.preview_selected_clipboard(tx);
+            },
+        ))
+        .child(header_button("clip-zoom-close", "Back", "Esc", |s, tx| {
+            s.toggle_clip_zoom(tx);
+        }));
+
+    let mono = TextStyle::new(13.0 * scale, 400.0)
+        .lh(20.0 * scale)
+        .family(MONO_FAMILY);
+    let prose = TextStyle::new(14.5 * scale, 400.0)
+        .lh(22.0 * scale)
+        .family(Family::Sans);
+
+    let scroll_text = |display: String, style: TextStyle| {
+        col()
+            .key("clip-zoom-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(22.0)
+            .py(14.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(text(display).font(style).color(p.text).wrap())
+    };
+
+    let body = match item.kind {
+        ClipboardKind::Image | ClipboardKind::File
+            if let Some(img) = s.clip_zoom_image_for(item).filter(|i| i.size().is_some()) =>
+        {
+            col().w_full().grow(1.0).min_h(0.0).px(18.0).py(12.0).child(
+                el().key("clip-zoom-image")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .radius(8.0)
+                    .fill(p.surface)
+                    .border(1.0, p.border)
+                    .padding(8.0)
+                    .center()
+                    .child(
+                        el().w_full()
+                            .h_full()
+                            .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                    ),
+            )
+        }
+        ClipboardKind::Image => col().w_full().grow(1.0).min_h(0.0).center().child(
+            text(item.preview.clone())
+                .font(TextStyle::new(13.0 * scale, 400.0))
+                .color(p.text_muted),
+        ),
+        ClipboardKind::File => {
+            let paths = item.file_paths();
+            let display = if paths.is_empty() {
+                item.content.clone()
+            } else {
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            scroll_text(display, mono)
+        }
+        ClipboardKind::Text | ClipboardKind::Link => {
+            let style = if item.kind == ClipboardKind::Link || looks_like_code_or_url(&item.content)
+            {
+                mono
+            } else {
+                prose
+            };
+            scroll_text(truncate_zoom_text(&item.content), style)
+        }
+    };
+
+    let mut meta = vec![
+        item.source_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Local")
+            .to_owned(),
+        match item.kind {
+            ClipboardKind::Image => match (item.image_width, item.image_height) {
+                (Some(w), Some(h)) => format!("{w} × {h} · {}", format_bytes(item.byte_size)),
+                _ => format_bytes(item.byte_size),
+            },
+            ClipboardKind::File => {
+                let n = item.file_paths().len();
+                format!(
+                    "{n} {} · {}",
+                    if n == 1 { "file" } else { "files" },
+                    format_bytes(item.byte_size)
+                )
+            }
+            ClipboardKind::Text | ClipboardKind::Link => {
+                format!("{} chars", item.content.chars().count())
+            }
+        },
+    ];
+    meta.push(format!(
+        "Copied {}",
+        format_relative_age(now_secs, item.updated_at_secs)
+    ));
+    let footer = row()
+        .key("clip-zoom-meta")
+        .w_full()
+        .h((28.0 * scale).round())
+        .px(18.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(meta.join("  ·  "))
+                .font(TextStyle::new(11.5 * scale, 400.0))
+                .color(p.text_faint)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text("↑↓ browse")
+                .font(TextStyle::new(11.5 * scale, 400.0))
+                .color(p.text_faint),
+        );
+
+    container
+        .child(header)
+        .child(el().h(1.0).w_full().fill(p.separator))
+        .child(body)
+        .child(el().h(1.0).w_full().fill(p.separator))
+        .child(footer)
 }
 
 fn info_row(label: &'static str, value: String, scale: f32, p: &Palette) -> El {
@@ -569,6 +903,17 @@ fn looks_like_code_or_url(content: &str) -> bool {
     }
     let code_tokens = ["=>", "::", "->", "==", "!=", "();", "```", "</"];
     code_tokens.iter().any(|tok| trimmed.contains(tok))
+}
+
+fn truncate_zoom_text(s: &str) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(ZOOM_TEXT_MAX_CHARS).collect();
+    let remaining = chars.count();
+    if remaining == 0 {
+        collected
+    } else {
+        format!("{collected}\n\n… (+{remaining} more characters)")
+    }
 }
 
 fn truncate_preview_text(s: &str) -> String {

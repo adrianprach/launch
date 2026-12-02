@@ -288,6 +288,31 @@ impl NoteStore {
         id
     }
 
+    /// Imports an external note without disturbing `current_id`, skipping empty or exact-duplicate
+    /// bodies. Returns `true` if inserted and flushed to disk.
+    pub fn import_note(&mut self, body: String, pinned: bool, now_secs: i64) -> bool {
+        let trimmed = body.trim();
+        if trimmed.is_empty()
+            || self
+                .notes
+                .iter()
+                .any(|existing| existing.body.trim() == trimmed)
+        {
+            return false;
+        }
+        let id = self.fresh_id(now_secs);
+        let mut note = Note::new(id, body, now_secs);
+        note.pinned = pinned;
+        self.notes.push(note);
+        if self.current_id.is_none() {
+            self.current_id = self.notes.first().map(|n| n.id.clone());
+        }
+        self.sort_canonical();
+        self.dirty = true;
+        let _ = self.flush();
+        true
+    }
+
     /// Switches the current note. Drops the previous note if it is blank.
     pub fn set_current(&mut self, id: &str) -> bool {
         if self.get(id).is_none() {

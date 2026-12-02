@@ -8,6 +8,14 @@ pub fn pick_file(title: &str) -> Option<PathBuf> {
     platform::pick_file(title)
 }
 
+/// Opens a native file picker allowing multiple files and returns all selected paths.
+pub fn pick_files(title: &str) -> Vec<PathBuf> {
+    if cfg!(test) || rune::is_headless() {
+        return Vec::new();
+    }
+    platform::pick_files(title)
+}
+
 /// Opens a native folder picker and returns the selected directory path, if confirmed.
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
     if cfg!(test) || rune::is_headless() {
@@ -69,6 +77,28 @@ mod platform {
                     .map(|path| PathBuf::from(path.to_string()))
             } else {
                 None
+            }
+        })
+    }
+
+    pub(super) fn pick_files(title: &str) -> Vec<PathBuf> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Vec::new();
+        };
+        autoreleasepool(|_| {
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setTitle(Some(&NSString::from_str(title)));
+            panel.setCanChooseFiles(true);
+            panel.setCanChooseDirectories(false);
+            panel.setAllowsMultipleSelection(true);
+            if panel.runModal() == NSModalResponseOK {
+                panel
+                    .URLs()
+                    .iter()
+                    .filter_map(|url| url.path().map(|path| PathBuf::from(path.to_string())))
+                    .collect()
+            } else {
+                Vec::new()
             }
         })
     }
@@ -136,6 +166,10 @@ mod platform {
         None
     }
 
+    pub(super) fn pick_files(_title: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     pub(super) fn pick_folder(_title: &str) -> Option<PathBuf> {
         None
     }
@@ -152,6 +186,7 @@ mod tests {
     #[test]
     fn dialogs_are_no_op_in_tests() {
         assert!(pick_file("Select File").is_none());
+        assert!(pick_files("Select Files").is_empty());
         assert!(pick_folder("Select Folder").is_none());
         assert!(pick_application("Select Application").is_none());
         assert!(locate_application("com.apple.finder").is_none());

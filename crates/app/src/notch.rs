@@ -43,6 +43,24 @@ const SECTION_GAP: f32 = 12.0;
 /// Height of the panel's content below its top padding.
 const PANEL_CONTENT_H: f32 = CARD_H + CHIPS_H + TILES_H + LAST_H + 3.0 * SECTION_GAP;
 
+// --- Edge taskbar / dock geometry (points) ----------------------------------------------------
+
+pub const EDGE_TAB_THICK: f32 = 10.0;
+pub const EDGE_TAB_LEN_H: f32 = 96.0;
+pub const EDGE_TAB_LEN_V: f32 = 84.0;
+pub const EDGE_TAB_RADIUS: f32 = 8.0;
+pub const SIDE_CAF_SIZE: (f32, f32) = (44.0, 92.0);
+pub const SIDE_TOAST_SIZE: (f32, f32) = (176.0, 34.0);
+pub const BOTTOM_CAF_SIZE: (f32, f32) = (156.0, 30.0);
+pub const BOTTOM_TOAST_SIZE: (f32, f32) = (210.0, 30.0);
+pub const SIDE_PANEL_W: f32 = 340.0;
+const SIDE_CHIPS_H: f32 = 26.0;
+const SIDE_DISPLAY_H: f32 = 28.0;
+const SIDE_TILE_H: f32 = 58.0;
+const SIDE_TILE_GAP: f32 = 8.0;
+const SIDE_GAP: f32 = 10.0;
+const EDGE_MARGIN: f32 = 12.0;
+
 // --- Timing (seconds) -------------------------------------------------------------------------
 
 pub const TOAST_SECS: f64 = 1.5;
@@ -66,7 +84,7 @@ pub const DURATION_CHIPS: [(&str, Option<u32>); 6] = [
 
 // --- Settings ---------------------------------------------------------------------------------
 
-pub use launch_core::{NotchOpenOn, NotchSettings};
+pub use launch_core::{NotchAlignment, NotchOpenOn, NotchPosition, NotchSettings};
 
 // --- Inputs from the rest of the app ----------------------------------------------------------
 
@@ -175,6 +193,14 @@ pub enum Anchor {
     Notch { x: f32, width: f32, height: f32 },
     /// A display without a notch: the floating pill under the menu bar.
     Pill { screen_w: f32, menu_bar: f32 },
+    /// Docked edge taskbar/tab along Top, Left, Right or Bottom, expanding inward.
+    Edge {
+        edge: NotchPosition,
+        alignment: NotchAlignment,
+        screen_w: f32,
+        screen_h: f32,
+        menu_bar: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -274,9 +300,17 @@ const FOCUS_ROWS: [(usize, usize); 4] = [
     (FOCUS_TILE0, QUICK_TARGETS.len()),
     (FOCUS_PASTE, 1),
 ];
+const FOCUS_ROWS_VERTICAL: [(usize, usize); 6] = [
+    (FOCUS_TOGGLE, 1),
+    (FOCUS_CHIP0, DURATION_CHIPS.len()),
+    (FOCUS_DISPLAY, 1),
+    (FOCUS_TILE0, 2),
+    (FOCUS_TILE0 + 2, 2),
+    (FOCUS_PASTE, 1),
+];
 
-fn focus_row(idx: usize) -> (usize, usize) {
-    for (r, (start, len)) in FOCUS_ROWS.iter().enumerate() {
+fn focus_row_in(rows: &[(usize, usize)], idx: usize) -> (usize, usize) {
+    for (r, (start, len)) in rows.iter().enumerate() {
         if idx >= *start && idx < start + len {
             return (r, idx - start);
         }
@@ -285,18 +319,31 @@ fn focus_row(idx: usize) -> (usize, usize) {
 }
 
 /// Moves keyboard focus: `dx` within a row, `dy` between rows (keeping the relative column).
+#[cfg(test)]
 pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
-    let (r, c) = focus_row(idx);
-    let (start, len) = FOCUS_ROWS[r];
+    move_focus_in(&FOCUS_ROWS, idx, dx, dy)
+}
+
+fn move_focus_for(idx: usize, dx: i32, dy: i32, vertical: bool) -> usize {
+    if vertical {
+        move_focus_in(&FOCUS_ROWS_VERTICAL, idx, dx, dy)
+    } else {
+        move_focus_in(&FOCUS_ROWS, idx, dx, dy)
+    }
+}
+
+fn move_focus_in(rows: &[(usize, usize)], idx: usize, dx: i32, dy: i32) -> usize {
+    let (r, c) = focus_row_in(rows, idx);
+    let (start, len) = rows[r];
     if dy == 0 {
         let c = (c as i32 + dx).clamp(0, len as i32 - 1) as usize;
         return start + c;
     }
-    let nr = (r as i32 + dy).clamp(0, FOCUS_ROWS.len() as i32 - 1) as usize;
+    let nr = (r as i32 + dy).clamp(0, rows.len() as i32 - 1) as usize;
     if nr == r {
         return idx;
     }
-    let (nstart, nlen) = FOCUS_ROWS[nr];
+    let (nstart, nlen) = rows[nr];
     let rel = if len <= 1 {
         0.0
     } else {
@@ -415,6 +462,41 @@ impl NotchState {
         )
     }
 
+    fn is_edge(&self) -> bool {
+        matches!(
+            self.placement,
+            Some(SlotPlacement {
+                anchor: Anchor::Edge { .. },
+                ..
+            })
+        )
+    }
+
+    fn edge_position(&self) -> NotchPosition {
+        match self.placement.map(|p| p.anchor) {
+            Some(Anchor::Edge { edge, .. }) => edge,
+            _ => NotchPosition::Top,
+        }
+    }
+
+    fn is_vertical_edge(&self) -> bool {
+        matches!(
+            self.edge_position(),
+            NotchPosition::Left | NotchPosition::Right
+        )
+    }
+
+    fn side_panel_height() -> f32 {
+        PILL_PANEL_TOP
+            + CARD_H
+            + SIDE_CHIPS_H
+            + SIDE_DISPLAY_H
+            + (2.0 * SIDE_TILE_H + SIDE_TILE_GAP)
+            + LAST_H
+            + 4.0 * SIDE_GAP
+            + PANEL_BOTTOM
+    }
+
     /// What the collapsed shape shows now.
     pub fn face(&self) -> Face {
         if let Some((toast, _)) = &self.toast {
@@ -432,7 +514,10 @@ impl NotchState {
     }
 
     fn panel_height(&self) -> f32 {
-        let top = if self.is_pill() {
+        if self.is_vertical_edge() {
+            return Self::side_panel_height();
+        }
+        let top = if self.is_pill() || self.is_edge() {
             PILL_PANEL_TOP
         } else {
             PANEL_TOP
@@ -489,23 +574,114 @@ impl NotchState {
                     }
                 }
             }
+            Anchor::Edge { edge, .. } => {
+                let vertical = matches!(edge, NotchPosition::Left | NotchPosition::Right);
+                if self.expanded.is_some() {
+                    Some(ShapeBox {
+                        w: if vertical { SIDE_PANEL_W } else { PANEL_W },
+                        h: self.panel_height(),
+                        r: PANEL_RADIUS,
+                    })
+                } else if vertical {
+                    Some(match face {
+                        Face::Idle => ShapeBox {
+                            w: EDGE_TAB_THICK,
+                            h: EDGE_TAB_LEN_V,
+                            r: EDGE_TAB_RADIUS,
+                        },
+                        Face::Caffeinate { .. } => ShapeBox {
+                            w: SIDE_CAF_SIZE.0,
+                            h: SIDE_CAF_SIZE.1,
+                            r: RADIUS,
+                        },
+                        Face::Toast(_) => ShapeBox {
+                            w: SIDE_TOAST_SIZE.0,
+                            h: SIDE_TOAST_SIZE.1,
+                            r: RADIUS,
+                        },
+                    })
+                } else {
+                    Some(match face {
+                        Face::Idle => ShapeBox {
+                            w: EDGE_TAB_LEN_H,
+                            h: EDGE_TAB_THICK,
+                            r: EDGE_TAB_RADIUS,
+                        },
+                        Face::Caffeinate { .. } => ShapeBox {
+                            w: BOTTOM_CAF_SIZE.0,
+                            h: BOTTOM_CAF_SIZE.1,
+                            r: RADIUS,
+                        },
+                        Face::Toast(_) => ShapeBox {
+                            w: BOTTOM_TOAST_SIZE.0,
+                            h: BOTTOM_TOAST_SIZE.1,
+                            r: RADIUS,
+                        },
+                    })
+                }
+            }
         }
     }
 
     /// The window rect that holds `b` on this slot's display.
     pub fn frame_for(&self, b: ShapeBox) -> Option<FrameRect> {
         let placement = self.placement?;
-        let (cx, y) = match placement.anchor {
-            Anchor::Notch { x, width, .. } => (x + width / 2.0, 0.0),
-            Anchor::Pill { screen_w, menu_bar } => (screen_w / 2.0, menu_bar + PILL_GAP),
-        };
         let w = b.w.round();
-        Some(FrameRect {
-            x: (cx - w / 2.0).round(),
-            y,
-            w,
-            h: b.h.round(),
-        })
+        let h = b.h.round();
+        match placement.anchor {
+            Anchor::Notch { x, width, .. } => Some(FrameRect {
+                x: (x + width / 2.0 - w / 2.0).round(),
+                y: 0.0,
+                w,
+                h,
+            }),
+            Anchor::Pill { screen_w, menu_bar } => Some(FrameRect {
+                x: (screen_w / 2.0 - w / 2.0).round(),
+                y: menu_bar + PILL_GAP,
+                w,
+                h,
+            }),
+            Anchor::Edge {
+                edge,
+                alignment,
+                screen_w,
+                screen_h,
+                menu_bar,
+            } => {
+                let frac = match alignment {
+                    NotchAlignment::Start => 0.22,
+                    NotchAlignment::Center => 0.50,
+                    NotchAlignment::End => 0.78,
+                };
+                let (x, y) = match edge {
+                    NotchPosition::Top | NotchPosition::Bottom => {
+                        let max_x = (screen_w - w - EDGE_MARGIN).max(0.0);
+                        let min_x = EDGE_MARGIN.min(max_x);
+                        let x = (screen_w * frac - w / 2.0).clamp(min_x, max_x).round();
+                        let y = if edge == NotchPosition::Top {
+                            0.0
+                        } else {
+                            (screen_h - h).max(0.0).round()
+                        };
+                        (x, y)
+                    }
+                    NotchPosition::Left | NotchPosition::Right => {
+                        let usable_top = menu_bar;
+                        let min_y = usable_top + EDGE_MARGIN;
+                        let max_y = (screen_h - h - EDGE_MARGIN).max(min_y);
+                        let cy = usable_top + (screen_h - usable_top).max(0.0) * frac;
+                        let y = (cy - h / 2.0).clamp(min_y, max_y).round();
+                        let x = if edge == NotchPosition::Left {
+                            0.0
+                        } else {
+                            (screen_w - w).max(0.0).round()
+                        };
+                        (x, y)
+                    }
+                };
+                Some(FrameRect { x, y, w, h })
+            }
+        }
     }
 
     /// Re-targets the shape after any state change: starts the spring, grows the window first
@@ -536,6 +712,19 @@ impl NotchState {
                     w: width,
                     h: height,
                     r: RADIUS,
+                },
+                Some(Anchor::Edge {
+                    edge: NotchPosition::Left | NotchPosition::Right,
+                    ..
+                }) => ShapeBox {
+                    w: EDGE_TAB_THICK,
+                    h: EDGE_TAB_LEN_V,
+                    r: EDGE_TAB_RADIUS,
+                },
+                Some(Anchor::Edge { .. }) => ShapeBox {
+                    w: EDGE_TAB_LEN_H,
+                    h: EDGE_TAB_THICK,
+                    r: EDGE_TAB_RADIUS,
                 },
                 _ => ShapeBox {
                     w: target.w * 0.6,
@@ -859,7 +1048,7 @@ impl NotchState {
             }
             _ => return false,
         };
-        self.focus = move_focus(self.focus, dx, dy);
+        self.focus = move_focus_for(self.focus, dx, dy, self.is_vertical_edge());
         self.keyboard_focus = true;
         true
     }
@@ -957,21 +1146,47 @@ fn progress_ring(fraction: f32, size: f32, color: Color) -> El {
         .child(el().size(size, size).absolute(0.0, 0.0).shape(arc))
 }
 
-/// The two wings beside the notch (or the pill's single row).
+/// The two wings beside the notch, the pill's single row, or a side-edge indicator.
 fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
     let p = &s.palette.get();
     let (notch_w, h) = match s.placement.map(|p| p.anchor) {
         Some(Anchor::Notch { width, height, .. }) => (width, height),
         _ => (0.0, b.h),
     };
+    let vertical = s.is_vertical_edge();
     let (left, right): (El, El) = match s.face() {
-        Face::Idle => return el(),
+        Face::Idle => {
+            if !s.is_edge() {
+                return el();
+            }
+            let grabber_alpha = if s.hovering { 0.65 } else { 0.30 };
+            let grabber = if vertical {
+                el().w(3.0).h(32.0).radius(1.5).fill(white(grabber_alpha))
+            } else {
+                el().w(36.0).h(3.0).radius(1.5).fill(white(grabber_alpha))
+            };
+            return el().w(b.w).h(b.h).center().child(grabber);
+        }
         Face::Caffeinate {
             remaining,
             fraction,
             ending,
         } => {
-            let cup = render_glyph(Glyph::Cup, 16.0, p.warning);
+            let cup = render_glyph(Glyph::Cup, if vertical { 15.0 } else { 16.0 }, p.warning);
+            if vertical {
+                let mut stack = col().gap(6.0).center().child(cup);
+                stack = match remaining {
+                    None => stack.child(label("∞", 15.0, 500.0, white(0.92))),
+                    Some(r) => {
+                        let color = if ending { p.danger } else { white(0.92) };
+                        let ring_color = if ending { p.danger } else { p.warning };
+                        stack
+                            .child(progress_ring(fraction, 14.0, ring_color))
+                            .child(label(remaining_label(r), 11.0, 600.0, color))
+                    }
+                };
+                return el().w(b.w).h(b.h).center().child(stack);
+            }
             let right = match remaining {
                 None => row().child(label("∞", 16.0, 500.0, white(0.92))),
                 Some(r) => {
@@ -994,10 +1209,26 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
                 ToastKind::Copied => Glyph::Check,
                 ToastKind::Snippet => Glyph::Code,
             };
-            (
-                render_glyph(glyph, 15.0, p.success),
-                label(t.text, 12.5, 500.0, white(0.92)),
-            )
+            let icon = render_glyph(glyph, 15.0, p.success);
+            if vertical {
+                return row()
+                    .w(b.w)
+                    .h(b.h)
+                    .px(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon)
+                    .child(
+                        text(t.text)
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(white(0.92))
+                            .single_line()
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    );
+            }
+            (icon, label(t.text, 12.5, 500.0, white(0.92)))
         }
     };
     if notch_w > 0.0 {
@@ -1064,12 +1295,59 @@ fn keycaps(hint: &str) -> El {
     r
 }
 
+fn render_quick_tile(
+    p: &Palette,
+    i: usize,
+    target: QuickTarget,
+    hint: &str,
+    focused: bool,
+    tile_h: f32,
+) -> El {
+    let idx = FOCUS_TILE0 + i;
+    let (py, gap) = if tile_h <= SIDE_TILE_H {
+        (7.0, 4.0)
+    } else {
+        (9.0, 6.0)
+    };
+    let (tile_bg, tile_fg) = p.notch_tile_pair(target.tile_index());
+    let tile = col()
+        .key(format!("notch-tile-{i}"))
+        .role("button")
+        .label(format!("Open {}", target.label()))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(tile_h)
+        .px(10.0)
+        .py(py)
+        .gap(gap)
+        .radius(14.0)
+        .fill(white(0.07))
+        .hover(white(0.12))
+        .child(
+            row()
+                .center_y()
+                .justify_between()
+                .child(render_tile_glyph(
+                    target.glyph(),
+                    24.0,
+                    7.0,
+                    tile_bg,
+                    tile_fg,
+                ))
+                .child(if hint.is_empty() { el() } else { keycaps(hint) }),
+        )
+        .child(label(target.label(), 12.5, 600.0, white(0.9)))
+        .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx));
+    focus_ring(focused, p, 14.0)(tile)
+}
+
 fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
     let p = &s.palette.get();
     let kf = s.keyboard_focus;
     let focused = |i: usize| kf && s.focus == i;
     let active = s.caf.is_active_at(s.now_secs);
-    let top = if s.is_pill() {
+    let vertical = s.is_vertical_edge();
+    let top = if s.is_pill() || s.is_edge() {
         PILL_PANEL_TOP
     } else {
         PANEL_TOP
@@ -1106,6 +1384,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
                 .child(label(
                     if active { "Awake" } else { "Asleep normally" },
@@ -1113,16 +1392,18 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                     600.0,
                     white(0.95),
                 ))
-                .child(label(
-                    if active {
+                .child(
+                    text(if active {
                         status
                     } else {
                         "Caffeinate is off".to_owned()
-                    },
-                    12.0,
-                    400.0,
-                    white(0.55),
-                )),
+                    })
+                    .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
+                    .color(white(0.55))
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0),
+                ),
         )
         .child(focus_ring(focused(FOCUS_TOGGLE), p, 12.0)(
             el().key("notch-caf-toggle")
@@ -1146,6 +1427,139 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
     } else {
         None
     };
+
+    // 4. Last copied.
+    let last = s.last_copied.as_deref().map(|t| {
+        t.lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>()
+    });
+    let last_row = focus_ring(focused(FOCUS_PASTE), p, 10.0)(
+        row()
+            .key("notch-last-copied")
+            .role("button")
+            .label("Paste last copied")
+            .h(LAST_H)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(10.0)
+            .fill(white(0.05))
+            .hover(white(0.1))
+            .child(label("Last copied", 11.5, 500.0, white(0.45)))
+            .child(
+                text(last.clone().unwrap_or_else(|| "Nothing yet".to_owned()))
+                    .font(TextStyle::new(12.0, 400.0).family(MONO_FAMILY))
+                    .color(if last.is_some() {
+                        white(0.9)
+                    } else {
+                        white(0.4)
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(label("↵ paste", 11.5, 500.0, white(0.5)))
+            .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_PASTE, tx)),
+    );
+
+    if vertical {
+        let mut chips_row = row().h(SIDE_CHIPS_H).gap(5.0).center_y();
+        for (i, (name, _)) in DURATION_CHIPS.iter().enumerate() {
+            let sel = selected_chip == Some(i);
+            let idx = FOCUS_CHIP0 + i;
+            chips_row = chips_row.child(focus_ring(focused(idx), p, 8.0)(
+                el().key(format!("notch-chip-{i}"))
+                    .role("button")
+                    .label(format!("Caffeinate for {name}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(26.0)
+                    .px(4.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(if sel { p.warning } else { white(0.08) })
+                    .child(label(
+                        *name,
+                        12.0,
+                        600.0,
+                        if sel { BLACK } else { white(0.85) },
+                    ))
+                    .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
+            ));
+        }
+
+        let display_row = focus_ring(focused(FOCUS_DISPLAY), p, 8.0)(
+            row()
+                .key("notch-display-on")
+                .role("switch")
+                .label("Display on")
+                .checked(s.caf.keep_display)
+                .h(SIDE_DISPLAY_H)
+                .px(4.0)
+                .center_y()
+                .justify_between()
+                .child(label("Display on", 12.0, 500.0, white(0.75)))
+                .child(panel_toggle(s.caf.keep_display, p))
+                .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_DISPLAY, tx)),
+        );
+
+        let tiles_row1 = row()
+            .h(SIDE_TILE_H)
+            .gap(SIDE_TILE_GAP)
+            .child(render_quick_tile(
+                p,
+                0,
+                QUICK_TARGETS[0],
+                &s.tile_hotkeys[0],
+                focused(FOCUS_TILE0),
+                SIDE_TILE_H,
+            ))
+            .child(render_quick_tile(
+                p,
+                1,
+                QUICK_TARGETS[1],
+                &s.tile_hotkeys[1],
+                focused(FOCUS_TILE0 + 1),
+                SIDE_TILE_H,
+            ));
+        let tiles_row2 = row()
+            .h(SIDE_TILE_H)
+            .gap(SIDE_TILE_GAP)
+            .child(render_quick_tile(
+                p,
+                2,
+                QUICK_TARGETS[2],
+                &s.tile_hotkeys[2],
+                focused(FOCUS_TILE0 + 2),
+                SIDE_TILE_H,
+            ))
+            .child(render_quick_tile(
+                p,
+                3,
+                QUICK_TARGETS[3],
+                &s.tile_hotkeys[3],
+                focused(FOCUS_TILE0 + 3),
+                SIDE_TILE_H,
+            ));
+        let tiles_grid = col().gap(SIDE_TILE_GAP).child(tiles_row1).child(tiles_row2);
+
+        return col()
+            .w(b.w)
+            .pt(top)
+            .px(PANEL_SIDE)
+            .pb(PANEL_BOTTOM)
+            .gap(SIDE_GAP)
+            .child(card)
+            .child(chips_row)
+            .child(display_row)
+            .child(tiles_grid)
+            .child(last_row);
+    }
+
     let mut chips = row().h(CHIPS_H).gap(6.0).center_y();
     for (i, (name, _)) in DURATION_CHIPS.iter().enumerate() {
         let sel = selected_chip == Some(i);
@@ -1186,76 +1600,16 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
 
     // 3. Quick-launch tiles.
     let mut tiles = row().h(TILES_H).gap(8.0);
-    for (i, target) in QUICK_TARGETS.iter().enumerate() {
-        let idx = FOCUS_TILE0 + i;
-        let hint = &s.tile_hotkeys[i];
-        let mut tile = col()
-            .key(format!("notch-tile-{i}"))
-            .role("button")
-            .label(format!("Open {}", target.label()))
-            .grow(1.0)
-            .h(TILES_H)
-            .px(10.0)
-            .py(9.0)
-            .gap(6.0)
-            .radius(14.0)
-            .fill(white(0.07))
-            .hover(white(0.12))
-            .child(
-                row()
-                    .center_y()
-                    .justify_between()
-                    .child(render_tile_glyph(
-                        target.glyph(),
-                        24.0,
-                        7.0,
-                        p.tile(target.tile_index()),
-                        BLACK,
-                    ))
-                    .child(if hint.is_empty() { el() } else { keycaps(hint) }),
-            )
-            .child(label(target.label(), 12.5, 600.0, white(0.9)))
-            .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx));
-        tile = focus_ring(focused(idx), p, 14.0)(tile);
-        tiles = tiles.child(tile);
+    for (i, &target) in QUICK_TARGETS.iter().enumerate() {
+        tiles = tiles.child(render_quick_tile(
+            p,
+            i,
+            target,
+            &s.tile_hotkeys[i],
+            focused(FOCUS_TILE0 + i),
+            TILES_H,
+        ));
     }
-
-    // 4. Last copied.
-    let last = s.last_copied.as_deref().map(|t| {
-        t.lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(80)
-            .collect::<String>()
-    });
-    let last_row = focus_ring(focused(FOCUS_PASTE), p, 10.0)(
-        row()
-            .key("notch-last-copied")
-            .role("button")
-            .label("Paste last copied")
-            .h(LAST_H)
-            .px(12.0)
-            .gap(10.0)
-            .center_y()
-            .radius(10.0)
-            .fill(white(0.05))
-            .hover(white(0.1))
-            .child(label("Last copied", 11.5, 500.0, white(0.45)))
-            .child(
-                text(last.clone().unwrap_or_else(|| "Nothing yet".to_owned()))
-                    .font(TextStyle::new(12.0, 400.0).family(MONO_FAMILY))
-                    .color(if last.is_some() {
-                        white(0.9)
-                    } else {
-                        white(0.4)
-                    })
-                    .single_line()
-                    .grow(1.0),
-            )
-            .child(label("↵ paste", 11.5, 500.0, white(0.5)))
-            .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_PASTE, tx)),
-    );
 
     col()
         .w(b.w)
@@ -1269,11 +1623,32 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         .child(last_row)
 }
 
-/// The black shape at its current animated size, top-centred in the window.
+/// The black shape at its current animated size, docked to the configured screen edge.
 fn shape_el(s: &NotchState) -> El {
     let b = s.shape;
-    let pill = s.is_pill();
-    let corners = if pill { [b.r; 4] } else { [0.0, 0.0, b.r, b.r] };
+    let corners = match s.placement.map(|p| p.anchor) {
+        Some(Anchor::Pill { .. }) => [b.r; 4],
+        Some(Anchor::Edge {
+            edge: NotchPosition::Bottom,
+            ..
+        }) => [b.r, b.r, 0.0, 0.0],
+        Some(Anchor::Edge {
+            edge: NotchPosition::Left,
+            ..
+        }) => [0.0, b.r, b.r, 0.0],
+        Some(Anchor::Edge {
+            edge: NotchPosition::Right,
+            ..
+        }) => [b.r, 0.0, 0.0, b.r],
+        Some(
+            Anchor::Notch { .. }
+            | Anchor::Edge {
+                edge: NotchPosition::Top,
+                ..
+            },
+        )
+        | None => [0.0, 0.0, b.r, b.r],
+    };
     let mut shape = el()
         .key("notch-shape")
         .label("Notch")
@@ -1302,7 +1677,13 @@ fn shape_el(s: &NotchState) -> El {
     let content = if s.expanded.is_some() {
         // Content appears once the panel is most of the way open.
         let open = s.anim.map_or(1.0, |a| {
-            ((b.h - a.from.h) / (a.to.h - a.from.h).max(1.0)).clamp(0.0, 1.0)
+            let dw = (a.to.w - a.from.w).abs();
+            let dh = (a.to.h - a.from.h).abs();
+            if dw > dh {
+                ((b.w - a.from.w) / (a.to.w - a.from.w).max(1.0)).clamp(0.0, 1.0)
+            } else {
+                ((b.h - a.from.h) / (a.to.h - a.from.h).max(1.0)).clamp(0.0, 1.0)
+            }
         });
         expanded_content(s, s.anim.map_or(b, |a| a.to)).opacity(open)
     } else {
@@ -1320,11 +1701,40 @@ pub fn notch_view(s: &NotchState, cx: &mut rune::Cx<NotchState>) -> El {
                 .palette(&theme.prefs, &theme.data_dir, cx.system_dark());
         s.palette.set(palette);
     }
-    let shape = el()
-        .w_full()
-        .h_full()
-        .items_start()
-        .child(row().w_full().justify_center().child(shape_el(s)));
+    let shape = match s.placement.map(|p| p.anchor) {
+        Some(Anchor::Edge {
+            edge: NotchPosition::Bottom,
+            ..
+        }) => col()
+            .w_full()
+            .h_full()
+            .justify_end()
+            .items_center()
+            .child(shape_el(s)),
+        Some(Anchor::Edge {
+            edge: NotchPosition::Left,
+            ..
+        }) => row()
+            .w_full()
+            .h_full()
+            .justify_start()
+            .center_y()
+            .child(shape_el(s)),
+        Some(Anchor::Edge {
+            edge: NotchPosition::Right,
+            ..
+        }) => row()
+            .w_full()
+            .h_full()
+            .justify_end()
+            .center_y()
+            .child(shape_el(s)),
+        _ => el()
+            .w_full()
+            .h_full()
+            .items_start()
+            .child(row().w_full().justify_center().child(shape_el(s))),
+    };
     if !s.scene_backdrop {
         return shape;
     }
@@ -1337,10 +1747,9 @@ fn scene_backdrop(s: &NotchState, overlay: El) -> El {
     let p = &s.palette.get();
     let (menu_h, hw) = match s.placement.map(|p| p.anchor) {
         Some(Anchor::Notch { width, height, .. }) => (height, Some(width)),
-        Some(Anchor::Pill { menu_bar, .. }) => (menu_bar, None),
+        Some(Anchor::Pill { menu_bar, .. } | Anchor::Edge { menu_bar, .. }) => (menu_bar, None),
         None => (24.0, None),
     };
-    let top = s.frame.map_or(0.0, |f| f.y);
     let mut bar = row()
         .w_full()
         .h(menu_h)
@@ -1369,11 +1778,16 @@ fn scene_backdrop(s: &NotchState, overlay: El) -> El {
             ),
         );
     }
+    let overlay_layer = if let Some(f) = s.frame {
+        el().absolute(f.x, f.y).w(f.w).h(f.h).child(overlay)
+    } else {
+        el().absolute(0.0, 0.0).w_full().h_full().child(overlay)
+    };
     el().w_full()
         .h_full()
         .linear_gradient(160.0, [(0.0, p.accent), (1.0, p.bg)])
         .child(bar)
-        .child(el().absolute(0.0, top).w_full().h_full().child(overlay))
+        .child(overlay_layer)
 }
 
 // --- Headless preview ---------------------------------------------------------------------------
@@ -1450,6 +1864,23 @@ fn timed(s: &mut NotchState, elapsed_min: i64, left_min: i64) {
     };
 }
 
+fn load_edge_scene(s: &mut NotchState, edge: NotchPosition, alignment: NotchAlignment) {
+    load_scene(s, true);
+    s.settings.position = edge;
+    s.settings.alignment = alignment;
+    s.settings.without_notch = launch_core::NotchWithoutNotch::EdgeBar;
+    s.placement = Some(SlotPlacement {
+        display_id: 1,
+        anchor: Anchor::Edge {
+            edge,
+            alignment,
+            screen_w: PREVIEW_SIZE.0,
+            screen_h: PREVIEW_SIZE.1,
+            menu_bar: 25.0,
+        },
+    });
+}
+
 pub fn build_preview_app() -> rune::App<NotchState> {
     let spec = rune::AppSpec::<NotchState> {
         scenes: &[
@@ -1500,6 +1931,33 @@ pub fn build_preview_app() -> rune::App<NotchState> {
             ("notch-pill", |s| {
                 load_scene(s, true);
                 timed(s, 18, 42);
+                s.settle();
+            }),
+            ("notch-top-edge", |s| {
+                load_edge_scene(s, NotchPosition::Top, NotchAlignment::Center);
+                s.settle();
+            }),
+            ("notch-left", |s| {
+                load_edge_scene(s, NotchPosition::Left, NotchAlignment::Center);
+                timed(s, 18, 42);
+                s.settle();
+            }),
+            ("notch-left-expanded", |s| {
+                load_edge_scene(s, NotchPosition::Left, NotchAlignment::Center);
+                timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-right-expanded", |s| {
+                load_edge_scene(s, NotchPosition::Right, NotchAlignment::Center);
+                timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-bottom-expanded", |s| {
+                load_edge_scene(s, NotchPosition::Bottom, NotchAlignment::Center);
+                timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hover);
                 s.settle();
             }),
         ],
@@ -1705,5 +2163,176 @@ mod tests {
     fn ring_arc_ends_where_expected() {
         assert_eq!(ring_svg(0.25), "M 12 3 A 9 9 0 0 1 21 12");
         assert!(ring_svg(0.75).contains(" 0 1 1 "), "large arc past half");
+    }
+
+    #[test]
+    fn edge_anchors_position_and_pop_out_direction() {
+        for edge in [
+            NotchPosition::Top,
+            NotchPosition::Bottom,
+            NotchPosition::Left,
+            NotchPosition::Right,
+        ] {
+            let mut s = state(Anchor::Edge {
+                edge,
+                alignment: NotchAlignment::Center,
+                screen_w: 1920.0,
+                screen_h: 1080.0,
+                menu_bar: 25.0,
+            });
+            s.settle();
+            let idle = s.frame.expect("idle edge tab stays mounted");
+            match edge {
+                NotchPosition::Left => {
+                    assert_eq!(idle.x, 0.0);
+                    assert_eq!(idle.w, EDGE_TAB_THICK);
+                    assert_eq!(idle.h, EDGE_TAB_LEN_V);
+                }
+                NotchPosition::Right => {
+                    assert_eq!(idle.x + idle.w, 1920.0);
+                    assert_eq!(idle.w, EDGE_TAB_THICK);
+                    assert_eq!(idle.h, EDGE_TAB_LEN_V);
+                }
+                NotchPosition::Bottom => {
+                    assert_eq!(idle.y + idle.h, 1080.0);
+                    assert_eq!(idle.w, EDGE_TAB_LEN_H);
+                    assert_eq!(idle.h, EDGE_TAB_THICK);
+                }
+                NotchPosition::Top => {
+                    assert_eq!(idle.y, 0.0);
+                    assert_eq!(idle.w, EDGE_TAB_LEN_H);
+                    assert_eq!(idle.h, EDGE_TAB_THICK);
+                }
+            }
+
+            s.expanded = Some(OpenedBy::Click);
+            s.settle();
+            let open = s.frame.expect("expanded edge drawer");
+            match edge {
+                NotchPosition::Left => {
+                    assert_eq!(open.x, 0.0);
+                    assert_eq!(open.w, SIDE_PANEL_W);
+                }
+                NotchPosition::Right => {
+                    assert_eq!(open.x + open.w, 1920.0);
+                    assert_eq!(open.w, SIDE_PANEL_W);
+                }
+                NotchPosition::Bottom => {
+                    assert_eq!(open.y + open.h, 1080.0);
+                    assert_eq!(open.w, PANEL_W);
+                }
+                NotchPosition::Top => {
+                    assert_eq!(open.y, 0.0);
+                    assert_eq!(open.w, PANEL_W);
+                    assert_eq!(
+                        open.h,
+                        (PILL_PANEL_TOP + PANEL_CONTENT_H + PANEL_BOTTOM).round()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_alignment_start_center_end_and_clamping() {
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for alignment in [
+            NotchAlignment::Start,
+            NotchAlignment::Center,
+            NotchAlignment::End,
+        ] {
+            let mut hb = state(Anchor::Edge {
+                edge: NotchPosition::Bottom,
+                alignment,
+                screen_w: 1920.0,
+                screen_h: 1080.0,
+                menu_bar: 25.0,
+            });
+            hb.expanded = Some(OpenedBy::Click);
+            hb.settle();
+            xs.push(hb.frame.expect("bottom frame").x);
+
+            let mut hl = state(Anchor::Edge {
+                edge: NotchPosition::Left,
+                alignment,
+                screen_w: 1920.0,
+                screen_h: 1080.0,
+                menu_bar: 25.0,
+            });
+            hl.expanded = Some(OpenedBy::Click);
+            hl.settle();
+            ys.push(hl.frame.expect("left frame").y);
+        }
+        assert!(
+            xs[0] < xs[1] && xs[1] < xs[2],
+            "expected Start < Center < End x: {xs:?}"
+        );
+        assert!(
+            ys[0] < ys[1] && ys[1] < ys[2],
+            "expected Start < Center < End y: {ys:?}"
+        );
+
+        // Tiny screen must clamp safely without panicking.
+        for edge in [NotchPosition::Left, NotchPosition::Bottom] {
+            let mut tiny = state(Anchor::Edge {
+                edge,
+                alignment: NotchAlignment::End,
+                screen_w: 200.0,
+                screen_h: 200.0,
+                menu_bar: 25.0,
+            });
+            tiny.expanded = Some(OpenedBy::Click);
+            tiny.settle();
+            assert!(tiny.frame.is_some());
+        }
+    }
+
+    #[test]
+    fn vertical_focus_navigation_covers_six_rows() {
+        assert_eq!(move_focus_for(FOCUS_TOGGLE, 0, 1, true), FOCUS_CHIP0);
+        assert_eq!(move_focus_for(FOCUS_CHIP0, 0, 1, true), FOCUS_DISPLAY);
+        assert_eq!(move_focus_for(FOCUS_DISPLAY, 0, 1, true), FOCUS_TILE0);
+        assert_eq!(move_focus_for(FOCUS_TILE0 + 1, 0, 1, true), FOCUS_TILE0 + 3);
+        assert_eq!(
+            move_focus_for(FOCUS_TILE0 + 3, -1, 0, true),
+            FOCUS_TILE0 + 2
+        );
+        assert_eq!(move_focus_for(FOCUS_TILE0 + 2, 0, 1, true), FOCUS_PASTE);
+        assert_eq!(move_focus_for(FOCUS_PASTE, 0, -1, true), FOCUS_TILE0 + 2);
+    }
+
+    #[test]
+    fn notch_tile_pair_handles_all_icon_themes() {
+        let colourful = crate::theme::bundled_palette_with_icons(
+            launch_core::ThemeRef::tokyo_night().as_str(),
+            4,
+            launch_core::IconTheme::Colourful,
+        );
+        let tinted = crate::theme::bundled_palette_with_icons(
+            launch_core::ThemeRef::tokyo_night().as_str(),
+            4,
+            launch_core::IconTheme::Tinted,
+        );
+        let accent = crate::theme::bundled_palette_with_icons(
+            launch_core::ThemeRef::tokyo_night().as_str(),
+            4,
+            launch_core::IconTheme::Accent,
+        );
+        let mono = crate::theme::bundled_palette_with_icons(
+            launch_core::ThemeRef::tokyo_night().as_str(),
+            4,
+            launch_core::IconTheme::Mono,
+        );
+
+        for p in [&colourful, &tinted, &accent, &mono] {
+            let (bg, fg) = p.notch_tile_pair(0);
+            assert!(bg.a > 0.0 && fg.a > 0.0);
+            assert_ne!(bg, fg);
+        }
+        assert_ne!(colourful.notch_tile_pair(0), tinted.notch_tile_pair(0));
+        assert_eq!(accent.notch_tile_pair(0), accent.notch_tile_pair(1));
+        let (_, mono_fg) = mono.notch_tile_pair(2);
+        assert!((mono_fg.r - mono_fg.g).abs() < 1e-6 && (mono_fg.g - mono_fg.b).abs() < 1e-6);
     }
 }

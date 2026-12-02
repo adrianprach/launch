@@ -226,8 +226,9 @@ fn render_filter_popover(current: SnippetFilter, scale: f32, p: &Palette) -> El 
         .fill(p.surface)
         .border(1.0, p.border)
         .shadow(8.0, 24.0, shadow_color)
-        .modal_tx(true, |s: &mut Launcher, _| {
+        .modal_tx(true, |s: &mut Launcher, tx| {
             s.snippet_filter_open = false;
+            s.refocus_active_input(Some(tx));
         });
 
     for filter in SnippetFilter::ALL {
@@ -245,9 +246,10 @@ fn render_filter_popover(current: SnippetFilter, scale: f32, p: &Palette) -> El 
             .justify_between()
             .fill(if active { p.hover } else { Color::TRANSPARENT })
             .hover(p.hover)
-            .on_press_tx(move |s: &mut Launcher, _| {
+            .on_press_tx(move |s: &mut Launcher, tx| {
                 s.set_snippet_filter(filter);
                 s.snippet_filter_open = false;
+                s.refocus_active_input(Some(tx));
             })
             .child(
                 text(label)
@@ -482,7 +484,8 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, scale: f32, p: 
         .fold(0usize, |acc, b| acc.wrapping_add(usize::from(b)))
         % 6;
 
-    let tile = render_tile_glyph(Glyph::Code, tile_size, 6.0, p.tile(tile_idx), p.accent_text);
+    let (tile_bg, tile_fg) = p.tile_pair(tile_idx);
+    let tile = render_tile_glyph(Glyph::Code, tile_size, 6.0, tile_bg, tile_fg);
 
     let shortcut_hint = item
         .shortcut
@@ -799,7 +802,9 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, scale: f32, p: &Palette)
                 SnippetSubview::Edit(ed) => &mut ed.title,
                 _ => &mut s.snippet_query,
             })
-            .on_input_key(|s, ev, tx| handle_editor_key(s, SnippetEditorField::Title, ev, tx))
+            .on_input_key(|s, ev, tx| {
+                handle_snippet_editor_key(s, Some(SnippetEditorField::Title), ev, tx)
+            })
             .on_submit(|s: &mut Launcher, tx| s.save_snippet_editor(tx)),
     );
 
@@ -819,7 +824,9 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, scale: f32, p: &Palette)
                 SnippetSubview::Edit(ed) => &mut ed.keyword,
                 _ => &mut s.snippet_query,
             })
-            .on_input_key(|s, ev, tx| handle_editor_key(s, SnippetEditorField::Keyword, ev, tx))
+            .on_input_key(|s, ev, tx| {
+                handle_snippet_editor_key(s, Some(SnippetEditorField::Keyword), ev, tx)
+            })
             .on_submit(|s: &mut Launcher, tx| s.save_snippet_editor(tx)),
     );
 
@@ -862,7 +869,9 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, scale: f32, p: &Palette)
                 SnippetSubview::Edit(ed) => &mut ed.tags,
                 _ => &mut s.snippet_query,
             })
-            .on_input_key(|s, ev, tx| handle_editor_key(s, SnippetEditorField::Tags, ev, tx))
+            .on_input_key(|s, ev, tx| {
+                handle_snippet_editor_key(s, Some(SnippetEditorField::Tags), ev, tx)
+            })
             .on_submit(|s: &mut Launcher, tx| s.save_snippet_editor(tx)),
     );
 
@@ -900,7 +909,9 @@ fn render_editor(s: &Launcher, ed: &SnippetEditorState, scale: f32, p: &Palette)
             SnippetSubview::Edit(ed) => &mut ed.content,
             _ => &mut s.snippet_query,
         })
-        .on_input_key(|s, ev, tx| handle_editor_key(s, SnippetEditorField::Content, ev, tx))
+        .on_input_key(|s, ev, tx| {
+            handle_snippet_editor_key(s, Some(SnippetEditorField::Content), ev, tx)
+        })
         .on_submit(|s: &mut Launcher, _| {
             if let SnippetSubview::Edit(ed) = &mut s.snippet_subview {
                 ed.content.insert("\n");
@@ -1085,7 +1096,9 @@ fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, scale: f32, p: &Pa
                                         &mut s.snippet_query
                                     }
                                 }))
-                                .on_input_key(move |s, ev, tx| handle_arg_key(s, idx, ev, tx))
+                                .on_input_key(move |s, ev, tx| {
+                                    handle_snippet_arg_key(s, Some(idx), ev, tx)
+                                })
                                 .on_submit(|s: &mut Launcher, tx| s.confirm_snippet_arg_prompt(tx)),
                         ),
                 ),
@@ -1182,9 +1195,9 @@ fn render_arg_prompt(s: &Launcher, prompt: &SnippetArgPrompt, scale: f32, p: &Pa
         .child(footer)
 }
 
-fn handle_editor_key(
+pub(crate) fn handle_snippet_editor_key(
     s: &mut Launcher,
-    field: SnippetEditorField,
+    field: Option<SnippetEditorField>,
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
@@ -1198,10 +1211,11 @@ fn handle_editor_key(
     }
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         if let SnippetSubview::Edit(ed) = &mut s.snippet_subview {
+            let cur = field.unwrap_or(ed.active_field);
             let next = if ev.mods.shift {
-                field.prev()
+                cur.prev()
             } else {
-                field.next()
+                cur.next()
             };
             ed.focus_field(next, Some(tx));
         }
@@ -1220,7 +1234,12 @@ fn handle_editor_key(
     false
 }
 
-fn handle_arg_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn handle_snippet_arg_key(
+    s: &mut Launcher,
+    idx: Option<usize>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
     if is_cmd_shift_char(ev, 't') {
         s.cycle_theme(tx);
         return true;
@@ -1229,21 +1248,27 @@ fn handle_arg_key(s: &mut Launcher, idx: usize, ev: &KeyEvent, tx: &mut Tx) -> b
         if let SnippetSubview::PromptArgs(prompt) = &mut s.snippet_subview
             && !prompt.inputs.is_empty()
         {
+            let cur = idx.unwrap_or(prompt.active_idx) % prompt.inputs.len();
             let next = if ev.mods.shift {
-                (idx + prompt.inputs.len() - 1) % prompt.inputs.len()
+                (cur + prompt.inputs.len() - 1) % prompt.inputs.len()
             } else {
-                (idx + 1) % prompt.inputs.len()
+                (cur + 1) % prompt.inputs.len()
             };
             prompt.focus_idx(next, Some(tx));
         }
         return true;
     }
-    if ev.key == Key::Enter && ev.mods.shift {
+    if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         if let SnippetSubview::PromptArgs(prompt) = &mut s.snippet_subview {
-            prompt.paste = true;
+            if ev.mods.shift {
+                prompt.paste = true;
+            }
+            if idx.is_none() || ev.mods.shift {
+                s.confirm_snippet_arg_prompt(tx);
+                return true;
+            }
         }
-        s.confirm_snippet_arg_prompt(tx);
-        return true;
+        return false;
     }
     if ev.key == Key::Escape {
         s.cancel_snippet_subview(Some(tx));

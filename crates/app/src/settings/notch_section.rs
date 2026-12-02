@@ -1,7 +1,9 @@
 //! Settings → Notch (WS 13): the virtual notch's visibility, displays, panel trigger and hotkey,
 //! and which events it shows.
 
-use launch_core::{NotchDisplays, NotchOpenOn, NotchSettings, NotchWithoutNotch};
+use launch_core::{
+    NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition, NotchSettings, NotchWithoutNotch,
+};
 use rune::El;
 
 use super::{
@@ -19,11 +21,21 @@ pub(super) const KEYWORDS: &[&str] = &[
     "toast",
     "pill",
     "displays",
+    "side",
+    "taskbar",
+    "edge",
+    "left",
+    "right",
+    "bottom",
+    "position",
+    "alignment",
 ];
 
 pub(super) const ROW_LABELS: &[&str] = &[
     "Show virtual notch",
     "Show on",
+    "Position",
+    "Edge alignment",
     "Open panel on",
     "Panel hotkey",
     "Caffeinate",
@@ -45,12 +57,34 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     let n = &s.prefs.notch;
     let on = n.enabled;
 
+    let pos_idx = match n.position {
+        NotchPosition::Top => 0,
+        NotchPosition::Left => 1,
+        NotchPosition::Right => 2,
+        NotchPosition::Bottom => 3,
+    };
+    let pos_hint = match n.position {
+        NotchPosition::Top => "Camera notch or top edge — expands downward",
+        NotchPosition::Left => "Left side taskbar — hovers open to the right",
+        NotchPosition::Right => "Right side taskbar — hovers open to the left",
+        NotchPosition::Bottom => "Bottom edge dock — hovers open upward",
+    };
+    let align_idx = match n.alignment {
+        NotchAlignment::Start => 0,
+        NotchAlignment::Center => 1,
+        NotchAlignment::End => 2,
+    };
+    let align_labels = match n.position {
+        NotchPosition::Left | NotchPosition::Right => ["Upper", "Centre", "Lower"],
+        NotchPosition::Top | NotchPosition::Bottom => ["Left", "Centre", "Right"],
+    };
+
     let main_card = settings_card(
         "notch-main-card",
         vec![
             setting_row(
                 "Show virtual notch",
-                Some("Live status beside the camera, above the menu bar".to_owned()),
+                Some("Live status beside the camera, or docked at a screen edge".to_owned()),
                 toggle_switch(
                     "toggle-notch",
                     "Show virtual notch",
@@ -79,6 +113,54 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                                 NotchDisplays::All
                             } else {
                                 NotchDisplays::BuiltIn
+                            };
+                        });
+                    },
+                ),
+                on,
+                p,
+            ),
+            setting_row(
+                "Position",
+                Some(pos_hint.to_owned()),
+                segmented_control(
+                    "notch-position",
+                    &["Top", "Left", "Right", "Bottom"],
+                    pos_idx,
+                    on,
+                    p,
+                    |st, idx, _| {
+                        update_notch(st, |n| {
+                            n.position = match idx {
+                                1 => NotchPosition::Left,
+                                2 => NotchPosition::Right,
+                                3 => NotchPosition::Bottom,
+                                _ => NotchPosition::Top,
+                            };
+                        });
+                    },
+                ),
+                on,
+                p,
+            ),
+            setting_row(
+                "Edge alignment",
+                Some(
+                    "Position along the screen edge (hardware notch always stays centred)"
+                        .to_owned(),
+                ),
+                segmented_control(
+                    "notch-alignment",
+                    &align_labels,
+                    align_idx,
+                    on,
+                    p,
+                    |st, idx, _| {
+                        update_notch(st, |n| {
+                            n.alignment = match idx {
+                                0 => NotchAlignment::Start,
+                                2 => NotchAlignment::End,
+                                _ => NotchAlignment::Center,
                             };
                         });
                     },
@@ -180,23 +262,31 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
+    let without_idx = match n.without_notch {
+        NotchWithoutNotch::EdgeBar => 0,
+        NotchWithoutNotch::FloatingPill => 1,
+        NotchWithoutNotch::Hide => 2,
+    };
     let displays_card = settings_card(
         "notch-displays-card",
         vec![setting_row(
             "Displays without a notch",
-            Some("A small pill under the menu bar, shown only while something runs".to_owned()),
+            Some(
+                "Edge tab stays at the edge to reveal on hover; Floating pill shows only while active"
+                    .to_owned(),
+            ),
             segmented_control(
                 "notch-without",
-                &["Floating pill", "Hide"],
-                usize::from(n.without_notch == NotchWithoutNotch::Hide),
+                &["Edge tab", "Floating pill", "Hide"],
+                without_idx,
                 on,
                 p,
                 |st, idx, _| {
                     update_notch(st, |n| {
-                        n.without_notch = if idx == 1 {
-                            NotchWithoutNotch::Hide
-                        } else {
-                            NotchWithoutNotch::FloatingPill
+                        n.without_notch = match idx {
+                            0 => NotchWithoutNotch::EdgeBar,
+                            2 => NotchWithoutNotch::Hide,
+                            _ => NotchWithoutNotch::FloatingPill,
                         };
                     });
                 },

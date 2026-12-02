@@ -325,13 +325,16 @@ fn parse_argument_token(inner: &str) -> Option<ArgumentSpec> {
     let rest = inner
         .strip_prefix("argument")
         .or_else(|| inner.strip_prefix("arg"))?;
+    if rest.trim().is_empty() {
+        return Some(ArgumentSpec {
+            name: "query".to_owned(),
+            default: None,
+        });
+    }
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
     let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
 
     let name = if let Some(quoted) = parse_attr(trimmed, "name") {
         quoted

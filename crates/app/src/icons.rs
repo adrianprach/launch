@@ -23,11 +23,14 @@ pub enum Glyph {
     Globe,       // Web search & Quicklinks
     Cup,         // Caffeinate
     Notch,       // Settings → Notch
+    Eye,         // Clipboard Preview
+    Download,    // Import from Raycast
+    Expand,      // Clipboard Quick Look
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 18] = [
+    const ALL: [Glyph; 21] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -46,6 +49,9 @@ impl Glyph {
         Glyph::Globe,
         Glyph::Cup,
         Glyph::Notch,
+        Glyph::Eye,
+        Glyph::Download,
+        Glyph::Expand,
     ];
 }
 
@@ -229,6 +235,32 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              M 16 11 H 17.5 C 18.9 11 20 12.1 20 13.5 C 20 14.9 18.9 16 17.5 16 H 15.7 \
              M 8.5 3.8 C 8 4.6 9 5.4 8.5 6.4 \
              M 12 3.8 C 11.5 4.6 12.5 5.4 12 6.4",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Eye => shape.stroke_svg(
+            "M 2.5 12 C 5.2 6.8 8.6 4.8 12 4.8 C 15.4 4.8 18.8 6.8 21.5 12 \
+             C 18.8 17.2 15.4 19.2 12 19.2 C 8.6 19.2 5.2 17.2 2.5 12 Z \
+             M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12 Z",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Expand => shape.stroke_svg(
+            "M 14 4.5 H 19.5 V 10 \
+             M 19.5 4.5 L 13.5 10.5 \
+             M 10 19.5 H 4.5 V 14 \
+             M 4.5 19.5 L 10.5 13.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Download => shape.stroke_svg(
+            "M 12 4.5 V 15 \
+             M 7.8 11.2 L 12 15.4 L 16.2 11.2 \
+             M 4.5 16.2 V 18.2 C 4.5 19.2 5.3 20 6.3 20 H 17.7 \
+             C 18.7 20 19.5 19.2 19.5 18.2 V 16.2",
             stroke_w,
             LineCap::Round,
             color,

@@ -402,7 +402,7 @@ pub(crate) fn execute_caffeinate_action(s: &mut Launcher, action: PanelActionId,
 
 // ----- keyboard handling ---------------------------------------------------------------------
 
-fn handle_caffeinate_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn handle_caffeinate_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if is_cmd_char(ev, 'k') {
         s.toggle_action_panel(tx);
         return true;
@@ -442,6 +442,7 @@ fn handle_caffeinate_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             s.caff.query.clear();
             s.caff.picked = 0;
+            s.refocus_active_input(Some(tx));
         }
         return true;
     }
@@ -538,10 +539,10 @@ pub(crate) fn render_caffeinate_view(s: &Launcher, p: &Palette) -> El {
             }
 
             let selected = i == picked_idx;
-            let tile_bg = if opt.destructive {
-                p.danger
+            let (tile_bg, tile_fg) = if opt.destructive {
+                (p.danger, p.accent_text)
             } else {
-                p.tile(CAFFEINATE_TILE)
+                p.tile_pair(CAFFEINATE_TILE)
             };
             let title_color = if opt.destructive { p.danger } else { p.text };
 
@@ -570,7 +571,7 @@ pub(crate) fn render_caffeinate_view(s: &Launcher, p: &Palette) -> El {
                     tile_size,
                     6.0,
                     tile_bg,
-                    p.accent_text,
+                    tile_fg,
                 ))
                 .child(
                     text(opt.title)

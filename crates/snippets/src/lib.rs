@@ -426,6 +426,26 @@ mod tests {
         );
         assert_eq!(bad_link.plain, "Click");
         assert!(bad_link.html.is_none());
+
+        let bare = extract_arguments("https://google.com/search?q={argument}&x={arg}");
+        assert_eq!(
+            bare,
+            vec![ArgumentSpec {
+                name: "query".to_owned(),
+                default: None,
+            }]
+        );
+        let mut bare_args = HashMap::new();
+        bare_args.insert("query".to_owned(), "rust".to_owned());
+        let bare_rendered = render_template(
+            "https://google.com/search?q={argument}",
+            &TemplateContext {
+                now: &now,
+                clipboard: None,
+                arguments: &bare_args,
+            },
+        );
+        assert_eq!(bare_rendered.plain, "https://google.com/search?q=rust");
     }
 
     #[test]

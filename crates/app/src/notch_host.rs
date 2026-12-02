@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use launch_core::{NotchDisplays, NotchSettings, NotchWithoutNotch};
+use launch_core::{NotchDisplays, NotchPosition, NotchSettings, NotchWithoutNotch};
 use launch_macos_ffi::ScreenInfo;
 use rune::{
     App, KeyPolicy, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlaySpec, Tx,
@@ -57,7 +57,29 @@ pub fn assign_slots(
         if i >= slots {
             break;
         }
-        let assignment = if let Some(n) = screen.notch {
+        let menu_bar = if screen.menu_bar_height > 0.0 {
+            screen.menu_bar_height
+        } else {
+            FALLBACK_MENU_BAR
+        };
+        let assignment = if settings.position != NotchPosition::Top {
+            if screen.notch.is_none() && settings.without_notch == NotchWithoutNotch::Hide {
+                continue;
+            }
+            SlotAssignment {
+                placement: SlotPlacement {
+                    display_id: screen.display_id,
+                    anchor: Anchor::Edge {
+                        edge: settings.position,
+                        alignment: settings.alignment,
+                        screen_w: screen.width,
+                        screen_h: screen.height,
+                        menu_bar,
+                    },
+                },
+                menu_bar_hidden: screen.notch.is_none() && screen.menu_bar_height <= 0.0,
+            }
+        } else if let Some(n) = screen.notch {
             SlotAssignment {
                 placement: SlotPlacement {
                     display_id: screen.display_id,
@@ -71,23 +93,33 @@ pub fn assign_slots(
                 // notch area itself is always black.
                 menu_bar_hidden: false,
             }
-        } else if settings.without_notch == NotchWithoutNotch::FloatingPill {
-            SlotAssignment {
-                placement: SlotPlacement {
-                    display_id: screen.display_id,
-                    anchor: Anchor::Pill {
-                        screen_w: screen.width,
-                        menu_bar: if screen.menu_bar_height > 0.0 {
-                            screen.menu_bar_height
-                        } else {
-                            FALLBACK_MENU_BAR
+        } else {
+            match settings.without_notch {
+                NotchWithoutNotch::FloatingPill => SlotAssignment {
+                    placement: SlotPlacement {
+                        display_id: screen.display_id,
+                        anchor: Anchor::Pill {
+                            screen_w: screen.width,
+                            menu_bar,
                         },
                     },
+                    menu_bar_hidden: screen.menu_bar_height <= 0.0,
                 },
-                menu_bar_hidden: screen.menu_bar_height <= 0.0,
+                NotchWithoutNotch::EdgeBar => SlotAssignment {
+                    placement: SlotPlacement {
+                        display_id: screen.display_id,
+                        anchor: Anchor::Edge {
+                            edge: NotchPosition::Top,
+                            alignment: settings.alignment,
+                            screen_w: screen.width,
+                            screen_h: screen.height,
+                            menu_bar,
+                        },
+                    },
+                    menu_bar_hidden: screen.menu_bar_height <= 0.0,
+                },
+                NotchWithoutNotch::Hide => continue,
             }
-        } else {
-            continue;
         };
         out[i] = Some(assignment);
         i += 1;
@@ -289,7 +321,12 @@ fn toggle_chain(handles: Arc<Vec<OverlayHandle<NotchState>>>, i: usize, opening:
     handle.update(move |s, tx| {
         if !opening && s.expanded.is_some() {
             s.collapse(tx);
-        } else if opening && s.placement.is_some() && s.frame.is_some() {
+        } else if opening
+            && s.placement.is_some()
+            && (s.frame.is_some()
+                || s.target_box().is_some()
+                || (s.settings.enabled && s.enabled_here && !s.menu_bar_hidden))
+        {
             s.expand(crate::notch::OpenedBy::Hotkey, tx);
         } else {
             toggle_chain(handles, i + 1, opening);
@@ -480,5 +517,76 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+    }
+
+    #[test]
+    fn assign_slots_edge_positions_and_edge_bar() {
+        let left_all = NotchSettings {
+            displays: NotchDisplays::All,
+            position: NotchPosition::Left,
+            without_notch: NotchWithoutNotch::EdgeBar,
+            ..Default::default()
+        };
+        let left_slots = assign_slots(&[external(25.0), builtin()], &left_all, 3);
+        assert!(matches!(
+            left_slots[0].expect("external").placement.anchor,
+            Anchor::Edge {
+                edge: NotchPosition::Left,
+                ..
+            }
+        ));
+        assert!(matches!(
+            left_slots[1].expect("builtin").placement.anchor,
+            Anchor::Edge {
+                edge: NotchPosition::Left,
+                ..
+            }
+        ));
+
+        let right_hide = NotchSettings {
+            displays: NotchDisplays::All,
+            position: NotchPosition::Right,
+            without_notch: NotchWithoutNotch::Hide,
+            ..Default::default()
+        };
+        let right_slots = assign_slots(&[external(25.0), builtin()], &right_hide, 3);
+        assert_eq!(right_slots.iter().flatten().count(), 1);
+        assert_eq!(
+            right_slots[0].expect("builtin only").placement.display_id,
+            1
+        );
+
+        let bottom_all = NotchSettings {
+            displays: NotchDisplays::All,
+            position: NotchPosition::Bottom,
+            ..Default::default()
+        };
+        let bottom_slots = assign_slots(&[external(25.0), builtin()], &bottom_all, 3);
+        assert!(matches!(
+            bottom_slots[0].expect("bottom external").placement.anchor,
+            Anchor::Edge {
+                edge: NotchPosition::Bottom,
+                ..
+            }
+        ));
+
+        let top_edge_bar = NotchSettings {
+            displays: NotchDisplays::All,
+            position: NotchPosition::Top,
+            without_notch: NotchWithoutNotch::EdgeBar,
+            ..Default::default()
+        };
+        let top_slots = assign_slots(&[external(25.0), builtin()], &top_edge_bar, 3);
+        assert!(matches!(
+            top_slots[0].expect("external top edge").placement.anchor,
+            Anchor::Edge {
+                edge: NotchPosition::Top,
+                ..
+            }
+        ));
+        assert!(matches!(
+            top_slots[1].expect("builtin notch").placement.anchor,
+            Anchor::Notch { .. }
+        ));
     }
 }
