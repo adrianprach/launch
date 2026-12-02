@@ -760,7 +760,7 @@ impl Default for UserPrefs {
             window_position: WindowPosition::Cursor,
             pop_to_root_secs: 60,
             nav_style: NavStyle::Arrows,
-            clipboard_primary: ClipboardPrimaryAction::Copy,
+            clipboard_primary: ClipboardPrimaryAction::Paste,
             clipboard_bump_on_use: true,
             clipboard_skip_concealed: true,
             clipboard_blacklist: default_clipboard_blacklist(),
@@ -1396,7 +1396,7 @@ mod prefs_tests {
         assert_eq!(loaded.window_position, WindowPosition::Cursor);
         assert_eq!(loaded.pop_to_root_secs, 60);
         assert_eq!(loaded.nav_style, NavStyle::Arrows);
-        assert_eq!(loaded.clipboard_primary, ClipboardPrimaryAction::Copy);
+        assert_eq!(loaded.clipboard_primary, ClipboardPrimaryAction::Paste);
         assert!(loaded.clipboard_bump_on_use);
         assert!(loaded.clipboard_skip_concealed);
         assert_eq!(loaded.clipboard_blacklist, default_clipboard_blacklist());

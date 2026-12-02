@@ -40,8 +40,8 @@ use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_an
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
     TemplateContext, extract_arguments, has_input_monitoring_access, has_post_event_access,
-    parse_tags_csv, paste_rendered_delayed, read_clipboard_text, render_template, sample_snippets,
-    write_expanded_to_pasteboard,
+    parse_tags_csv, paste_rendered_delayed, read_clipboard_text, render_template,
+    request_post_event_access, sample_snippets, write_expanded_to_pasteboard,
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::tok;
@@ -2850,7 +2850,14 @@ fn copy_or_paste_clipboard_item(
 
     reset_and_close(s, tx);
     if paste && !cfg!(test) && !rune::is_headless() {
-        post_cmd_v_delayed();
+        // Without post-event access macOS drops the synthetic ⌘V silently, so ask for it (a
+        // system prompt the first time) instead of pretending to paste. The text is already
+        // on the clipboard either way.
+        if has_post_event_access() {
+            post_cmd_v_delayed();
+        } else {
+            let _ = request_post_event_access();
+        }
     }
     true
 }
@@ -6359,17 +6366,7 @@ mod tests {
         let mut state = test_launcher(apps::sample_apps(), "");
         state.enter_clipboard_mode(None);
 
-        // Default: Copy on Enter, Paste on Shift+Enter.
-        assert!(!clipboard_paste_on_enter(&state, false));
-        assert!(clipboard_paste_on_enter(&state, true));
-        let (_, actions_copy) = build_panel_actions(&state);
-        assert_eq!(actions_copy[0].label, "Copy to Clipboard");
-        assert_eq!(actions_copy[0].keycaps, &["↵"]);
-        assert_eq!(actions_copy[1].label, "Paste to Active App");
-        assert_eq!(actions_copy[1].keycaps, &["⇧", "↵"]);
-
-        // Paste primary: Paste on Enter, Copy on Shift+Enter.
-        state.prefs.clipboard_primary = ClipboardPrimaryAction::Paste;
+        // Default: Paste on Enter, Copy on Shift+Enter.
         assert!(clipboard_paste_on_enter(&state, false));
         assert!(!clipboard_paste_on_enter(&state, true));
         let (_, actions_paste) = build_panel_actions(&state);
@@ -6377,6 +6374,17 @@ mod tests {
         assert_eq!(actions_paste[0].keycaps, &["↵"]);
         assert_eq!(actions_paste[1].label, "Copy to Clipboard");
         assert_eq!(actions_paste[1].keycaps, &["⇧", "↵"]);
+
+        // Copy primary: Copy on Enter, Paste on Shift+Enter.
+        state.prefs.clipboard_primary = ClipboardPrimaryAction::Copy;
+        assert!(!clipboard_paste_on_enter(&state, false));
+        assert!(clipboard_paste_on_enter(&state, true));
+        let (_, actions_copy) = build_panel_actions(&state);
+        assert_eq!(actions_copy[0].label, "Copy to Clipboard");
+        assert_eq!(actions_copy[0].keycaps, &["↵"]);
+        assert_eq!(actions_copy[1].label, "Paste to Active App");
+        assert_eq!(actions_copy[1].keycaps, &["⇧", "↵"]);
+        state.prefs.clipboard_primary = ClipboardPrimaryAction::Paste;
 
         // Test bump_on_use = false vs true.
         state.prefs.clipboard_bump_on_use = false;
