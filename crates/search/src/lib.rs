@@ -190,6 +190,83 @@ mod tests {
     }
 
     #[test]
+    fn clock_arithmetic_works_in_another_timezone() {
+        // fixed_now is Fri 27 Nov 2026, 14:30 in Adelaide (UTC+10:30): 13:00 in Tokyo, 04:00 in London.
+        let tokyo = clock("now in tokyo + 3h").expect("now in tokyo + 3h");
+        assert_eq!(tokyo.primary, "16:00 · Friday, November 27, 2026");
+        assert_eq!(tokyo.badge, "TIME");
+        assert!(
+            tokyo
+                .secondary
+                .starts_with("Tokyo · Today · 3h later · from now in Tokyo"),
+            "{}",
+            tokyo.secondary
+        );
+        assert!(
+            tokyo.secondary.contains("your time 17:30 Fri"),
+            "{}",
+            tokyo.secondary
+        );
+        assert_eq!(
+            tokyo.alt_copy_value.as_deref(),
+            Some("2026-11-27 16:00 +09:00")
+        );
+        for q in [
+            "tokyo + 3h",
+            "time in tokyo + 3h",
+            "now in Tokyo+3h",
+            "NOW IN TOKYO + 3 hours",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, tokyo.primary, "{q}");
+        }
+
+        assert_eq!(
+            clock("now in tokyo - 9.5h").expect("minus").primary,
+            "03:30 · Friday, November 27, 2026"
+        );
+        // Crossing midnight in London: "Tomorrow" is London's tomorrow, and the local time is shown.
+        let london = clock("now in london + 14hr").expect("london");
+        assert_eq!(london.primary, "18:00 · Friday, November 27, 2026");
+        assert!(
+            london.secondary.contains("your time 04:30 Sat"),
+            "{}",
+            london.secondary
+        );
+        let next_day = clock("now in london + 21h").expect("london next day");
+        assert_eq!(next_day.primary, "01:00 · Saturday, November 28, 2026");
+        assert!(
+            next_day.secondary.contains("London · Tomorrow"),
+            "{}",
+            next_day.secondary
+        );
+
+        // A time of day or a day word read on that city's clock.
+        assert_eq!(
+            clock("9am in tokyo + 3h").expect("9am in tokyo").primary,
+            "12:00 · Friday, November 27, 2026"
+        );
+        assert_eq!(
+            clock("tomorrow 9am in tokyo - 3h")
+                .expect("tomorrow in tokyo")
+                .primary,
+            "06:00 · Saturday, November 28, 2026"
+        );
+        assert_eq!(
+            clock("2mr in london + 9h").expect("2mr in london").primary,
+            "09:00 · Saturday, November 28, 2026"
+        );
+
+        // Unknown places and plain "now in <city>" are not swallowed.
+        assert!(clock("now in atlantis + 3h").is_none_or(|c| !c.secondary.contains("from now in")));
+        assert!(
+            clock("now in tokyo")
+                .expect("plain world clock")
+                .secondary
+                .contains("Tokyo")
+        );
+    }
+
+    #[test]
     fn clock_arithmetic_leaves_day_sums_to_the_date_calculator() {
         // A day with no time plus whole days is a date question, not a time-of-day one.
         for q in [

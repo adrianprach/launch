@@ -5120,6 +5120,10 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "december 2026", true);
                 }),
+                ("clock-zone", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "now in tokyo + 3h", true);
+                }),
                 ("clock-offset", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "now - 9.5h", true);

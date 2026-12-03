@@ -1193,7 +1193,7 @@ fn eval_time_offset(
         } else {
             now.checked_sub(span).ok()?
         };
-        return Some(resolved_time_card(echo, &resolved, now, opts, None));
+        return Some(resolved_time_card(echo, &resolved, now, opts, None, None));
     }
 
     let (amount, unit) = parse_amount_and_unit(rest)?;
@@ -1216,34 +1216,50 @@ fn eval_time_offset(
 }
 
 /// The card for one resolved instant: its time and long date, a calendar with the day marked, and
-/// "Today · note · ISO" underneath. Copying gives the display text; ⌥-copy gives ISO.
+/// "Today · note" underneath. Copying gives the display text; ⌥-copy gives ISO.
 fn resolved_time_card(
     echo: &str,
     resolved: &ZonedDateTime,
     now: &ZonedDateTime,
     opts: CalendarOptions,
     note: Option<String>,
+    city: Option<&str>,
 ) -> AnswerCard {
     let time_str = format_time(resolved.hour(), resolved.minute(), opts.time_format);
     let date_str = format_long_date(resolved.date());
     let primary = format!("{time_str} · {date_str}");
     let iso = resolved.strftime("%Y-%m-%d %H:%M").to_string();
     let target_date = resolved.date();
-    let mut parts = vec![relative_day_phrase(days_between(now.date(), target_date))];
+    // "Today" / "Tomorrow" are judged on the calendar of the zone the answer is shown in.
+    let today = now.with_time_zone(resolved.time_zone().clone()).date();
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(city.map(str::to_owned));
+    parts.push(relative_day_phrase(days_between(today, target_date)));
     parts.extend(note);
-    parts.push(iso.clone());
+    let mut alt = iso.clone();
+    if city.is_some() {
+        let local = resolved.with_time_zone(now.time_zone().clone());
+        if local.offset() != resolved.offset() {
+            parts.push(format!(
+                "your time {} {}",
+                format_time(local.hour(), local.minute(), opts.time_format),
+                weekday_short_name(local.weekday())
+            ));
+        }
+        alt = resolved.strftime("%Y-%m-%d %H:%M %:z").to_string();
+    }
     AnswerCard {
         kind: AnswerKind::Date,
-        badge: "CLOCK",
+        badge: if city.is_some() { "TIME" } else { "CLOCK" },
         input_echo: echo.to_owned(),
         primary: primary.clone(),
         secondary: parts.join(" · "),
         copy_value: primary,
-        alt_copy_value: Some(iso),
+        alt_copy_value: Some(alt),
         calendar: build_calendar_preview_with(
             target_date.year(),
             target_date.month(),
-            now.date(),
+            today,
             Some((target_date.day() as u8, target_date.day() as u8)),
             opts.week_start,
         ),
@@ -1426,6 +1442,8 @@ struct ClockBase {
     needs_strong_unit: bool,
     /// The base named a day but no time, so it starts at midnight.
     date_only: bool,
+    /// The city whose clock the base is read on ("now in tokyo"); `None` is the local zone.
+    city: Option<String>,
 }
 
 /// The start of clock arithmetic: nothing (now, with a sign first), `now`, a clock time today
@@ -1437,12 +1455,43 @@ fn resolve_clock_base(
     opts: CalendarOptions,
     week_start: WeekStart,
 ) -> Option<ClockBase> {
+    // "now in tokyo", "9am in london", "tomorrow 9am in new york", or just "tokyo".
+    let zone_split = base_text
+        .rsplit_once(" in ")
+        .map(|(when, place)| (when.trim(), place.trim()))
+        .or_else(|| lookup_timezone(base_text).map(|_| ("now", base_text)));
+    let Some((when, place)) = zone_split else {
+        return resolve_clock_base_in(base_text, now, opts, week_start);
+    };
+    let (city, iana) = lookup_timezone(place)?;
+    let there = now.in_tz(iana).ok()?;
+    let when = match when {
+        "time" | "clock" | "date" => "now",
+        other => other,
+    };
+    let mut base = resolve_clock_base_in(when, &there, opts, week_start)?;
+    if when == "now" {
+        base.label = format!("now in {city}");
+    } else {
+        base.label = format!("{} in {city}", base.label);
+    }
+    base.city = Some(city.to_owned());
+    Some(base)
+}
+
+fn resolve_clock_base_in(
+    base_text: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+    week_start: WeekStart,
+) -> Option<ClockBase> {
     let tz = now.time_zone();
     let simple = |at: ZonedDateTime, label: String, needs_strong_unit: bool| ClockBase {
         at,
         label,
         needs_strong_unit,
         date_only: false,
+        city: None,
     };
     match base_text {
         "" => return Some(simple(now.clone(), "now".to_owned(), true)),
@@ -1480,6 +1529,7 @@ fn resolve_clock_base(
         label: format!("{base_text} {}", format_time(0, 0, opts.time_format)),
         needs_strong_unit: false,
         date_only: true,
+        city: None,
     })
 }
 
@@ -1549,7 +1599,14 @@ fn eval_clock_arithmetic(
         format_clock_delta(delta.total_secs()),
         base.label
     );
-    Some(resolved_time_card(echo, &resolved, now, opts, Some(note)))
+    Some(resolved_time_card(
+        echo,
+        &resolved,
+        now,
+        opts,
+        Some(note),
+        base.city.as_deref(),
+    ))
 }
 
 fn eval_date_arithmetic(
