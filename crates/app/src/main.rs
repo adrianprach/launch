@@ -5120,6 +5120,10 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "december 2026", true);
                 }),
+                ("clock-offset", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "now - 9.5h", true);
+                }),
                 ("countdown", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "days until dec 25", true);

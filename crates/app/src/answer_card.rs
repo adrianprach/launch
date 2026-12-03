@@ -30,6 +30,7 @@ fn format_category_label(badge: &str) -> String {
         "DURATION" => "Duration".to_owned(),
         "COUNTDOWN" => "Countdown".to_owned(),
         "TZ" | "TIME" | "TIMEZONE" => "Time Zone".to_owned(),
+        "CLOCK" => "Time".to_owned(),
         other => {
             let mut chars = other.chars();
             match chars.next() {

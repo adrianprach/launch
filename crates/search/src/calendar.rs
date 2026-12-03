@@ -51,6 +51,9 @@ pub fn evaluate_at_with(
     if let Some(card) = eval_unix_epoch(trimmed, &lower, now, opts) {
         return Some(card);
     }
+    if let Some(card) = eval_clock_arithmetic(trimmed, &lower, now, opts) {
+        return Some(card);
+    }
     if let Some(card) = eval_meta_queries(trimmed, &lower, today, opts.week_start) {
         return Some(card);
     }
@@ -1165,30 +1168,7 @@ fn eval_time_offset(
         } else {
             now.checked_sub(span).ok()?
         };
-        let time_str = format_time(resolved.hour(), resolved.minute(), opts.time_format);
-        let date_str = format_long_date(resolved.date());
-        let primary = format!("{time_str} · {date_str}");
-        let iso = resolved.strftime("%Y-%m-%d %H:%M").to_string();
-        let target_date = resolved.date();
-        return Some(AnswerCard {
-            kind: AnswerKind::Date,
-            badge: "TIME",
-            input_echo: echo.to_owned(),
-            primary: primary.clone(),
-            secondary: format!(
-                "{} · {iso}",
-                relative_day_phrase(days_between(now.date(), target_date))
-            ),
-            copy_value: primary,
-            alt_copy_value: Some(iso),
-            calendar: build_calendar_preview_with(
-                target_date.year(),
-                target_date.month(),
-                now.date(),
-                Some((target_date.day() as u8, target_date.day() as u8)),
-                opts.week_start,
-            ),
-        });
+        return Some(resolved_time_card(echo, &resolved, now, opts, None));
     }
 
     let (amount, unit) = parse_amount_and_unit(rest)?;
@@ -1208,6 +1188,276 @@ fn eval_time_offset(
         prefix,
         opts.week_start,
     ))
+}
+
+/// The card for one resolved instant: its time and long date, a calendar with the day marked, and
+/// "Today · note · ISO" underneath. Copying gives the display text; ⌥-copy gives ISO.
+fn resolved_time_card(
+    echo: &str,
+    resolved: &ZonedDateTime,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+    note: Option<String>,
+) -> AnswerCard {
+    let time_str = format_time(resolved.hour(), resolved.minute(), opts.time_format);
+    let date_str = format_long_date(resolved.date());
+    let primary = format!("{time_str} · {date_str}");
+    let iso = resolved.strftime("%Y-%m-%d %H:%M").to_string();
+    let target_date = resolved.date();
+    let mut parts = vec![relative_day_phrase(days_between(now.date(), target_date))];
+    parts.extend(note);
+    parts.push(iso.clone());
+    AnswerCard {
+        kind: AnswerKind::Date,
+        badge: "CLOCK",
+        input_echo: echo.to_owned(),
+        primary: primary.clone(),
+        secondary: parts.join(" · "),
+        copy_value: primary,
+        alt_copy_value: Some(iso),
+        calendar: build_calendar_preview_with(
+            target_date.year(),
+            target_date.month(),
+            now.date(),
+            Some((target_date.day() as u8, target_date.day() as u8)),
+            opts.week_start,
+        ),
+    }
+}
+
+/// Whole days and extra seconds. Whole days are added as calendar days (so a DST change doesn't
+/// shift the wall-clock time); everything else is exact elapsed seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClockDelta {
+    days: i64,
+    secs: i64,
+}
+
+impl ClockDelta {
+    fn scaled(self, sign: i64) -> Self {
+        Self {
+            days: self.days * sign,
+            secs: self.secs * sign,
+        }
+    }
+
+    fn plus(self, other: Self) -> Option<Self> {
+        Some(Self {
+            days: self.days.checked_add(other.days)?,
+            secs: self.secs.checked_add(other.secs)?,
+        })
+    }
+
+    /// Approximate length, for the "9h 30m earlier" note.
+    fn total_secs(self) -> i64 {
+        self.days * 86_400 + self.secs
+    }
+}
+
+const MAX_CLOCK_DELTA_DAYS: i64 = 36_500;
+
+#[derive(Clone, Copy)]
+struct ClockUnit {
+    secs: i64,
+    /// Whole amounts of this unit are added as this many calendar days (0 = exact seconds).
+    calendar_days: i64,
+    /// False for a bare `m` or `s`, which could mean metres or seconds in a unit conversion.
+    strong: bool,
+}
+
+fn clock_unit(word: &str) -> Option<ClockUnit> {
+    let (secs, calendar_days, strong) = match word {
+        "s" | "sec" | "secs" | "second" | "seconds" => (1, 0, false),
+        "m" => (60, 0, false),
+        "min" | "mins" | "minute" | "minutes" => (60, 0, true),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (3_600, 0, true),
+        "d" | "day" | "days" => (86_400, 1, true),
+        "w" | "wk" | "wks" | "week" | "weeks" => (604_800, 7, true),
+        _ => return None,
+    };
+    Some(ClockUnit {
+        secs,
+        calendar_days,
+        strong,
+    })
+}
+
+fn delta_of(amount: f64, unit: ClockUnit) -> Option<ClockDelta> {
+    if !amount.is_finite() || !(0.0..=1_000_000.0).contains(&amount) {
+        return None;
+    }
+    if unit.calendar_days > 0 && amount.fract() == 0.0 {
+        return Some(ClockDelta {
+            days: (amount as i64).checked_mul(unit.calendar_days)?,
+            secs: 0,
+        });
+    }
+    Some(ClockDelta {
+        days: 0,
+        secs: (amount * unit.secs as f64).round() as i64,
+    })
+}
+
+/// `"9.5h"`, `"14hr"`, `"2h30m"`, `"2 hours 30 minutes"`, `"90 min"`, `"1d"`, `"2 weeks"`, `"an hour"`,
+/// `"half an hour"`. Returns the delta and whether every unit used is unambiguous.
+fn parse_clock_phrase(text: &str) -> Option<(ClockDelta, bool)> {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut i = 0;
+    let mut total = ClockDelta::default();
+    let mut pairs = 0;
+    let mut strong = false;
+    let skip_separators = |i: &mut usize| {
+        while *i < chars.len() && (chars[*i].is_whitespace() || chars[*i] == ',') {
+            *i += 1;
+        }
+    };
+    let read_word = |i: &mut usize| {
+        let start = *i;
+        while *i < chars.len() && chars[*i].is_ascii_alphabetic() {
+            *i += 1;
+        }
+        chars[start..*i].iter().collect::<String>()
+    };
+    while i < chars.len() {
+        skip_separators(&mut i);
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i].is_ascii_alphabetic() {
+            // Words: "and" joins parts; "half an hour" and "an hour" stand for an amount.
+            let word = read_word(&mut i);
+            let amount = match word.as_str() {
+                "and" => continue,
+                "half" => 0.5,
+                "a" | "an" => 1.0,
+                _ => return None,
+            };
+            skip_separators(&mut i);
+            let mut unit_word = read_word(&mut i);
+            if word == "half" && (unit_word == "an" || unit_word == "a") {
+                skip_separators(&mut i);
+                unit_word = read_word(&mut i);
+            }
+            let unit = clock_unit(&unit_word)?;
+            total = total.plus(delta_of(amount, unit)?)?;
+            pairs += 1;
+            strong |= unit.strong;
+            continue;
+        }
+        let start = i;
+        let mut dots = 0;
+        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+            if chars[i] == '.' {
+                dots += 1;
+            }
+            i += 1;
+        }
+        let number: String = chars[start..i].iter().collect();
+        if number.is_empty() || dots > 1 || !number.bytes().any(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let amount: f64 = number.parse().ok()?;
+        skip_separators(&mut i);
+        let unit = clock_unit(&read_word(&mut i))?;
+        total = total.plus(delta_of(amount, unit)?)?;
+        pairs += 1;
+        strong |= unit.strong;
+    }
+    (pairs > 0).then_some((total, strong))
+}
+
+/// "9h 30m later", "2d 3h earlier"; zero is "No change".
+fn format_clock_delta(total_secs: i64) -> String {
+    let abs = total_secs.abs();
+    if abs == 0 {
+        return "No change".to_owned();
+    }
+    let (d, h, m, sec) = (
+        abs / 86_400,
+        abs % 86_400 / 3_600,
+        abs % 3_600 / 60,
+        abs % 60,
+    );
+    let mut parts = Vec::new();
+    for (n, unit) in [(d, "d"), (h, "h"), (m, "m"), (sec, "s")] {
+        if n > 0 {
+            parts.push(format!("{n}{unit}"));
+        }
+    }
+    format!(
+        "{} {}",
+        parts.join(" "),
+        if total_secs > 0 { "later" } else { "earlier" }
+    )
+}
+
+/// Clock arithmetic: `now - 9.5h`, `now + 14hr`, `now+2h30m`, `+14h`, `-90 min`, `5pm + 3h`,
+/// `now + 1d - 30m`. The result is a date and time (hours and minutes carry over midnight).
+fn eval_clock_arithmetic(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
+    let s = lower.trim();
+    let first_sign = s.find(['+', '-'])?;
+    let (base_text, rest) = s.split_at(first_sign);
+    let base_text = base_text.trim();
+
+    // Where the arithmetic starts from, and a label for the note line. A bare "+14h" needs an
+    // unambiguous unit so "+5m" stays a unit-conversion question.
+    let (base, from_label, needs_strong_unit) = match base_text {
+        "" => (now.clone(), "now".to_owned(), true),
+        "now" => (now.clone(), "now".to_owned(), false),
+        clock => {
+            let (hour, minute) = parse_clock_time(clock.strip_prefix("at ").unwrap_or(clock))?;
+            let at = resolve_civil_in_tz(now.date(), hour, minute, now.time_zone())?;
+            (
+                at,
+                format!("{} today", format_time(hour, minute, opts.time_format)),
+                false,
+            )
+        }
+    };
+
+    // Split "+ 1d - 30m" into signed terms.
+    let mut terms: Vec<(i64, String)> = Vec::new();
+    for ch in rest.chars() {
+        match ch {
+            '+' | '-' => terms.push((if ch == '+' { 1 } else { -1 }, String::new())),
+            _ => terms.last_mut()?.1.push(ch),
+        }
+    }
+    if terms.is_empty() || terms.len() > 8 {
+        return None;
+    }
+
+    let mut delta = ClockDelta::default();
+    let mut strong = false;
+    for (sign, text) in &terms {
+        let (term, term_strong) = parse_clock_phrase(text)?;
+        delta = delta.plus(term.scaled(*sign))?;
+        strong |= term_strong;
+    }
+    if needs_strong_unit && !strong {
+        return None;
+    }
+    if delta.days.abs() > MAX_CLOCK_DELTA_DAYS || delta.secs.abs() > MAX_CLOCK_DELTA_DAYS * 86_400 {
+        return None;
+    }
+
+    // A jiff `Span` has one sign for all its units, so days and seconds are added separately
+    // (`+1d` then `-30m` must not flip each other).
+    let resolved = base
+        .checked_add(Span::new().try_days(delta.days).ok()?)
+        .ok()?
+        .checked_add(Span::new().try_seconds(delta.secs).ok()?)
+        .ok()?;
+    let note = format!(
+        "{} · from {from_label}",
+        format_clock_delta(delta.total_secs())
+    );
+    Some(resolved_time_card(echo, &resolved, now, opts, Some(note)))
 }
 
 fn eval_date_arithmetic(

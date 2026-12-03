@@ -47,6 +47,106 @@ mod tests {
             .expect("valid test timezone")
     }
 
+    fn clock(query: &str) -> Option<AnswerCard> {
+        calendar::evaluate_at_with(
+            query,
+            &fixed_now(),
+            CalendarOptions {
+                week_start: launch_core::WeekStart::Monday,
+                time_format: launch_core::TimeFormat::H24,
+            },
+        )
+    }
+
+    #[test]
+    fn clock_arithmetic_adds_and_subtracts_hours_from_now() {
+        // fixed_now is Fri 27 Nov 2026, 14:30.
+        let back = clock("now - 9.5h").expect("now - 9.5h");
+        assert_eq!(back.primary, "05:00 · Friday, November 27, 2026");
+        assert!(
+            back.secondary
+                .starts_with("Today · 9h 30m earlier · from now")
+        );
+        assert_eq!(back.alt_copy_value.as_deref(), Some("2026-11-27 05:00"));
+        assert_eq!(back.badge, "CLOCK");
+
+        let ahead = clock("now + 14hr").expect("now + 14hr");
+        assert_eq!(ahead.primary, "04:30 · Saturday, November 28, 2026");
+        assert!(ahead.secondary.starts_with("Tomorrow · 14h later"));
+
+        // Spacing, case, units and sign-only forms all work.
+        for q in [
+            "now+14h",
+            "NOW + 14 hours",
+            "now + 14hrs",
+            "+14h",
+            "+ 14 hr",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, ahead.primary, "{q}");
+        }
+        assert_eq!(clock("-9.5h").expect("-9.5h").primary, back.primary);
+        assert_eq!(
+            clock("now - 570 min").expect("minutes").primary,
+            back.primary
+        );
+        assert_eq!(clock("now - 9h 30m").expect("h m").primary, back.primary);
+        assert_eq!(clock("now - 9h30m").expect("compact").primary, back.primary);
+        assert_eq!(
+            clock("now - half an hour").expect("half").primary,
+            "14:00 · Friday, November 27, 2026"
+        );
+    }
+
+    #[test]
+    fn clock_arithmetic_chains_days_and_clock_bases() {
+        let chained = clock("now + 1d - 30m").expect("chain");
+        assert_eq!(chained.primary, "14:00 · Saturday, November 28, 2026");
+        assert!(
+            chained.secondary.contains("23h 30m later"),
+            "{}",
+            chained.secondary
+        );
+
+        let from_clock = clock("5pm + 3h").expect("clock base");
+        assert_eq!(from_clock.primary, "20:00 · Friday, November 27, 2026");
+        assert!(from_clock.secondary.contains("from 17:00 today"));
+        assert_eq!(
+            clock("now + 2 weeks").expect("weeks").primary,
+            "14:30 · Friday, December 11, 2026"
+        );
+        assert_eq!(
+            clock("now - 1.5d").expect("fractional days").primary,
+            "02:30 · Thursday, November 26, 2026"
+        );
+    }
+
+    #[test]
+    fn clock_arithmetic_does_not_swallow_other_queries() {
+        for q in [
+            "now + apples",
+            "now - 5",
+            "+5m", // a bare sign with only an ambiguous `m` stays calculator territory
+            "5 m + 3 m",
+            "2 + 2",
+            "now + 99999999999h",
+            "dec 25 - 2 weeks",
+        ] {
+            assert!(
+                clock(q).is_none_or(|c| !c.secondary.contains("from now")),
+                "{q} must not become clock arithmetic"
+            );
+        }
+        assert_eq!(
+            evaluate_answer_at_with("2 + 2", &fixed_now(), CalendarOptions::default())
+                .expect("math")
+                .copy_value,
+            "4"
+        );
+        // The older relative forms still work.
+        assert!(clock("in 2h 30m").is_some());
+        assert!(clock("3 days ago").is_some());
+    }
+
     #[test]
     fn calculator_evaluates_math_units_and_bases() {
         let math = calculator::evaluate("(12*7)+15%").expect("percent math");
