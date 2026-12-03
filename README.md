@@ -89,7 +89,7 @@ Build `target/release/Launch.app` and package `Launch-<version>-<arch>.dmg`, `.z
 ./scripts/make-dmg.sh
 ```
 
-App icons are pre-generated at [`packaging/icon/Launch.icns`](./packaging/icon/Launch.icns) from [`packaging/icon/source/icon.svg`](./packaging/icon/source/icon.svg). To regenerate the `.icns` and menu-bar template PNGs (uses `rsvg-convert` when installed, falling back to `qlmanage`/`sips`):
+App icons are pre-generated at [`packaging/icon/Launch.icns`](./packaging/icon/Launch.icns) from [`packaging/icon/source/icon.svg`](./packaging/icon/source/icon.svg). A 512 px preview render for docs and release notes is at [`packaging/icon/Launch-512.png`](./packaging/icon/Launch-512.png). To regenerate the `.icns` and menu-bar template PNGs (uses `rsvg-convert` when installed, falling back to `qlmanage`/`sips`):
 
 ```bash
 ./packaging/icon/generate-icon.sh

@@ -24,6 +24,7 @@
 # Local agent tooling & internal planning notes
 .agents/
 .claude/
+Claude outputs/
 skills-lock.json
 AGENTS.md
 RUNE_GAPS.md
