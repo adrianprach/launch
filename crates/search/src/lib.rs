@@ -121,6 +121,95 @@ mod tests {
     }
 
     #[test]
+    fn clock_arithmetic_accepts_day_words_and_shorthand() {
+        // fixed_now is Fri 27 Nov 2026, 14:30. A day with no time starts at midnight.
+        let t = clock("tomorrow + 9h").expect("tomorrow + 9h");
+        assert_eq!(t.primary, "09:00 · Saturday, November 28, 2026");
+        assert!(
+            t.secondary.contains("from tomorrow 00:00"),
+            "{}",
+            t.secondary
+        );
+        for q in [
+            "2mr + 9h",
+            "tmr + 9h",
+            "tmrw+9h",
+            "2moro + 9 hours",
+            "TOMORROW + 9h",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, t.primary, "{q}");
+        }
+
+        let y = clock("yesterday + 14hr").expect("yesterday + 14hr");
+        assert_eq!(y.primary, "14:00 · Thursday, November 26, 2026");
+        assert_eq!(clock("yday + 14hr").expect("yday").primary, y.primary);
+        assert_eq!(
+            clock("today + 9.5h").expect("today").primary,
+            "09:30 · Friday, November 27, 2026"
+        );
+
+        // A day with a clock time.
+        assert_eq!(
+            clock("tomorrow 9am - 3h").expect("tomorrow 9am").primary,
+            "06:00 · Saturday, November 28, 2026"
+        );
+        assert_eq!(
+            clock("2mr 9am - 3h").expect("2mr 9am").primary,
+            "06:00 · Saturday, November 28, 2026"
+        );
+        assert_eq!(
+            clock("yesterday at 5pm + 2h")
+                .expect("yesterday at 5pm")
+                .primary,
+            "19:00 · Thursday, November 26, 2026"
+        );
+        assert_eq!(
+            clock("friday 9:30 + 90 min").expect("friday").primary,
+            "11:00 · Friday, November 27, 2026"
+        );
+        assert_eq!(
+            clock("tomorrow noon + 1d")
+                .expect("day units with a clock time")
+                .primary,
+            "12:00 · Sunday, November 29, 2026"
+        );
+
+        // The shorthand also works for plain date lookups.
+        let tomorrow = clock("2mr").expect("2mr alone");
+        assert!(
+            tomorrow.primary.contains("November 28"),
+            "{}",
+            tomorrow.primary
+        );
+        assert!(
+            clock("yday")
+                .expect("yday alone")
+                .primary
+                .contains("November 26")
+        );
+    }
+
+    #[test]
+    fn clock_arithmetic_leaves_day_sums_to_the_date_calculator() {
+        // A day with no time plus whole days is a date question, not a time-of-day one.
+        for q in [
+            "tomorrow + 3 days",
+            "today + 2 weeks",
+            "2mr + 1 day",
+            "dec 25 - 2 weeks",
+        ] {
+            let card = clock(q).unwrap_or_else(|| panic!("{q} still answers"));
+            assert!(!card.secondary.contains("00:00"), "{q}: {}", card.secondary);
+        }
+        assert!(clock("tomorrow + banana").is_none_or(|c| !c.secondary.contains("from")));
+        // Compact day units are not a date-calculator form, so these become a time at midnight.
+        assert_eq!(
+            clock("2mr + 1d").expect("2mr + 1d").primary,
+            "00:00 · Sunday, November 29, 2026"
+        );
+    }
+
+    #[test]
     fn clock_arithmetic_does_not_swallow_other_queries() {
         for q in [
             "now + apples",

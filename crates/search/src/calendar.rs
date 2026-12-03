@@ -42,7 +42,7 @@ pub fn evaluate_at_with(
         return None;
     }
 
-    let lower = normalize_space(&trimmed.to_ascii_lowercase());
+    let lower = expand_day_aliases(&normalize_space(&trimmed.to_ascii_lowercase()));
     let today = now.date();
 
     if let Some(card) = eval_world_clock(trimmed, &lower, now, opts) {
@@ -83,6 +83,31 @@ pub fn evaluate_at_with(
     }
 
     None
+}
+
+/// Shorthand for the day words: `2mr`, `tmr`, `tmrw`, `2moro` -> `tomorrow`; `yday`, `yest` ->
+/// `yesterday`. Only whole words are replaced, so `2mr+3h` works but `tmrx` is left alone.
+fn expand_day_aliases(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len() + 8);
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        out.push_str(match word.as_str() {
+            "2mr" | "2moro" | "2morrow" | "tmr" | "tmrw" | "tmrow" => "tomorrow",
+            "yday" | "yest" | "ystday" => "yesterday",
+            other => other,
+        });
+        word.clear();
+    };
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            word.push(ch);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
 }
 
 fn normalize_space(s: &str) -> String {
@@ -1299,13 +1324,15 @@ fn delta_of(amount: f64, unit: ClockUnit) -> Option<ClockDelta> {
 }
 
 /// `"9.5h"`, `"14hr"`, `"2h30m"`, `"2 hours 30 minutes"`, `"90 min"`, `"1d"`, `"2 weeks"`, `"an hour"`,
-/// `"half an hour"`. Returns the delta and whether every unit used is unambiguous.
-fn parse_clock_phrase(text: &str) -> Option<(ClockDelta, bool)> {
+/// `"half an hour"`. Returns the delta, whether an unambiguous unit was used, and whether a day or
+/// week unit was used.
+fn parse_clock_phrase(text: &str) -> Option<(ClockDelta, bool, bool)> {
     let chars: Vec<char> = text.trim().chars().collect();
     let mut i = 0;
     let mut total = ClockDelta::default();
     let mut pairs = 0;
     let mut strong = false;
+    let mut calendar = false;
     let skip_separators = |i: &mut usize| {
         while *i < chars.len() && (chars[*i].is_whitespace() || chars[*i] == ',') {
             *i += 1;
@@ -1342,6 +1369,7 @@ fn parse_clock_phrase(text: &str) -> Option<(ClockDelta, bool)> {
             total = total.plus(delta_of(amount, unit)?)?;
             pairs += 1;
             strong |= unit.strong;
+            calendar |= unit.calendar_days > 0;
             continue;
         }
         let start = i;
@@ -1362,8 +1390,9 @@ fn parse_clock_phrase(text: &str) -> Option<(ClockDelta, bool)> {
         total = total.plus(delta_of(amount, unit)?)?;
         pairs += 1;
         strong |= unit.strong;
+        calendar |= unit.calendar_days > 0;
     }
-    (pairs > 0).then_some((total, strong))
+    (pairs > 0).then_some((total, strong, calendar))
 }
 
 /// "9h 30m later", "2d 3h earlier"; zero is "No change".
@@ -1391,8 +1420,72 @@ fn format_clock_delta(total_secs: i64) -> String {
     )
 }
 
+struct ClockBase {
+    at: ZonedDateTime,
+    label: String,
+    needs_strong_unit: bool,
+    /// The base named a day but no time, so it starts at midnight.
+    date_only: bool,
+}
+
+/// The start of clock arithmetic: nothing (now, with a sign first), `now`, a clock time today
+/// (`5pm`), or a day with an optional clock time (`tomorrow`, `yesterday 5pm`, `friday 9:30`,
+/// `dec 25 noon`).
+fn resolve_clock_base(
+    base_text: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+    week_start: WeekStart,
+) -> Option<ClockBase> {
+    let tz = now.time_zone();
+    let simple = |at: ZonedDateTime, label: String, needs_strong_unit: bool| ClockBase {
+        at,
+        label,
+        needs_strong_unit,
+        date_only: false,
+    };
+    match base_text {
+        "" => return Some(simple(now.clone(), "now".to_owned(), true)),
+        "now" => return Some(simple(now.clone(), "now".to_owned(), false)),
+        _ => {}
+    }
+    let text = base_text.strip_prefix("at ").unwrap_or(base_text);
+
+    // A clock time alone means today.
+    if let Some((hour, minute)) = parse_clock_time(text) {
+        let at = resolve_civil_in_tz(now.date(), hour, minute, tz)?;
+        let label = format!("{} today", format_time(hour, minute, opts.time_format));
+        return Some(simple(at, label, false));
+    }
+
+    // A day, then maybe a clock time: "tomorrow 9am", "friday at 5:30pm", "dec 25 noon".
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if let Some((last, day_words)) = words.split_last()
+        && !day_words.is_empty()
+        && let Some((hour, minute)) = parse_clock_time(last)
+    {
+        let day_text = day_words
+            .strip_suffix(&["at"])
+            .unwrap_or(day_words)
+            .join(" ");
+        let date = parse_date_expr(&day_text, now.date(), false, week_start)?;
+        let at = resolve_civil_in_tz(date, hour, minute, tz)?;
+        return Some(simple(at, base_text.to_owned(), false));
+    }
+
+    let date = parse_date_expr(text, now.date(), false, week_start)?;
+    let at = resolve_civil_in_tz(date, 0, 0, tz)?;
+    Some(ClockBase {
+        at,
+        label: format!("{base_text} {}", format_time(0, 0, opts.time_format)),
+        needs_strong_unit: false,
+        date_only: true,
+    })
+}
+
 /// Clock arithmetic: `now - 9.5h`, `now + 14hr`, `now+2h30m`, `+14h`, `-90 min`, `5pm + 3h`,
-/// `now + 1d - 30m`. The result is a date and time (hours and minutes carry over midnight).
+/// `now + 1d - 30m`, `tomorrow 9am - 3h`, `yesterday + 14h`. The result is a date and time
+/// (hours and minutes carry over midnight).
 fn eval_clock_arithmetic(
     echo: &str,
     lower: &str,
@@ -1405,21 +1498,9 @@ fn eval_clock_arithmetic(
     let base_text = base_text.trim();
 
     // Where the arithmetic starts from, and a label for the note line. A bare "+14h" needs an
-    // unambiguous unit so "+5m" stays a unit-conversion question.
-    let (base, from_label, needs_strong_unit) = match base_text {
-        "" => (now.clone(), "now".to_owned(), true),
-        "now" => (now.clone(), "now".to_owned(), false),
-        clock => {
-            let (hour, minute) = parse_clock_time(clock.strip_prefix("at ").unwrap_or(clock))?;
-            let at = resolve_civil_in_tz(now.date(), hour, minute, now.time_zone())?;
-            (
-                at,
-                format!("{} today", format_time(hour, minute, opts.time_format)),
-                false,
-            )
-        }
-    };
-
+    // unambiguous unit so "+5m" stays a unit-conversion question. A base that is only a day
+    // ("tomorrow", "friday") starts at midnight, and leaves day sums to the date calculator.
+    let base = resolve_clock_base(base_text, now, opts, opts.week_start)?;
     // Split "+ 1d - 30m" into signed terms.
     let mut terms: Vec<(i64, String)> = Vec::new();
     for ch in rest.chars() {
@@ -1434,12 +1515,21 @@ fn eval_clock_arithmetic(
 
     let mut delta = ClockDelta::default();
     let mut strong = false;
+    let mut calendar = false;
     for (sign, text) in &terms {
-        let (term, term_strong) = parse_clock_phrase(text)?;
+        let (term, term_strong, term_calendar) = parse_clock_phrase(text)?;
         delta = delta.plus(term.scaled(*sign))?;
         strong |= term_strong;
+        calendar |= term_calendar;
     }
-    if needs_strong_unit && !strong {
+    if base.needs_strong_unit && !strong {
+        return None;
+    }
+    if base.date_only
+        && calendar
+        && eval_date_arithmetic(echo, lower, now.date(), opts.week_start).is_some()
+    {
+        // "tomorrow + 3 days" is a date question the date calculator already answers.
         return None;
     }
     if delta.days.abs() > MAX_CLOCK_DELTA_DAYS || delta.secs.abs() > MAX_CLOCK_DELTA_DAYS * 86_400 {
@@ -1449,13 +1539,15 @@ fn eval_clock_arithmetic(
     // A jiff `Span` has one sign for all its units, so days and seconds are added separately
     // (`+1d` then `-30m` must not flip each other).
     let resolved = base
+        .at
         .checked_add(Span::new().try_days(delta.days).ok()?)
         .ok()?
         .checked_add(Span::new().try_seconds(delta.secs).ok()?)
         .ok()?;
     let note = format!(
-        "{} · from {from_label}",
-        format_clock_delta(delta.total_secs())
+        "{} · from {}",
+        format_clock_delta(delta.total_secs()),
+        base.label
     );
     Some(resolved_time_card(echo, &resolved, now, opts, Some(note)))
 }
