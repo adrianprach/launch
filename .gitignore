@@ -29,3 +29,6 @@ skills-lock.json
 AGENTS.md
 RUNE_GAPS.md
 docs/plan/
+
+# Local developer shortcuts (not used by CI or the README)
+Makefile
