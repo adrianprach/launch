@@ -1543,6 +1543,14 @@ fn eval_clock_arithmetic(
     opts: CalendarOptions,
 ) -> Option<AnswerCard> {
     let s = lower.trim();
+    // A trailing "in <place>" shows the result on that city's clock: "now + 10 hrs in tokyo".
+    let (s, show_in) = match s.rfind(" in ") {
+        Some(at) if s[..at].contains(['+', '-']) => match lookup_timezone(s[at + 4..].trim()) {
+            Some(zone) => (s[..at].trim_end(), Some(zone)),
+            None => (s, None),
+        },
+        _ => (s, None),
+    };
     let first_sign = s.find(['+', '-'])?;
     let (base_text, rest) = s.split_at(first_sign);
     let base_text = base_text.trim();
@@ -1594,6 +1602,10 @@ fn eval_clock_arithmetic(
         .ok()?
         .checked_add(Span::new().try_seconds(delta.secs).ok()?)
         .ok()?;
+    let (resolved, city) = match show_in {
+        Some((city, iana)) => (resolved.in_tz(iana).ok()?, Some(city)),
+        None => (resolved, base.city.as_deref()),
+    };
     let note = format!(
         "{} · from {}",
         format_clock_delta(delta.total_secs()),
@@ -1605,7 +1617,7 @@ fn eval_clock_arithmetic(
         now,
         opts,
         Some(note),
-        base.city.as_deref(),
+        city,
     ))
 }
 
@@ -2597,6 +2609,39 @@ fn lookup_timezone(place: &str) -> Option<(&'static str, &'static str)> {
         }
         "vancouver" => ("Vancouver", "America/Vancouver"),
         "sao paulo" | "brazil" => ("Sao Paulo", "America/Sao_Paulo"),
+        "phnom penh" | "cambodia" | "siem reap" => ("Phnom Penh", "Asia/Phnom_Penh"),
+        "hanoi" | "ho chi minh" | "ho chi minh city" | "saigon" | "vietnam" => {
+            ("Ho Chi Minh City", "Asia/Ho_Chi_Minh")
+        }
+        "vientiane" | "laos" => ("Vientiane", "Asia/Vientiane"),
+        "yangon" | "rangoon" | "myanmar" => ("Yangon", "Asia/Yangon"),
+        "manila" | "philippines" => ("Manila", "Asia/Manila"),
+        "kuala lumpur" | "kl" | "malaysia" => ("Kuala Lumpur", "Asia/Kuala_Lumpur"),
+        "kathmandu" | "nepal" => ("Kathmandu", "Asia/Kathmandu"),
+        "dhaka" | "bangladesh" => ("Dhaka", "Asia/Dhaka"),
+        "karachi" | "pakistan" => ("Karachi", "Asia/Karachi"),
+        "colombo" | "sri lanka" => ("Colombo", "Asia/Colombo"),
+        "tehran" | "iran" => ("Tehran", "Asia/Tehran"),
+        "riyadh" | "saudi arabia" => ("Riyadh", "Asia/Riyadh"),
+        "tel aviv" | "jerusalem" | "israel" => ("Tel Aviv", "Asia/Jerusalem"),
+        "moscow" | "russia" => ("Moscow", "Europe/Moscow"),
+        "kyiv" | "kiev" | "ukraine" => ("Kyiv", "Europe/Kyiv"),
+        "athens" | "greece" => ("Athens", "Europe/Athens"),
+        "helsinki" | "finland" => ("Helsinki", "Europe/Helsinki"),
+        "oslo" | "norway" => ("Oslo", "Europe/Oslo"),
+        "copenhagen" | "denmark" => ("Copenhagen", "Europe/Copenhagen"),
+        "vienna" | "austria" => ("Vienna", "Europe/Vienna"),
+        "prague" | "czechia" => ("Prague", "Europe/Prague"),
+        "brussels" | "belgium" => ("Brussels", "Europe/Brussels"),
+        "cairo" | "egypt" => ("Cairo", "Africa/Cairo"),
+        "nairobi" | "kenya" => ("Nairobi", "Africa/Nairobi"),
+        "lagos" | "nigeria" => ("Lagos", "Africa/Lagos"),
+        "johannesburg" | "cape town" | "south africa" => ("Johannesburg", "Africa/Johannesburg"),
+        "mexico city" | "mexico" => ("Mexico City", "America/Mexico_City"),
+        "buenos aires" | "argentina" => ("Buenos Aires", "America/Argentina/Buenos_Aires"),
+        "bogota" | "colombia" => ("Bogota", "America/Bogota"),
+        "honolulu" | "hawaii" | "hst" => ("Honolulu", "Pacific/Honolulu"),
+        "anchorage" | "alaska" => ("Anchorage", "America/Anchorage"),
         _ => return None,
     };
     Some(entry)

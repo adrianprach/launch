@@ -267,6 +267,119 @@ mod tests {
     }
 
     #[test]
+    fn clock_arithmetic_can_show_the_result_in_another_timezone() {
+        // fixed_now is Fri 27 Nov 2026, 14:30 in Adelaide (UTC+10:30).
+        let tokyo = clock("now + 10 hrs in tokyo").expect("now + 10 hrs in tokyo");
+        assert_eq!(tokyo.primary, "23:00 · Friday, November 27, 2026");
+        assert_eq!(tokyo.badge, "TIME");
+        assert!(
+            tokyo
+                .secondary
+                .starts_with("Tokyo · Today · 10h later · from now"),
+            "{}",
+            tokyo.secondary
+        );
+        assert!(
+            tokyo.secondary.contains("your time 00:30 Sat"),
+            "{}",
+            tokyo.secondary
+        );
+        assert_eq!(
+            tokyo.alt_copy_value.as_deref(),
+            Some("2026-11-27 23:00 +09:00")
+        );
+
+        let phnom_penh = clock("now + 10 hrs in phnom penh").expect("phnom penh");
+        assert_eq!(phnom_penh.primary, "21:00 · Friday, November 27, 2026");
+        assert!(
+            phnom_penh.secondary.starts_with("Phnom Penh · Today"),
+            "{}",
+            phnom_penh.secondary
+        );
+        for q in [
+            "NOW+10hrs IN Phnom Penh",
+            "now + 10h in cambodia",
+            "now + 10 hours in phnom penh",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, phnom_penh.primary, "{q}");
+        }
+
+        // Subtracting, crossing midnight in that city, and a clock-time start.
+        assert_eq!(
+            clock("now - 9.5h in tokyo").expect("minus").primary,
+            "03:30 · Friday, November 27, 2026"
+        );
+        let next_day = clock("now + 14hr in tokyo").expect("next day there");
+        assert_eq!(next_day.primary, "03:00 · Saturday, November 28, 2026");
+        assert!(
+            next_day.secondary.contains("Tokyo · Tomorrow"),
+            "{}",
+            next_day.secondary
+        );
+        assert_eq!(
+            clock("5pm + 3h in london").expect("clock base").primary,
+            "09:30 · Friday, November 27, 2026"
+        );
+
+        // A leading zone moves the starting clock; a trailing one only changes where it is shown.
+        assert_eq!(
+            clock("now in tokyo + 3h in london").expect("both").primary,
+            "07:00 · Friday, November 27, 2026"
+        );
+        assert!(clock("now + 3h in atlantis").is_none_or(|c| !c.secondary.contains("from now")));
+    }
+
+    #[test]
+    fn every_listed_city_resolves_on_this_machine() {
+        for place in [
+            "phnom penh",
+            "cambodia",
+            "hanoi",
+            "saigon",
+            "vientiane",
+            "yangon",
+            "manila",
+            "kuala lumpur",
+            "kathmandu",
+            "dhaka",
+            "karachi",
+            "colombo",
+            "tehran",
+            "riyadh",
+            "tel aviv",
+            "moscow",
+            "kyiv",
+            "athens",
+            "helsinki",
+            "oslo",
+            "copenhagen",
+            "vienna",
+            "prague",
+            "brussels",
+            "cairo",
+            "nairobi",
+            "lagos",
+            "johannesburg",
+            "mexico city",
+            "buenos aires",
+            "bogota",
+            "honolulu",
+            "anchorage",
+            "tokyo",
+            "sydney",
+            "new york",
+        ] {
+            let card = clock(&format!("now + 1h in {place}"))
+                .unwrap_or_else(|| panic!("{place} should resolve"));
+            assert!(
+                card.secondary.contains("1h later"),
+                "{place}: {}",
+                card.secondary
+            );
+        }
+    }
+
+    #[test]
     fn clock_arithmetic_leaves_day_sums_to_the_date_calculator() {
         // A day with no time plus whole days is a date question, not a time-of-day one.
         for q in [
