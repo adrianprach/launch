@@ -1,4 +1,4 @@
-//! Quicklinks and web search in the launcher (WS 12, feature A).
+//! Quicklinks and web search in the launcher.
 //!
 //! - Root search: quicklinks are ordinary `SearchItem`s (exact alias ranks first through the
 //!   shared alias map); web search rows (`!bang` on top, "Search <engine> for …" last) are
@@ -549,7 +549,7 @@ impl Launcher {
 
     /// Expands `q`'s template. The clipboard is read only when the template uses it.
     /// `{selection}` resolves to empty text: reading another app's selection needs the
-    /// Accessibility API, whose Rust bindings are `unsafe` (see docs/plan/12).
+    /// Accessibility API, whose Rust bindings are `unsafe`.
     pub(crate) fn expand_quicklink(&self, q: &Quicklink, args: &HashMap<String, String>) -> String {
         let now = self.current_now();
         let clipboard = if !uses_clipboard(&q.url_template) {

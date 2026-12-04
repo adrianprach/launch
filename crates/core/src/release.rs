@@ -3,8 +3,7 @@
 /// GitHub Releases URL opened only on explicit user action ("Check for Updates…").
 ///
 /// Launch never performs automatic or background update checks.
-// TODO: Replace `OWNER` with the GitHub org/username once the git remote is configured.
-pub const LAUNCH_RELEASES_URL: &str = "https://github.com/OWNER/launch/releases";
+pub const LAUNCH_RELEASES_URL: &str = "https://github.com/adrianprach/launch/releases";
 
 #[cfg(test)]
 mod tests {

@@ -1,25 +1,13 @@
-//! Raycast `.rayconfig` and standalone JSON export decryption + parsing.
-//!
-//! Runs completely offline in pure Rust (`#![forbid(unsafe_code)]`, zero child processes,
-//! zero network requests). Secrets/passwords passed to [`decrypt_rayconfig_json`] are
-//! never logged or stored.
+//! Parses the JSON files Raycast's "Export Snippets" / "Export Quicklinks" commands write.
+//! Encrypted `.rayconfig` backups are not supported.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Read as _;
-
-use flate2::read::GzDecoder;
 
 use crate::NavStyle;
-use crate::raycast_crypto::{aes256_cbc_decrypt, md5, sha256};
-
-/// Maximum decompressed payload size allowed from a `.rayconfig` gzip stream (64 MiB).
-const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RaycastImportError {
-    PasswordRequired,
-    WrongPasswordOrCorrupt,
     InvalidJson(String),
     Io(String),
 }
@@ -27,18 +15,8 @@ pub enum RaycastImportError {
 impl fmt::Display for RaycastImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PasswordRequired => {
-                write!(
-                    f,
-                    "This .rayconfig file is encrypted — enter its export password."
-                )
-            }
-            Self::WrongPasswordOrCorrupt => write!(
-                f,
-                "Could not decrypt file — check the export password or confirm the file isn't corrupt."
-            ),
-            Self::InvalidJson(err) => write!(f, "Decrypted config is not valid JSON: {err}"),
-            Self::Io(err) => write!(f, "Could not read config file: {err}"),
+            Self::InvalidJson(err) => write!(f, "Not a Raycast JSON export: {err}"),
+            Self::Io(err) => write!(f, "Could not read file: {err}"),
         }
     }
 }
@@ -96,178 +74,17 @@ pub struct RaycastImportBundle {
     pub prefs: ImportedPrefs,
 }
 
-/// Returns `true` when `bytes` does not look like plain JSON or raw gzip and requires an
-/// export password to decrypt.
-pub fn needs_password(bytes: &[u8]) -> bool {
-    !looks_like_json(bytes) && !is_gzip(bytes)
-}
-
 fn strip_bom_ws(mut bytes: &[u8]) -> &[u8] {
     if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         bytes = rest;
     }
-    while let Some((&b, rest)) = bytes.split_first() {
-        if b.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
+    bytes.trim_ascii_start()
 }
 
-fn looks_like_json(bytes: &[u8]) -> bool {
-    matches!(strip_bom_ws(bytes).first(), Some(b'{' | b'['))
-}
-
-fn is_gzip(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
-}
-
-fn gunzip_capped(bytes: &[u8]) -> Option<Vec<u8>> {
-    if !is_gzip(bytes) {
-        return None;
-    }
-    let decoder = GzDecoder::new(bytes);
-    let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
-    let mut out = Vec::new();
-    limited.read_to_end(&mut out).ok()?;
-    if out.len() > MAX_DECOMPRESSED_BYTES {
-        return None;
-    }
-    Some(out)
-}
-
-fn try_decode_payload(decrypted: &[u8]) -> Option<serde_json::Value> {
-    if is_gzip(decrypted) {
-        let json_bytes = gunzip_capped(decrypted)?;
-        return serde_json::from_slice(&json_bytes).ok();
-    }
-    if decrypted.len() > 18 && is_gzip(&decrypted[16..]) {
-        let json_bytes = gunzip_capped(&decrypted[16..])?;
-        return serde_json::from_slice(&json_bytes).ok();
-    }
-    if looks_like_json(decrypted) {
-        return serde_json::from_slice(strip_bom_ws(decrypted)).ok();
-    }
-    None
-}
-
-fn evp_bytes_to_key_sha256(password: &[u8], salt: Option<&[u8]>) -> ([u8; 32], [u8; 16]) {
-    let mut input = Vec::with_capacity(password.len() + 8);
-    input.extend_from_slice(password);
-    if let Some(s) = salt {
-        input.extend_from_slice(s);
-    }
-    let d1 = sha256(&input);
-
-    let mut d2_in = Vec::with_capacity(32 + input.len());
-    d2_in.extend_from_slice(&d1);
-    d2_in.extend_from_slice(&input);
-    let d2 = sha256(&d2_in);
-
-    let mut iv = [0u8; 16];
-    iv.copy_from_slice(&d2[..16]);
-    (d1, iv)
-}
-
-fn evp_bytes_to_key_md5(password: &[u8], salt: Option<&[u8]>) -> ([u8; 32], [u8; 16]) {
-    let mut tail = Vec::with_capacity(password.len() + 8);
-    tail.extend_from_slice(password);
-    if let Some(s) = salt {
-        tail.extend_from_slice(s);
-    }
-    let d1 = md5(&tail);
-
-    let mut d2_in = Vec::with_capacity(16 + tail.len());
-    d2_in.extend_from_slice(&d1);
-    d2_in.extend_from_slice(&tail);
-    let d2 = md5(&d2_in);
-
-    let mut d3_in = Vec::with_capacity(16 + tail.len());
-    d3_in.extend_from_slice(&d2);
-    d3_in.extend_from_slice(&tail);
-    let d3 = md5(&d3_in);
-
-    let mut key = [0u8; 32];
-    key[..16].copy_from_slice(&d1);
-    key[16..].copy_from_slice(&d2);
-    (key, d3)
-}
-
-/// Decrypts (if needed) and parses a `.rayconfig` or Raycast JSON export into a JSON value.
-pub fn decrypt_rayconfig_json(
-    bytes: &[u8],
-    password: Option<&str>,
-) -> Result<serde_json::Value, RaycastImportError> {
-    if looks_like_json(bytes) {
-        return serde_json::from_slice(strip_bom_ws(bytes))
-            .map_err(|e| RaycastImportError::InvalidJson(e.to_string()));
-    }
-    if is_gzip(bytes) {
-        let json_bytes = gunzip_capped(bytes).ok_or(RaycastImportError::WrongPasswordOrCorrupt)?;
-        return serde_json::from_slice(&json_bytes)
-            .map_err(|e| RaycastImportError::InvalidJson(e.to_string()));
-    }
-
-    let pw = password
-        .filter(|p| !p.is_empty())
-        .ok_or(RaycastImportError::PasswordRequired)?
-        .as_bytes();
-
-    if bytes.starts_with(b"Salted__") {
-        if bytes.len() < 32 || !(bytes.len() - 16).is_multiple_of(16) {
-            return Err(RaycastImportError::WrongPasswordOrCorrupt);
-        }
-        let salt = &bytes[8..16];
-        let body = &bytes[16..];
-        let (key_sha, iv_sha) = evp_bytes_to_key_sha256(pw, Some(salt));
-        let (key_md5, iv_md5) = evp_bytes_to_key_md5(pw, Some(salt));
-        for (key, iv) in [(key_sha, iv_sha), (key_md5, iv_md5)] {
-            if let Some(plain) = aes256_cbc_decrypt(&key, &iv, body)
-                && let Some(val) = try_decode_payload(&plain)
-            {
-                return Ok(val);
-            }
-        }
-        return Err(RaycastImportError::WrongPasswordOrCorrupt);
-    }
-
-    if bytes.len() < 16 || !bytes.len().is_multiple_of(16) {
-        return Err(RaycastImportError::WrongPasswordOrCorrupt);
-    }
-
-    let (hash1, hash2_iv) = evp_bytes_to_key_sha256(pw, None);
-    let hash2_full = {
-        let mut buf = Vec::with_capacity(32 + pw.len());
-        buf.extend_from_slice(&hash1);
-        buf.extend_from_slice(pw);
-        sha256(&buf)
-    };
-    let (md5_key, md5_iv) = evp_bytes_to_key_md5(pw, None);
-
-    let mut attempts: Vec<([u8; 32], [u8; 16], &[u8])> = Vec::with_capacity(6);
-    if bytes.len() >= 32 {
-        let mut head_iv = [0u8; 16];
-        head_iv.copy_from_slice(&bytes[..16]);
-        let rest = &bytes[16..];
-        attempts.push((hash1, head_iv, rest));
-        attempts.push((md5_key, head_iv, rest));
-    }
-    attempts.push((hash1, hash2_iv, bytes));
-    attempts.push((hash2_full, hash2_iv, bytes));
-    attempts.push((hash1, [0u8; 16], bytes));
-    attempts.push((md5_key, md5_iv, bytes));
-
-    for (key, iv, ct) in attempts {
-        if let Some(plain) = aes256_cbc_decrypt(&key, &iv, ct)
-            && let Some(val) = try_decode_payload(&plain)
-        {
-            return Ok(val);
-        }
-    }
-
-    Err(RaycastImportError::WrongPasswordOrCorrupt)
+/// Reads a Raycast JSON export (a snippets or quicklinks array).
+pub fn parse_raycast_json(bytes: &[u8]) -> Result<serde_json::Value, RaycastImportError> {
+    serde_json::from_slice(strip_bom_ws(bytes))
+        .map_err(|e| RaycastImportError::InvalidJson(e.to_string()))
 }
 
 /// Normalises a Raycast hotkey string (e.g. `"Command-Shift-V"`, `"⌥ Space"`, `"⌘⇧S"`)
@@ -465,8 +282,8 @@ pub fn normalize_raycast_placeholders(raw: &str, is_quicklink: bool) -> String {
     out
 }
 
-/// Parses either a standalone JSON export array (Snippets / Quicklinks) or a full `.rayconfig`
-/// JSON object into a [`RaycastImportBundle`].
+/// Turns a Raycast export (a snippets/quicklinks array, or a full config object) into a
+/// [`RaycastImportBundle`].
 pub fn parse_raycast_value(val: &serde_json::Value) -> RaycastImportBundle {
     let mut bundle = RaycastImportBundle::default();
     let mut seen_snippets = HashSet::new();
@@ -1263,26 +1080,15 @@ fn render_ast_inline_list(nodes: &[serde_json::Value]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-
     use super::*;
-    use crate::raycast_crypto::aes256_cbc_encrypt;
-
-    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(raw).unwrap();
-        enc.finish().unwrap()
-    }
 
     #[test]
-    fn needs_password_distinguishes_plain_gzip_json_and_encrypted() {
-        assert!(!needs_password(br#"{"snippets":[]}"#));
-        assert!(!needs_password(b"\xef\xbb\xbf  [{\"name\":\"a\"}]"));
-        assert!(!needs_password(&gzip_bytes(b"{}")));
-        assert!(needs_password(&[0xe8u8; 64]));
+    fn rejects_non_json_and_accepts_bom() {
+        assert!(parse_raycast_json(b"\xef\xbb\xbf  [{\"name\":\"a\"}]").is_ok());
+        assert!(matches!(
+            parse_raycast_json(&[0xe8u8; 64]),
+            Err(RaycastImportError::InvalidJson(_))
+        ));
     }
 
     #[test]
@@ -1307,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_rayconfig_round_trip_wrong_password_and_full_parse() {
+    fn parses_full_config_object() {
         let payload = serde_json::json!({
             "preferences": {
                 "navigationCommandHotkey": "Option-Space",
@@ -1377,26 +1183,7 @@ mod tests {
         });
 
         let json_bytes = serde_json::to_vec(&payload).unwrap();
-        let gz = gzip_bytes(&json_bytes);
-
-        // Encrypt using SHA256(password) + prepended 16-byte IV.
-        let pw = "test-export-passphrase";
-        let key = sha256(pw.as_bytes());
-        let iv = [0x17u8; 16];
-        let mut encrypted = iv.to_vec();
-        encrypted.extend_from_slice(&aes256_cbc_encrypt(&key, &iv, &gz));
-
-        assert!(needs_password(&encrypted));
-        assert_eq!(
-            decrypt_rayconfig_json(&encrypted, None).unwrap_err(),
-            RaycastImportError::PasswordRequired
-        );
-        assert_eq!(
-            decrypt_rayconfig_json(&encrypted, Some("wrong-pw")).unwrap_err(),
-            RaycastImportError::WrongPasswordOrCorrupt
-        );
-
-        let decoded = decrypt_rayconfig_json(&encrypted, Some(pw)).unwrap();
+        let decoded = parse_raycast_json(&json_bytes).unwrap();
         let bundle = parse_raycast_value(&decoded);
 
         assert_eq!(bundle.prefs.launcher_shortcut.as_deref(), Some("alt+space"));
@@ -1437,43 +1224,12 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_hash1_hash2_iv_with_16_byte_plaintext_header() {
-        let gz = gzip_bytes(br#"[{"name":"Hello","text":"world","keyword":";hi"}]"#);
-        let mut plaintext = vec![0u8; 16];
-        plaintext[..4].copy_from_slice(b"RAY1");
-        plaintext.extend_from_slice(&gz);
-
-        let pw = b"double-sha-test";
-        let (key, iv) = evp_bytes_to_key_sha256(pw, None);
-        let encrypted = aes256_cbc_encrypt(&key, &iv, &plaintext);
-
-        let val = decrypt_rayconfig_json(&encrypted, Some("double-sha-test")).unwrap();
-        let bundle = parse_raycast_value(&val);
-        assert_eq!(bundle.snippets.len(), 1);
-        assert_eq!(bundle.snippets[0].keyword, ";hi");
-    }
-
-    #[test]
-    fn parses_plain_gzip_and_standalone_quicklinks_array() {
-        let ql = br#"[{"name":"Crates","link":"https://crates.io/search?q={query}"}]"#;
-        let gz = gzip_bytes(ql);
-        assert!(!needs_password(&gz));
-        let val = decrypt_rayconfig_json(&gz, None).unwrap();
-        let bundle = parse_raycast_value(&val);
-        assert_eq!(bundle.quicklinks.len(), 1);
-        assert_eq!(
-            bundle.quicklinks[0].url_template,
-            "https://crates.io/search?q={argument name=\"query\"}"
-        );
-    }
-
-    #[test]
     fn parses_raycast_standalone_quicklinks_and_snippets_arrays() {
         let ql_json = br#"[
             {"name":"Search Google","link":"https:\/\/google.com\/search?q={argument}"},
             {"name":"smolbird","link":"obsidian:\/\/vault\/smolbird","iconName":"bird-16"}
         ]"#;
-        let ql_val = decrypt_rayconfig_json(ql_json, None).unwrap();
+        let ql_val = parse_raycast_json(ql_json).unwrap();
         let ql_bundle = parse_raycast_value(&ql_val);
         assert_eq!(ql_bundle.quicklinks.len(), 2);
         assert_eq!(
@@ -1489,7 +1245,7 @@ mod tests {
             {"text":"hello@example.com","name":"Email","keyword":"!email"},
             {"text":"echo {clipboard}","name":"Echo Clip"}
         ]"#;
-        let snip_val = decrypt_rayconfig_json(snip_json, None).unwrap();
+        let snip_val = parse_raycast_json(snip_json).unwrap();
         let snip_bundle = parse_raycast_value(&snip_val);
         assert_eq!(snip_bundle.snippets.len(), 2);
         assert_eq!(snip_bundle.snippets[0].keyword, "!email");

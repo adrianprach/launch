@@ -1,8 +1,4 @@
-//! Caffeinate duration picker, root-query command synthesis, ⌘K actions, and headless scenes
-//! (WS 12, feature B).
-//!
-//! Uses the WS 10 Raycast visual language (56pt header, 28pt section header, 40pt rows with 22pt
-//! `Glyph::Cup` tiles of radius 6, 40pt action bar) and active Ghostty `Palette` colours only.
+//! Caffeinate duration picker, root-query commands, ⌘K actions, and headless scenes.
 
 use jiff::ZonedDateTime;
 use launch_core::{Action, CaffeinateDuration, IconRef, ItemId, ItemKind, SearchItem, TimeFormat};

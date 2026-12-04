@@ -307,7 +307,7 @@ pub struct Launcher {
     pub(crate) caff: CaffeinateUi,
     seen_caffeine_revision: u64,
     pub(crate) caff_top: Option<SearchItem>,
-    /// Virtual notch overlays (WS 13): toasts, Caffeinate status, panel hotkey.
+    /// Virtual notch overlays: toasts, Caffeinate status, panel hotkey.
     pub(crate) notch: notch_host::NotchLink,
     /// Web search rows above (`!bang`) and below (fallback) the filtered items.
     pub(crate) web_top: Vec<SearchItem>,
@@ -495,7 +495,6 @@ fn builtin_command_items(
                 vec![
                     "import".to_owned(),
                     "raycast".to_owned(),
-                    "rayconfig".to_owned(),
                     "snippets".to_owned(),
                     "quicklinks".to_owned(),
                     "migrate".to_owned(),
@@ -4818,47 +4817,19 @@ fn load_snippets_scene(s: &mut Launcher, theme: ThemeRef, picked: usize, editing
 
 fn maybe_run_cli_import() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let pos = args.iter().position(|a| a == "--import-rayconfig")?;
+    let pos = args.iter().position(|a| a == "--import-raycast")?;
     let files: Vec<PathBuf> = args[pos + 1..]
         .iter()
         .take_while(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .collect();
     if files.is_empty() {
-        eprintln!(
-            "Usage: launch --import-rayconfig <FILE>... [--password-file <PW_FILE> | --password-stdin]"
-        );
+        eprintln!("Usage: launch --import-raycast <FILE.json>...");
         return Some(2);
     }
 
-    let mut password: Option<String> = None;
-    if let Some(pw_pos) = args.iter().position(|a| a == "--password-file") {
-        let Some(pw_path) = args.get(pw_pos + 1).filter(|a| !a.starts_with("--")) else {
-            eprintln!("--password-file requires a file path");
-            return Some(2);
-        };
-        match std::fs::read_to_string(pw_path) {
-            Ok(raw) => {
-                password = Some(raw.trim_end_matches(['\r', '\n']).to_owned());
-            }
-            Err(err) => {
-                eprintln!("Failed reading password file: {err}");
-                return Some(1);
-            }
-        }
-    } else if args.iter().any(|a| a == "--password-stdin") {
-        use std::io::Read as _;
-        let mut raw = String::new();
-        if let Err(err) = std::io::stdin().read_to_string(&mut raw) {
-            eprintln!("Failed reading password from stdin: {err}");
-            return Some(1);
-        }
-        password = Some(raw.trim_end_matches(['\r', '\n']).to_owned());
-    }
-
     let data_dir = DataDir::resolve();
-    match raycast_import::import_raycast_files_into_data_dir(&files, password.as_deref(), &data_dir)
-    {
+    match raycast_import::import_raycast_files_into_data_dir(&files, &data_dir) {
         Ok(report) => {
             println!("{}", report.summary());
             Some(0)

@@ -1,5 +1,4 @@
 pub mod notch;
-pub mod raycast_crypto;
 pub mod raycast_import;
 pub mod release;
 pub mod theme_file;
@@ -727,7 +726,7 @@ pub struct UserPrefs {
     pub caffeinate_default_duration: CaffeinateDuration,
     pub caffeinate_keep_display_awake: bool,
     pub caffeinate_shortcut: String,
-    // Virtual notch (WS 13)
+    // Virtual notch
     pub notch: NotchSettings,
 }
 

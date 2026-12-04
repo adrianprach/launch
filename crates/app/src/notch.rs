@@ -1,4 +1,4 @@
-//! Virtual notch (WS 13): live status drawn as a black shape growing out of the camera notch.
+//! Virtual notch: live status drawn as a black shape growing out of the camera notch.
 //!
 //! One Rune overlay per display slot draws a [`NotchState`]. Everything here is plain state and
 //! view code; AppKit hover and screen/Space notifications come from `launch-macos-ffi` and are

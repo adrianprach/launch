@@ -258,7 +258,6 @@ impl SettingsSection {
                 "import",
                 "raycast",
                 "json",
-                "rayconfig",
             ],
             SettingsSection::Quicklinks => &[
                 "quicklinks",
@@ -278,7 +277,6 @@ impl SettingsSection {
                 "import",
                 "raycast",
                 "json",
-                "rayconfig",
             ],
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
@@ -316,7 +314,6 @@ impl SettingsSection {
                 "time format",
                 "decimal",
                 "raycast",
-                "rayconfig",
                 "import",
                 "export",
                 "reset",
@@ -652,13 +649,9 @@ pub struct SettingsUiState {
     pub command_recorders: HashMap<String, ShortcutRecorderModel>,
     /// Last theme import result: status text and whether it is an error.
     pub theme_import_status: Option<(String, bool)>,
-    /// Selected encrypted Raycast export awaiting an export password.
-    pub raycast_pending_path: Option<PathBuf>,
-    /// Export password typed by the user for `raycast_pending_path`.
-    pub raycast_password: TextEdit,
     /// Last Raycast import result: status text and whether it is an error.
     pub raycast_import_status: Option<(String, bool)>,
-    /// True while dragging a `.json` or `.rayconfig` file over the Settings window.
+    /// True while dragging a `.json` file over the Settings window.
     pub raycast_drop_hover: bool,
 }
 
@@ -675,8 +668,6 @@ impl Default for SettingsUiState {
             command_alias_edits: HashMap::new(),
             command_recorders: HashMap::new(),
             theme_import_status: None,
-            raycast_pending_path: None,
-            raycast_password: TextEdit::new("").secure(),
             raycast_import_status: None,
             raycast_drop_hover: false,
         }
@@ -712,7 +703,7 @@ pub struct SettingsState {
     pub ql_ui: QuicklinksSettingsUi,
     pub caffeine: crate::caffeinate::CaffeinateLink,
     pub caffeinate_recorder: ShortcutRecorderModel,
-    /// Live virtual-notch overlays (WS 13).
+    /// Live virtual-notch overlays.
     pub notch: crate::notch_host::NotchLink,
     pub notch_recorder: ShortcutRecorderModel,
 }
@@ -2855,7 +2846,7 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             s,
             p,
             "snip-raycast-choose",
-            "Import Raycast snippets (.json or .rayconfig) — or drop files here",
+            "Import a Raycast snippets JSON export — or drop files here",
         ),
         p,
     );
@@ -3212,7 +3203,7 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         s,
         p,
         "adv-raycast-choose",
-        "Import snippets, quicklinks, notes and hotkeys from .rayconfig or JSON — or drop files anywhere in Settings",
+        "Import Raycast snippet or quicklink JSON exports — or drop files anywhere in Settings",
     );
 
     data_rows.push(setting_row(
@@ -3278,56 +3269,6 @@ fn render_raycast_import_rows(
         p,
     )];
 
-    if let Some(pending) = &s.ui.raycast_pending_path {
-        let fname = pending
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.rayconfig");
-        let pw_input = text_input(&s.ui.raycast_password, TextStyle::new(12.5, 400.0))
-            .key("adv-raycast-password")
-            .label("Raycast export password")
-            .single_line()
-            .secure()
-            .w_full()
-            .color(p.text)
-            .placeholder("Export password…", p.text_faint)
-            .on_edit(|st: &mut SettingsState| &mut st.ui.raycast_password)
-            .on_submit(|st: &mut SettingsState, tx| submit_raycast_password_import(st, tx));
-
-        let pw_controls = row()
-            .gap(8.0)
-            .center_y()
-            .child(compact_input_box(170.0, p, pw_input))
-            .child(secondary_button(
-                "adv-raycast-import",
-                "Import",
-                false,
-                !s.ui.raycast_password.text.is_empty(),
-                p,
-                submit_raycast_password_import,
-            ))
-            .child(secondary_button(
-                "adv-raycast-cancel",
-                "Cancel",
-                false,
-                true,
-                p,
-                |st, _| {
-                    st.ui.raycast_pending_path = None;
-                    st.ui.raycast_password = TextEdit::new("").secure();
-                    st.ui.raycast_import_status = None;
-                },
-            ));
-
-        rows.push(setting_row(
-            "Export password",
-            Some(format!("Unlock \"{fname}\" locally")),
-            pw_controls,
-            true,
-            p,
-        ));
-    }
-
     if let Some((msg, is_err)) = &s.ui.raycast_import_status {
         let color = if *is_err { p.danger } else { p.success };
         rows.push(
@@ -3362,10 +3303,9 @@ fn start_raycast_import_from_path(st: &mut SettingsState, src_path: PathBuf, tx:
 fn apply_raycast_bytes_to_state(
     st: &mut SettingsState,
     bytes: &[u8],
-    password: Option<&str>,
 ) -> Result<crate::raycast_import::RaycastApplyReport, String> {
-    let val = launch_core::raycast_import::decrypt_rayconfig_json(bytes, password)
-        .map_err(|err| err.to_string())?;
+    let val =
+        launch_core::raycast_import::parse_raycast_json(bytes).map_err(|err| err.to_string())?;
     let bundle = launch_core::raycast_import::parse_raycast_value(&val);
     let mut next_prefs = st.prefs.clone();
     let report = {
@@ -3435,7 +3375,6 @@ fn start_raycast_import_from_paths(st: &mut SettingsState, paths: Vec<PathBuf>, 
 
     let mut total = crate::raycast_import::RaycastApplyReport::default();
     let mut applied_any = false;
-    let mut pending_encrypted: Option<PathBuf> = None;
     let mut errors: Vec<String> = Vec::new();
 
     for src_path in paths {
@@ -3451,20 +3390,12 @@ fn start_raycast_import_from_paths(st: &mut SettingsState, paths: Vec<PathBuf>, 
                 continue;
             }
         };
-        if launch_core::raycast_import::needs_password(&bytes) {
-            if pending_encrypted.is_none() {
-                pending_encrypted = Some(src_path);
-            } else {
-                errors.push(format!("{fname}: password prompt already pending"));
-            }
-            continue;
-        }
-        match apply_raycast_bytes_to_state(st, &bytes, None) {
+        match apply_raycast_bytes_to_state(st, &bytes) {
             Ok(report) => {
                 total.merge_from(&report);
                 applied_any = true;
             }
-            Err(err) => errors.push(err),
+            Err(err) => errors.push(format!("{fname}: {err}")),
         }
     }
 
@@ -3480,76 +3411,19 @@ fn start_raycast_import_from_paths(st: &mut SettingsState, paths: Vec<PathBuf>, 
         );
     }
 
-    st.ui.raycast_password = TextEdit::new("").secure();
-    if let Some(pending) = pending_encrypted {
-        st.ui.raycast_pending_path = Some(pending);
-        st.ui.raycast_password.focused = true;
-        st.ui.raycast_import_status = if applied_any {
-            Some((
-                format!("{}; enter password for encrypted export", total.summary()),
-                false,
-            ))
-        } else if !errors.is_empty() {
-            Some((errors.join("; "), true))
-        } else {
-            None
-        };
-        tx.focus_when_shown("adv-raycast-password", false);
-    } else {
-        st.ui.raycast_pending_path = None;
-        if applied_any && errors.is_empty() {
-            st.ui.raycast_import_status = Some((total.summary(), false));
-        } else if applied_any {
-            st.ui.raycast_import_status = Some((
-                format!(
-                    "{} (some files failed: {})",
-                    total.summary(),
-                    errors.join("; ")
-                ),
-                false,
-            ));
-        } else if !errors.is_empty() {
-            st.ui.raycast_import_status = Some((errors.join("; "), true));
-        }
-    }
-}
-
-pub(crate) fn submit_raycast_password_import(st: &mut SettingsState, tx: &mut Tx) {
-    let Some(path) = st.ui.raycast_pending_path.clone() else {
-        return;
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(err) => {
-            st.ui.raycast_import_status = Some((format!("Could not read file: {err}"), true));
-            return;
-        }
-    };
-    let old_launcher = st.prefs.launcher_shortcut.clone();
-    let old_clipboard = st.prefs.clipboard_shortcut.clone();
-    let old_snippets = st.prefs.snippets_shortcut.clone();
-    let old_notes = st.notes.as_ref().map(|n| n.settings().shortcut);
-    let old_commands = st.prefs.commands.clone();
-    let password = st.ui.raycast_password.text.clone();
-
-    match apply_raycast_bytes_to_state(st, &bytes, Some(&password)) {
-        Ok(report) => {
-            finalize_raycast_apply(
-                st,
-                &old_launcher,
-                &old_clipboard,
-                &old_snippets,
-                old_notes.as_deref(),
-                &old_commands,
-                tx,
-            );
-            st.ui.raycast_pending_path = None;
-            st.ui.raycast_password = TextEdit::new("").secure();
-            st.ui.raycast_import_status = Some((report.summary(), false));
-        }
-        Err(err) => {
-            st.ui.raycast_import_status = Some((err, true));
-        }
+    if applied_any && errors.is_empty() {
+        st.ui.raycast_import_status = Some((total.summary(), false));
+    } else if applied_any {
+        st.ui.raycast_import_status = Some((
+            format!(
+                "{} (some files failed: {})",
+                total.summary(),
+                errors.join("; ")
+            ),
+            false,
+        ));
+    } else if !errors.is_empty() {
+        st.ui.raycast_import_status = Some((errors.join("; "), true));
     }
 }
 
@@ -3996,7 +3870,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         .child(render_sidebar(s, &p))
         .child(el().w(1.0).h_full().fill(p.separator))
         .child(content)
-        .accepts_extensions(&["json", "rayconfig"])
+        .accepts_extensions(&["json"])
         .on_drop_hover(|st: &mut SettingsState, over, _| {
             st.ui.raycast_drop_hover = over;
         })
@@ -4021,7 +3895,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     root
 }
 
-// ----- Quicklinks (WS 12) -------------------------------------------------------------------
+// ----- Quicklinks ---------------------------------------------------------------------------
 
 fn save_settings_quicklink(st: &mut SettingsState) {
     let Some(ed) = st.ql_ui.editing.as_ref() else {
@@ -4636,7 +4510,7 @@ fn render_quicklinks_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             s,
             p,
             "ql-raycast-choose",
-            "Import Raycast quicklinks (.json or .rayconfig) — or drop files here",
+            "Import a Raycast quicklinks JSON export — or drop files here",
         ),
         p,
     );
@@ -4668,7 +4542,7 @@ fn render_quicklinks_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ]
 }
 
-// ----- Notes (WS 11) ------------------------------------------------------------------------
+// ----- Notes --------------------------------------------------------------------------------
 
 const NOTES_FONT_SIZES: [f32; 4] = [12.0, 14.0, 16.0, 18.0];
 
@@ -4817,7 +4691,7 @@ fn render_notes_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ]
 }
 
-// ----- Caffeinate (WS 12) -------------------------------------------------------------------
+// ----- Caffeinate ---------------------------------------------------------------------------
 
 fn render_caffeinate_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     let session_card = settings_card(
@@ -5928,7 +5802,7 @@ mod tests {
     }
 
     #[test]
-    fn raycast_importer_search_and_encrypted_ui_flow() {
+    fn raycast_importer_search_and_json_import() {
         let hits = search_settings("raycast");
         assert!(
             hits.iter()
@@ -5968,50 +5842,22 @@ mod tests {
                 ]
             }
         }"#;
-        let key = launch_core::raycast_crypto::sha256(b"test-pw");
-        let iv = [7u8; 16];
-        let mut encrypted = iv.to_vec();
-        encrypted.extend_from_slice(&launch_core::raycast_crypto::aes256_cbc_encrypt(
-            &key, &iv, json_bytes,
-        ));
-        let cfg_path = h.dir.join("sample.rayconfig");
-        std::fs::write(&cfg_path, &encrypted).expect("write encrypted rayconfig");
-
-        let path_for_start = cfg_path.clone();
-        h.rt.update(move |st, tx| {
-            start_raycast_import_from_path(st, path_for_start, tx);
-        });
+        // A non-JSON file (e.g. an encrypted .rayconfig) is rejected with an error.
+        let bad_path = h.dir.join("sample.rayconfig");
+        std::fs::write(&bad_path, [0xe8u8; 64]).expect("write bad file");
+        h.rt.update(move |st, tx| start_raycast_import_from_path(st, bad_path, tx));
         h.frame();
-        assert!(h.has_key("adv-raycast-password"));
-        assert!(h.has_key("adv-raycast-import"));
-        assert!(h.has_key("adv-raycast-cancel"));
-
-        // Wrong password keeps pending path and reports an error.
-        assert!(h.rt.accessibility_action(
-            "adv-raycast-password",
-            Action::SetValue,
-            Some(ActionData::Value("wrong-pw".into())),
-        ));
-        h.frame();
-        h.click("adv-raycast-import");
-        assert!(h.rt.state.ui.raycast_pending_path.is_some());
         assert!(
             matches!(h.rt.state.ui.raycast_import_status, Some((_, true))),
-            "expected error status on wrong password, got {:?}",
+            "expected error status for non-JSON file, got {:?}",
             h.rt.state.ui.raycast_import_status
         );
 
-        // Correct password clears pending password/path, imports entries, and saves prefs.
-        assert!(h.rt.accessibility_action(
-            "adv-raycast-password",
-            Action::SetValue,
-            Some(ActionData::Value("test-pw".into())),
-        ));
+        let cfg_path = h.dir.join("sample.json");
+        std::fs::write(&cfg_path, json_bytes).expect("write json export");
+        h.rt.update(move |st, tx| start_raycast_import_from_path(st, cfg_path, tx));
         h.frame();
-        h.click("adv-raycast-import");
 
-        assert!(h.rt.state.ui.raycast_pending_path.is_none());
-        assert!(h.rt.state.ui.raycast_password.text.is_empty());
         assert!(
             matches!(
                 &h.rt.state.ui.raycast_import_status,

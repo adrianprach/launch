@@ -1,4 +1,4 @@
-//! Virtual-notch preferences (WS 13), stored under `UserPrefs::notch`.
+//! Virtual-notch preferences, stored under `UserPrefs::notch`.
 
 use serde::{Deserialize, Serialize};
 

@@ -12,7 +12,7 @@ objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "N
 objc2-app-kit = { workspace = true, features = ["NSEvent", "NSGraphics", "NSScreen", "NSTrackingArea", "NSView"] }
 objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGDisplayConfiguration", "libc"] }
 
-# The one exception to the workspace-wide `unsafe_code = "forbid"` (see AGENTS.md): `deny`, so
+# The one exception to the workspace-wide `unsafe_code = "forbid"` (see README): `deny`, so
 # every unsafe item needs its own `#[allow(unsafe_code)]` and a `// SAFETY:` comment.
 [lints.rust]
 unsafe_code = "deny"

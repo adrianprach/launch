@@ -1,4 +1,4 @@
-//! Floating Notes window (WS 11): a Raycast-Notes style sticky note toggled by a global hotkey.
+//! Floating Notes window: a Raycast-Notes style sticky note toggled by a global hotkey.
 //!
 //! State lives in [`NotesState`] (its own `App`, like Settings). The note data is the shared
 //! [`NoteStore`] in `launch-notes`; the launcher (Search Notes) and Settings → Notes reach the

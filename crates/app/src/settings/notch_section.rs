@@ -1,4 +1,4 @@
-//! Settings → Notch (WS 13): the virtual notch's visibility, displays, panel trigger and hotkey,
+//! Settings → Notch: the virtual notch's visibility, displays, panel trigger and hotkey,
 //! and which events it shows.
 
 use launch_core::{

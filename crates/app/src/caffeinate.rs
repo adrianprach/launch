@@ -1,15 +1,8 @@
-//! Safe macOS Caffeinate sleep-assertion engine and UI-independent state link (WS 12, feature B).
+//! Keeps the Mac awake without spawning `caffeinate` or `pmset`.
 //!
-//! This module intentionally contains zero `rune` imports so the Launcher, Settings, Menu-Bar Tray,
-//! and future overlays (such as the WS 13 virtual notch) can share one source of truth without
-//! coupling to any window.
-//!
-//! Safety & process discipline:
-//! - Zero `unsafe` code (`unsafe_code = "forbid"` workspace-wide).
-//! - Zero child processes (no `caffeinate` or `pmset` invocations).
-//! - Zero idle CPU: no worker thread or timer exists when inactive; while active, a single
-//!   on-demand worker thread blocks on a `Condvar` inside macOS's safe
-//!   `NSProcessInfo::performActivityWithOptions_reason_usingBlock`.
+//! No `rune` imports here, so the launcher, Settings, tray and notch all share this state.
+//! Nothing runs while inactive; while active, one worker thread blocks on a `Condvar` inside
+//! `NSProcessInfo::performActivityWithOptions_reason_usingBlock`.
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

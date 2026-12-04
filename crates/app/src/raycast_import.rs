@@ -1,11 +1,11 @@
 //! Merges a parsed [`RaycastImportBundle`] into Launch's stores and preferences, and powers
-//! both the Settings → Advanced UI and the `--import-rayconfig` CLI flow.
+//! both the Settings → Advanced UI and the `--import-raycast` CLI flow.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use launch_core::raycast_import::{
-    RaycastImportBundle, RaycastImportError, decrypt_rayconfig_json, parse_raycast_value,
+    RaycastImportBundle, RaycastImportError, parse_raycast_json, parse_raycast_value,
 };
 use launch_core::{UserPrefs, load_prefs, save_prefs};
 use launch_notes::NoteStore;
@@ -335,16 +335,14 @@ pub fn apply_raycast_bundle(
     report
 }
 
-/// Imports a `.rayconfig` or JSON export directly into a Launch `data_dir` (used by CLI
-/// `--import-rayconfig`).
-pub fn import_rayconfig_into_data_dir(
+/// Imports a Raycast JSON export straight into a Launch `data_dir` (CLI `--import-raycast`).
+pub fn import_raycast_file_into_data_dir(
     file_path: &Path,
-    password: Option<&str>,
     data_dir: &Path,
 ) -> Result<RaycastApplyReport, String> {
     let bytes =
         std::fs::read(file_path).map_err(|e| RaycastImportError::Io(e.to_string()).to_string())?;
-    let val = decrypt_rayconfig_json(&bytes, password).map_err(|e| e.to_string())?;
+    let val = parse_raycast_json(&bytes).map_err(|e| e.to_string())?;
     let bundle = parse_raycast_value(&val);
 
     std::fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
@@ -368,11 +366,10 @@ pub fn import_rayconfig_into_data_dir(
     Ok(report)
 }
 
-/// Imports multiple `.rayconfig` or JSON exports sequentially into `data_dir`, returning the
+/// Imports multiple Raycast JSON exports sequentially into `data_dir`, returning the
 /// aggregated import report.
 pub fn import_raycast_files_into_data_dir(
     paths: &[PathBuf],
-    password: Option<&str>,
     data_dir: &Path,
 ) -> Result<RaycastApplyReport, String> {
     if paths.is_empty() {
@@ -380,7 +377,7 @@ pub fn import_raycast_files_into_data_dir(
     }
     let mut total = RaycastApplyReport::default();
     for path in paths {
-        let report = import_rayconfig_into_data_dir(path, password, data_dir)?;
+        let report = import_raycast_file_into_data_dir(path, data_dir)?;
         total.merge_from(&report);
     }
     Ok(total)
