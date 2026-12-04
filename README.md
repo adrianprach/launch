@@ -4,6 +4,8 @@ A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/
 
 MIT licensed.
 
+> **Heads up:** this is a passion project I build in my spare time. It's free, there's nothing to buy, and it's still rough around the edges. Expect bugs and unpolished corners. Issues and PRs are welcome.
+
 ## What it does
 
 Hit `Option+Space` and start typing.
@@ -21,6 +23,17 @@ Hit `Option+Space` and start typing.
 It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. You can bring over snippets and quicklinks from Raycast's JSON exports.
 
 Everything lives in `~/Library/Application Support/Launch`.
+
+## Install
+
+Grab the latest `.dmg` from [Releases](https://github.com/adrianprach/launch/releases), open it, and drag Launch into Applications.
+
+The app isn't signed or notarized (that needs a paid Apple developer account), so macOS will block it the first time. To open it anyway:
+
+- Try opening it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**, or
+- If macOS says the app is "damaged", run `xattr -dr com.apple.quarantine /Applications/Launch.app` in Terminal.
+
+You only need to do this once. Launch lives in the menu bar; press `Option+Space` to bring it up.
 
 ## Build
 
