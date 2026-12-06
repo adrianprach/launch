@@ -15,6 +15,10 @@ use crate::theme::Palette;
 
 pub(super) const KEYWORDS: &[&str] = &[
     "notch",
+    "volume",
+    "sound",
+    "brightness",
+    "betterdisplay",
     "island",
     "status",
     "caffeinate",
@@ -41,6 +45,7 @@ pub(super) const ROW_LABELS: &[&str] = &[
     "Caffeinate",
     "Copy confirmations",
     "Snippet expansions",
+    "Sound and brightness",
     "Displays without a notch",
 ];
 
@@ -254,6 +259,23 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                     on,
                     p,
                     |st, _| update_notch(st, |n| n.show_snippets = !n.show_snippets),
+                ),
+                on,
+                p,
+            ),
+            setting_row(
+                "Sound and brightness",
+                Some(
+                    "Volume and mute in the panel; display brightness needs BetterDisplay running"
+                        .to_owned(),
+                ),
+                toggle_switch(
+                    "toggle-notch-media",
+                    "Show sound and brightness",
+                    n.show_media,
+                    on,
+                    p,
+                    |st, _| update_notch(st, |n| n.show_media = !n.show_media),
                 ),
                 on,
                 p,

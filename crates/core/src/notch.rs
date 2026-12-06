@@ -68,6 +68,8 @@ pub struct NotchSettings {
     pub show_caffeinate: bool,
     pub show_copies: bool,
     pub show_snippets: bool,
+    /// Volume and (through BetterDisplay) display brightness sliders in the panel.
+    pub show_media: bool,
     pub without_notch: NotchWithoutNotch,
 }
 
@@ -83,6 +85,7 @@ impl Default for NotchSettings {
             show_caffeinate: true,
             show_copies: true,
             show_snippets: false,
+            show_media: true,
             without_notch: NotchWithoutNotch::FloatingPill,
         }
     }
@@ -99,6 +102,7 @@ mod tests {
         assert_eq!(s.position, NotchPosition::Top);
         assert_eq!(s.alignment, NotchAlignment::Center);
         assert!(s.enabled && s.show_caffeinate && s.show_copies && !s.show_snippets);
+        assert!(s.show_media, "sound and brightness are on by default");
         assert_eq!(s.shortcut, DEFAULT_NOTCH_SHORTCUT);
         assert_eq!(s.without_notch, NotchWithoutNotch::FloatingPill);
     }

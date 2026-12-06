@@ -9,6 +9,10 @@
 //! - [`on_screen_parameters_change`] / [`on_active_space_change`]: `NSNotificationCenter`
 //!   observers for `NSApplicationDidChangeScreenParametersNotification` and
 //!   `NSWorkspaceActiveSpaceDidChangeNotification`, delivered on the main queue.
+//! - [`post_distributed_notification`] / [`on_distributed_notification`]: talk to another app
+//!   (BetterDisplay, for display brightness) without launching a process.
+//! - [`output_volume`] / [`set_output_volume`] / [`set_output_muted`]: CoreAudio property calls
+//!   on the default output device.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
@@ -57,7 +61,7 @@ pub fn on_screen_parameters_change(f: impl Fn() + 'static) -> Option<Observer> {
         macos::observe(
             macos::Center::App,
             "NSApplicationDidChangeScreenParametersNotification",
-            Box::new(f),
+            Box::new(move |_| f()),
         )
         .map(|inner| Observer { _inner: inner })
     }
@@ -76,7 +80,7 @@ pub fn on_active_space_change(f: impl Fn() + 'static) -> Option<Observer> {
         macos::observe(
             macos::Center::Workspace,
             "NSWorkspaceActiveSpaceDidChangeNotification",
-            Box::new(f),
+            Box::new(move |_| f()),
         )
         .map(|inner| Observer { _inner: inner })
     }
@@ -114,6 +118,81 @@ pub fn set_shows_in_fullscreen(window_number: u32, shows: bool) -> bool {
     }
 }
 
+/// The default output device's volume (0..=1) and mute state. `None` without an output device
+/// or on other platforms. Safe from any thread (CoreAudio is thread-safe).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutputVolume {
+    pub level: f32,
+    pub muted: bool,
+}
+
+pub fn output_volume() -> Option<OutputVolume> {
+    #[cfg(target_os = "macos")]
+    {
+        let level = macos::audio::volume()?;
+        Some(OutputVolume {
+            level,
+            muted: macos::audio::muted().unwrap_or(false),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Sets the default output device's volume (clamped to 0..=1). Returns whether it took.
+#[allow(unused_variables)]
+pub fn set_output_volume(level: f32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::audio::set_volume(level)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Mutes or unmutes the default output device. Returns whether it took.
+#[allow(unused_variables)]
+pub fn set_output_muted(muted: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::audio::set_muted(muted)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Posts a distributed notification (seen by other apps of this user) with a string `object`,
+/// delivered immediately. How Launch asks BetterDisplay to change brightness.
+#[allow(unused_variables)]
+pub fn post_distributed_notification(name: &str, object: &str) {
+    #[cfg(target_os = "macos")]
+    macos::post_distributed(name, object);
+}
+
+/// Calls `f` on the main thread with the string `object` of every distributed notification
+/// named `name` (BetterDisplay's replies). `None` off the main thread or on other platforms.
+#[allow(unused_variables)]
+pub fn on_distributed_notification(
+    name: &str,
+    f: impl Fn(Option<String>) + 'static,
+) -> Option<Observer> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::observe(macos::Center::Distributed, name, Box::new(f))
+            .map(|inner| Observer { _inner: inner })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +206,7 @@ mod tests {
             assert!(on_active_space_change(|| {}).is_none());
             assert!(screens().is_empty());
             assert!(!set_shows_in_fullscreen(1, false));
+            assert!(on_distributed_notification("launch.test", |_| {}).is_none());
         });
         handle.join().expect("no panic off the main thread");
     }

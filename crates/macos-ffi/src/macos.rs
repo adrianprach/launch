@@ -13,8 +13,8 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSRect, NSString,
+    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNumber, NSObject,
+    NSObjectProtocol, NSOperationQueue, NSRect, NSString,
 };
 
 use crate::geometry::{ScreenInfo, notch_from_areas};
@@ -124,6 +124,8 @@ pub(crate) enum Center {
     App,
     /// `NSWorkspace.sharedWorkspace.notificationCenter` (Space changes).
     Workspace,
+    /// `NSDistributedNotificationCenter.defaultCenter` (messages from other apps).
+    Distributed,
 }
 
 pub(crate) struct ObserverInner {
@@ -145,18 +147,34 @@ impl Drop for ObserverInner {
     }
 }
 
-pub(crate) fn observe(center: Center, name: &str, f: Box<dyn Fn()>) -> Option<ObserverInner> {
+/// Observes `name` on `center`; `f` gets the notification's `object` when it is a string (how
+/// apps pass payloads over distributed notifications).
+pub(crate) fn observe(
+    center: Center,
+    name: &str,
+    f: Box<dyn Fn(Option<String>)>,
+) -> Option<ObserverInner> {
     // Registering from the main thread with the main queue means the block only ever runs on
     // the main thread, so the closure need not be `Send`.
     let _mtm = MainThreadMarker::new()?;
     let center = match center {
         Center::App => NSNotificationCenter::defaultCenter(),
         Center::Workspace => NSWorkspace::sharedWorkspace().notificationCenter(),
+        Center::Distributed => NSDistributedNotificationCenter::defaultCenter().into_super(),
     };
     // The notification-name constants are `extern` statics (reading them is `unsafe`); their
     // values are documented to equal their identifiers, so build the same `NSString`.
     let name = NSString::from_str(name);
-    let block = RcBlock::new(move |_note: NonNull<NSNotification>| f());
+    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
+        // SAFETY: AppKit passes a valid, retained-for-the-call `NSNotification` to the block.
+        #[allow(unsafe_code)]
+        let note = unsafe { note.as_ref() };
+        let object = note
+            .object()
+            .and_then(|o| o.downcast::<NSString>().ok())
+            .map(|s| s.to_string());
+        f(object);
+    });
     let queue = NSOperationQueue::mainQueue();
     // SAFETY: `name` is a valid notification name, `obj` is nil (any sender), and `queue` is
     // the main queue, so the block runs only on the main thread, where it was created; that
@@ -248,4 +266,182 @@ pub(crate) fn set_shows_in_fullscreen(window_number: u32, shows: bool) -> bool {
     behaviour.set(NSWindowCollectionBehavior::FullScreenAuxiliary, shows);
     window.setCollectionBehavior(behaviour);
     true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Distributed notifications (talking to other apps, e.g. BetterDisplay)
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) fn post_distributed(name: &str, object: &str) {
+    let center = NSDistributedNotificationCenter::defaultCenter();
+    let name = NSString::from_str(name);
+    let object = NSString::from_str(object);
+    // SAFETY: `name` and `object` are valid `NSString`s; `userInfo` is nil, so there is no
+    // dictionary whose generic types could be wrong.
+    #[allow(unsafe_code)]
+    unsafe {
+        center.postNotificationName_object_userInfo_deliverImmediately(
+            &name,
+            Some(&object),
+            None,
+            true,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CoreAudio: default output device volume and mute
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) mod audio {
+    use std::ffi::c_void;
+    use std::ptr::{self, NonNull};
+
+    use objc2_core_audio::{
+        AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
+        AudioObjectSetPropertyData, kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar,
+        kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    };
+
+    /// `kAudioHardwareServiceDeviceProperty_VirtualMainVolume` (AudioToolbox): the volume the
+    /// menu bar and the volume keys use, across all channels.
+    const VIRTUAL_MAIN_VOLUME: u32 = u32::from_be_bytes(*b"vmvc");
+
+    fn address(selector: u32, scope: u32, element: u32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress {
+            mSelector: selector,
+            mScope: scope,
+            mElement: element,
+        }
+    }
+
+    fn get<T: Copy + Default>(
+        object: AudioObjectID,
+        mut addr: AudioObjectPropertyAddress,
+    ) -> Option<T> {
+        let mut value = T::default();
+        let mut size = std::mem::size_of::<T>() as u32;
+        // SAFETY: `addr` and `size` are live locals; `value` is a `T`-sized buffer and `size`
+        // says so; there is no qualifier (size 0, null). CoreAudio writes at most `size` bytes.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                NonNull::from(&mut addr),
+                0,
+                ptr::null(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut value).cast::<c_void>(),
+            )
+        };
+        (status == 0 && size as usize == std::mem::size_of::<T>()).then_some(value)
+    }
+
+    fn set<T: Copy>(object: AudioObjectID, mut addr: AudioObjectPropertyAddress, value: T) -> bool {
+        let mut value = value;
+        // SAFETY: `addr` is a live local; `value` is a `T`-sized buffer and the size passed
+        // matches it; there is no qualifier. CoreAudio only reads the buffer.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                object,
+                NonNull::from(&mut addr),
+                0,
+                ptr::null(),
+                std::mem::size_of::<T>() as u32,
+                NonNull::from(&mut value).cast::<c_void>(),
+            )
+        };
+        status == 0
+    }
+
+    fn default_output() -> Option<AudioObjectID> {
+        let device: AudioObjectID = get(
+            kAudioObjectSystemObject as AudioObjectID,
+            address(
+                kAudioHardwarePropertyDefaultOutputDevice,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain,
+            ),
+        )?;
+        (device != 0).then_some(device)
+    }
+
+    fn out(selector: u32, element: u32) -> AudioObjectPropertyAddress {
+        address(selector, kAudioObjectPropertyScopeOutput, element)
+    }
+
+    /// Volume 0..=1: the virtual main volume, else the main element, else the left/right
+    /// channels averaged (devices differ in which they expose).
+    pub(crate) fn volume() -> Option<f32> {
+        let device = default_output()?;
+        if let Some(v) = get::<f32>(
+            device,
+            out(VIRTUAL_MAIN_VOLUME, kAudioObjectPropertyElementMain),
+        ) {
+            return Some(v);
+        }
+        if let Some(v) = get::<f32>(
+            device,
+            out(
+                kAudioDevicePropertyVolumeScalar,
+                kAudioObjectPropertyElementMain,
+            ),
+        ) {
+            return Some(v);
+        }
+        let channels: Vec<f32> = (1..=2)
+            .filter_map(|ch| get::<f32>(device, out(kAudioDevicePropertyVolumeScalar, ch)))
+            .collect();
+        (!channels.is_empty()).then(|| channels.iter().sum::<f32>() / channels.len() as f32)
+    }
+
+    pub(crate) fn set_volume(level: f32) -> bool {
+        let Some(device) = default_output() else {
+            return false;
+        };
+        let level = level.clamp(0.0, 1.0);
+        if set(
+            device,
+            out(VIRTUAL_MAIN_VOLUME, kAudioObjectPropertyElementMain),
+            level,
+        ) {
+            return true;
+        }
+        if set(
+            device,
+            out(
+                kAudioDevicePropertyVolumeScalar,
+                kAudioObjectPropertyElementMain,
+            ),
+            level,
+        ) {
+            return true;
+        }
+        let mut any = false;
+        for ch in 1..=2 {
+            any |= set(device, out(kAudioDevicePropertyVolumeScalar, ch), level);
+        }
+        any
+    }
+
+    pub(crate) fn muted() -> Option<bool> {
+        let device = default_output()?;
+        get::<u32>(
+            device,
+            out(kAudioDevicePropertyMute, kAudioObjectPropertyElementMain),
+        )
+        .map(|m| m != 0)
+    }
+
+    pub(crate) fn set_muted(muted: bool) -> bool {
+        default_output().is_some_and(|device| {
+            set(
+                device,
+                out(kAudioDevicePropertyMute, kAudioObjectPropertyElementMain),
+                u32::from(muted),
+            )
+        })
+    }
 }

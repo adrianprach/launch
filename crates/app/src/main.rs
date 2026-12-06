@@ -1,4 +1,5 @@
 mod answer_card;
+mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
@@ -2816,6 +2817,11 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
         launcher.update(move |s, tx| {
             let now = s.current_now_secs();
             match cmd {
+                // Sound and brightness are handled in notch_host before reaching here.
+                notch::NotchCommand::RefreshMedia { .. }
+                | notch::NotchCommand::SetVolume(_)
+                | notch::NotchCommand::SetMuted(_)
+                | notch::NotchCommand::SetBrightness { .. } => {}
                 notch::NotchCommand::ToggleCaffeinate => {
                     s.caffeine.toggle(
                         s.prefs.caffeinate_default_duration,

@@ -34,11 +34,14 @@ pub enum Glyph {
     Trash,       // Empty Trash
     XCircle,     // Quit All Apps
     EyeOff,      // Hide All Apps
+    Speaker,     // Notch volume
+    SpeakerOff,  // Notch volume, muted
+    Sun,         // Notch brightness
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 29] = [
+    const ALL: [Glyph; 32] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -68,6 +71,9 @@ impl Glyph {
         Glyph::Trash,
         Glyph::XCircle,
         Glyph::EyeOff,
+        Glyph::Speaker,
+        Glyph::SpeakerOff,
+        Glyph::Sun,
     ];
 }
 
@@ -268,6 +274,30 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              M 19.5 4.5 L 13.5 10.5 \
              M 10 19.5 H 4.5 V 14 \
              M 4.5 19.5 L 10.5 13.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Speaker => shape.stroke_svg(
+            "M 4 9.5 H 7.5 L 12 5.5 V 18.5 L 7.5 14.5 H 4 Z \
+             M 15.5 9 C 16.6 10.6 16.6 13.4 15.5 15 \
+             M 18.2 6.6 C 20.6 9.8 20.6 14.2 18.2 17.4",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::SpeakerOff => shape.stroke_svg(
+            "M 4 9.5 H 7.5 L 12 5.5 V 18.5 L 7.5 14.5 H 4 Z \
+             M 15.5 9.5 L 20.5 14.5 \
+             M 20.5 9.5 L 15.5 14.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Sun => shape.stroke_svg(
+            "M 15.5 12 A 3.5 3.5 0 1 0 8.5 12 A 3.5 3.5 0 1 0 15.5 12 Z \
+             M 12 3 V 5 M 12 19 V 21 M 3 12 H 5 M 19 12 H 21 \
+             M 5.6 5.6 L 7 7 M 17 17 L 18.4 18.4 M 18.4 5.6 L 17 7 M 7 17 L 5.6 18.4",
             stroke_w,
             LineCap::Round,
             color,

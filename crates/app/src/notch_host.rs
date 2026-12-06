@@ -13,7 +13,8 @@ use rune::{
 };
 
 use crate::notch::{
-    Anchor, CafSnapshot, CommandSink, NotchState, SlotPlacement, Toast, ToastKind, notch_view,
+    Anchor, CafSnapshot, CommandSink, NotchCommand, NotchState, SlotPlacement, Toast, ToastKind,
+    notch_view,
 };
 
 /// Overlays made at startup. Rune can't add overlays later, so displays plugged in afterwards
@@ -171,6 +172,51 @@ impl NotchLink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Reads the output volume and pushes it to every slot.
+    fn refresh_volume(&self) {
+        let volume = launch_macos_ffi::output_volume();
+        self.broadcast(move |s, _| {
+            s.set_volume_state(volume.map(|v| v.level), volume.is_some_and(|v| v.muted));
+        });
+    }
+
+    /// A brightness reply from BetterDisplay, for whichever slot shows that display.
+    fn apply_brightness_reply(&self, object: &str) {
+        if let Some((display_id, level)) = crate::betterdisplay::parse_get_reply(object) {
+            self.broadcast(move |s, _| s.set_brightness_reply(display_id, level));
+        }
+    }
+
+    /// Sound and brightness commands are handled here (they need neither the launcher nor its
+    /// state); everything else goes to `rest`.
+    fn media_sink(&self, rest: CommandSink) -> CommandSink {
+        let link = self.clone();
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Arc::new(move |cmd| match cmd {
+            NotchCommand::RefreshMedia { display_id } => {
+                link.refresh_volume();
+                let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                launch_macos_ffi::post_distributed_notification(
+                    crate::betterdisplay::REQUEST,
+                    &crate::betterdisplay::get_request(display_id, n),
+                );
+            }
+            NotchCommand::SetVolume(level) => {
+                launch_macos_ffi::set_output_volume(level);
+            }
+            NotchCommand::SetMuted(muted) => {
+                launch_macos_ffi::set_output_muted(muted);
+            }
+            NotchCommand::SetBrightness { display_id, level } => {
+                launch_macos_ffi::post_distributed_notification(
+                    crate::betterdisplay::REQUEST,
+                    &crate::betterdisplay::set_request(display_id, level),
+                );
+            }
+            other => rest(other),
+        })
     }
 
     fn broadcast(&self, f: impl Fn(&mut NotchState, &mut Tx) + Send + Sync + 'static) {
@@ -351,6 +397,7 @@ pub fn install<S: 'static>(
     commands: CommandSink,
 ) {
     let palette = crate::theme::bundled_palette(prefs.theme.as_str(), prefs.accent_slot);
+    let commands = link.media_sink(commands);
     let mut handles = Vec::with_capacity(SLOTS);
     for slot in 0..SLOTS {
         let cell: Rc<RefCell<Option<OverlayHandle<NotchState>>>> = Rc::new(RefCell::new(None));
@@ -413,6 +460,15 @@ pub fn install<S: 'static>(
         o.extend(launch_macos_ffi::on_active_space_change(move || {
             on_space.refresh_displays();
         }));
+        let on_reply = link.clone();
+        o.extend(launch_macos_ffi::on_distributed_notification(
+            crate::betterdisplay::RESPONSE,
+            move |object| {
+                if let Some(object) = object {
+                    on_reply.apply_brightness_reply(&object);
+                }
+            },
+        ));
     });
     link.refresh_displays();
 }
