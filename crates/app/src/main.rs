@@ -12,6 +12,7 @@ mod raycast_import;
 mod settings;
 mod shortcut_ui;
 mod snippets_view;
+mod system_cmd;
 mod theme;
 mod tray_glyph;
 mod updates;
@@ -33,8 +34,9 @@ use launch_clipboard::{
 };
 use launch_core::{
     Action, AnswerCard, AnswerKind, ClipboardOpGuard, ClipboardPrimaryAction, DataDir, IconRef,
-    ItemId, ItemKind, NavStyle, RecentsStore, SearchItem, ThemeRef, UserPrefs, WindowMode,
-    WindowPosition, default_app_search_paths, load_prefs, load_recents, save_prefs, save_recents,
+    ItemId, ItemKind, NavStyle, RecentsStore, SearchItem, SystemCommand, ThemeRef, UserPrefs,
+    WindowMode, WindowPosition, default_app_search_paths, load_prefs, load_recents, save_prefs,
+    save_recents,
 };
 use launch_quicklinks::{OpenTarget, QuicklinkStore, resolve_target};
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
@@ -178,6 +180,62 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Download,
         tile_idx: 1,
     },
+    BuiltinCommandMeta {
+        id: "system:log-out",
+        title: "Log Out",
+        subtitle: "Log out of the current macOS account",
+        glyph: icons::Glyph::LogOut,
+        tile_idx: 3,
+    },
+    BuiltinCommandMeta {
+        id: "system:restart",
+        title: "Restart",
+        subtitle: "Restart this Mac",
+        glyph: icons::Glyph::Restart,
+        tile_idx: 3,
+    },
+    BuiltinCommandMeta {
+        id: "system:shut-down",
+        title: "Shut Down",
+        subtitle: "Shut down this Mac",
+        glyph: icons::Glyph::Power,
+        tile_idx: 0,
+    },
+    BuiltinCommandMeta {
+        id: "system:sleep",
+        title: "Sleep",
+        subtitle: "Put this Mac to sleep",
+        glyph: icons::Glyph::Moon,
+        tile_idx: 4,
+    },
+    BuiltinCommandMeta {
+        id: "system:screen-saver",
+        title: "Start Screen Saver",
+        subtitle: "Start the macOS screen saver",
+        glyph: icons::Glyph::Monitor,
+        tile_idx: 1,
+    },
+    BuiltinCommandMeta {
+        id: "system:empty-trash",
+        title: "Empty Trash",
+        subtitle: "Empty the macOS Trash",
+        glyph: icons::Glyph::Trash,
+        tile_idx: 0,
+    },
+    BuiltinCommandMeta {
+        id: "system:quit-all-apps",
+        title: "Quit All Apps",
+        subtitle: "Quit all open applications",
+        glyph: icons::Glyph::XCircle,
+        tile_idx: 0,
+    },
+    BuiltinCommandMeta {
+        id: "system:hide-all-apps",
+        title: "Hide All Apps",
+        subtitle: "Hide all open windows to show the desktop",
+        glyph: icons::Glyph::EyeOff,
+        tile_idx: 2,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -196,6 +254,7 @@ pub(crate) struct ActionPanelState {
     pub(crate) open: bool,
     pub(crate) query: TextEdit,
     pub(crate) picked: usize,
+    pub(crate) anchor: Option<[f32; 2]>,
 }
 
 impl ActionPanelState {
@@ -204,6 +263,7 @@ impl ActionPanelState {
         self.query.clear();
         self.query.focused = false;
         self.picked = 0;
+        self.anchor = None;
     }
 }
 
@@ -502,6 +562,94 @@ fn builtin_command_items(
                 Action::ImportFromRaycast,
                 "I",
             ),
+            "system:log-out" => (
+                vec![
+                    "log out".to_owned(),
+                    "logout".to_owned(),
+                    "sign out".to_owned(),
+                    "system".to_owned(),
+                    "session".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::LogOut),
+                "L",
+            ),
+            "system:restart" => (
+                vec![
+                    "restart".to_owned(),
+                    "reboot".to_owned(),
+                    "system".to_owned(),
+                    "power".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::Restart),
+                "R",
+            ),
+            "system:shut-down" => (
+                vec![
+                    "shut down".to_owned(),
+                    "shutdown".to_owned(),
+                    "power off".to_owned(),
+                    "turn off".to_owned(),
+                    "halt".to_owned(),
+                    "system".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::ShutDown),
+                "P",
+            ),
+            "system:sleep" => (
+                vec![
+                    "sleep".to_owned(),
+                    "suspend".to_owned(),
+                    "standby".to_owned(),
+                    "system".to_owned(),
+                    "power".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::Sleep),
+                "Z",
+            ),
+            "system:screen-saver" => (
+                vec![
+                    "screen saver".to_owned(),
+                    "screensaver".to_owned(),
+                    "saver".to_owned(),
+                    "system".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::ScreenSaver),
+                "S",
+            ),
+            "system:empty-trash" => (
+                vec![
+                    "empty trash".to_owned(),
+                    "trash".to_owned(),
+                    "bin".to_owned(),
+                    "clean".to_owned(),
+                    "system".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::EmptyTrash),
+                "T",
+            ),
+            "system:quit-all-apps" => (
+                vec![
+                    "quit all".to_owned(),
+                    "quit all apps".to_owned(),
+                    "close all".to_owned(),
+                    "close apps".to_owned(),
+                    "system".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::QuitAllApps),
+                "Q",
+            ),
+            "system:hide-all-apps" => (
+                vec![
+                    "hide all".to_owned(),
+                    "hide all apps".to_owned(),
+                    "show desktop".to_owned(),
+                    "desktop".to_owned(),
+                    "minimize".to_owned(),
+                    "system".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::HideAllApps),
+                "H",
+            ),
             _ => continue,
         };
         let subtitle = match (meta.id, caff_status.as_deref()) {
@@ -511,9 +659,14 @@ fn builtin_command_items(
             ("builtin:decaffeinate", Some(label)) => format!("Stop ({label})"),
             _ => meta.subtitle.to_owned(),
         };
+        let kind = if matches!(action, Action::SystemCommand(_)) {
+            ItemKind::SystemCommand
+        } else {
+            ItemKind::Builtin
+        };
         items.push(SearchItem {
             id: ItemId(meta.id.to_owned()),
-            kind: ItemKind::Builtin,
+            kind,
             title: meta.title.to_owned(),
             subtitle,
             icon: IconRef::Symbol(symbol),
@@ -897,6 +1050,10 @@ impl Launcher {
             self.close_action_panel(Some(tx));
             return;
         }
+        self.open_action_panel_at(None, tx);
+    }
+
+    pub(crate) fn open_action_panel_at(&mut self, anchor: Option<[f32; 2]>, tx: &mut Tx) {
         if matches!(self.mode, LauncherMode::Snippets)
             && !matches!(self.snippet_subview, SnippetSubview::Browse)
         {
@@ -909,11 +1066,72 @@ impl Launcher {
         self.snippet_filter_open = false;
         self.clear_all_field_focus();
         self.action_panel.open = true;
+        self.action_panel.anchor = anchor;
         self.action_panel.query.clear();
         self.action_panel.query.focused = true;
         self.action_panel.picked = 0;
         self.sync_window_size(tx);
         tx.focus_when_shown("action-panel-query", false);
+    }
+
+    pub(crate) fn select_root_item_by_id(&mut self, id: &str) -> bool {
+        if let Some(pos) =
+            (0..self.list_len()).position(|j| self.list_item(j).is_some_and(|it| it.id.0 == id))
+        {
+            self.picked = pos + self.answer_slots();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn select_clipboard_by_id(&mut self, id: &str) -> bool {
+        let target_pos = {
+            let store = self
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.clipboard_filtered
+                .iter()
+                .position(|&idx| store.items()[idx].id == id)
+        };
+        if let Some(pos) = target_pos {
+            self.clipboard_picked = pos;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn select_snippet_by_id(&mut self, id: &str) -> bool {
+        let target_pos = {
+            let store = self.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
+            self.snippet_filtered
+                .iter()
+                .position(|&idx| store.items()[idx].id == id)
+        };
+        if let Some(pos) = target_pos {
+            self.snippet_picked = pos;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn select_note_by_id(&mut self, id: &str) -> bool {
+        let target_pos = {
+            let store = self.notes.lock();
+            self.notes_search
+                .filtered
+                .iter()
+                .position(|&idx| store.notes().get(idx).is_some_and(|n| n.id == id))
+        };
+        if let Some(pos) = target_pos {
+            self.notes_search.picked = pos;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn close_action_panel(&mut self, tx: Option<&mut Tx>) {
@@ -1121,6 +1339,30 @@ impl Launcher {
             }
             "builtin:decaffeinate" => {
                 self.stop_caffeinate(tx);
+            }
+            "system:log-out" => {
+                let _ = system_cmd::run(SystemCommand::LogOut, false);
+            }
+            "system:restart" => {
+                let _ = system_cmd::run(SystemCommand::Restart, false);
+            }
+            "system:shut-down" => {
+                let _ = system_cmd::run(SystemCommand::ShutDown, false);
+            }
+            "system:sleep" => {
+                let _ = system_cmd::run(SystemCommand::Sleep, false);
+            }
+            "system:screen-saver" => {
+                let _ = system_cmd::run(SystemCommand::ScreenSaver, false);
+            }
+            "system:empty-trash" => {
+                let _ = system_cmd::run(SystemCommand::EmptyTrash, false);
+            }
+            "system:quit-all-apps" => {
+                let _ = system_cmd::run(SystemCommand::QuitAllApps, false);
+            }
+            "system:hide-all-apps" => {
+                let _ = system_cmd::run(SystemCommand::HideAllApps, false);
             }
             _ => {}
         }
@@ -2751,6 +2993,12 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             }
             s.stop_caffeinate(tx);
         }
+        Some(Action::SystemCommand(cmd)) => {
+            let cmd = *cmd;
+            let immediate = alt && cmd.supports_immediate();
+            reset_and_close(s, tx);
+            let _ = system_cmd::run(cmd, immediate);
+        }
         _ => {
             reset_and_close(s, tx);
         }
@@ -3279,6 +3527,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::CaffeinateMenu) => "Choose Duration",
         Some(Action::CaffeinateFor(_)) | Some(Action::CaffeinateUntil(_)) => "Keep Awake",
         Some(Action::Decaffeinate) => "Decaffeinate",
+        Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
 }
@@ -3451,6 +3700,34 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                                 destructive: true,
                             });
                         }
+                    }
+                    Some(Action::SystemCommand(cmd)) => {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootExecutePicked { alt: false },
+                            group: 0,
+                            label: cmd.primary_label().to_owned(),
+                            keycaps: &["↵"],
+                            destructive: matches!(
+                                cmd,
+                                SystemCommand::EmptyTrash | SystemCommand::QuitAllApps
+                            ),
+                        });
+                        if let Some(imm_label) = cmd.immediate_label() {
+                            actions.push(PanelActionItem {
+                                id: PanelActionId::RootExecutePicked { alt: true },
+                                group: 0,
+                                label: imm_label.to_owned(),
+                                keycaps: &["⇧", "↵"],
+                                destructive: true,
+                            });
+                        }
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::OpenSettings,
+                            group: 1,
+                            label: "Open Settings".to_owned(),
+                            keycaps: &["⌘", ","],
+                            destructive: false,
+                        });
                     }
                     _ => {
                         actions.push(PanelActionItem {
@@ -3958,14 +4235,46 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
         .child(search_input);
 
     let bottom_pin = (40.0 * scale).round() + 6.0;
+    let mut overlay = col()
+        .key("action-panel")
+        .role("dialog")
+        .label("Actions")
+        .w(300.0)
+        .max_h(320.0);
+    if let Some([ax, ay]) = s.action_panel.anchor {
+        let (_, all_actions) = build_panel_actions(s);
+        let row_h = (32.0 * scale).round();
+        let dividers = all_actions
+            .windows(2)
+            .filter(|w| w[0].group != w[1].group)
+            .count();
+        let content_h = if all_actions.is_empty() {
+            12.0 + (40.0 * scale).round()
+        } else {
+            let items = all_actions.len();
+            let slots = items + dividers;
+            12.0 + items as f32 * row_h
+                + dividers as f32 * 9.0
+                + slots.saturating_sub(1) as f32 * 2.0
+        };
+        let scroll_h = content_h.min(232.0);
+        let header_h = 20.0 + (16.0 * scale).round();
+        let search_h = (36.0 * scale).round();
+        let est_h = (header_h + 2.0 + scroll_h + search_h).min(320.0);
+        let max_x = (LAUNCHER_WIDTH - 300.0 - 8.0).max(8.0);
+        let max_y = (s.target_launcher_height().max(LAUNCHER_HEIGHT) - 8.0 - est_h).max(8.0);
+        overlay = overlay.pin(
+            Some(ax.clamp(8.0, max_x)),
+            Some(ay.clamp(8.0, max_y)),
+            None,
+            None,
+        );
+    } else {
+        overlay = overlay.pin(None, None, Some(10.0), Some(bottom_pin));
+    }
+
     Some(
-        col()
-            .key("action-panel")
-            .role("dialog")
-            .label("Actions")
-            .w(300.0)
-            .max_h(320.0)
-            .pin(None, None, Some(10.0), Some(bottom_pin))
+        overlay
             .paint_order(100)
             .radius(10.0)
             .fill(p.surface)
@@ -4027,6 +4336,7 @@ fn row_accessory(item: &SearchItem) -> &'static str {
     match item.kind {
         ItemKind::App => "Application",
         ItemKind::Builtin => "Command",
+        ItemKind::SystemCommand => "System",
         ItemKind::Snippet => "Snippet",
         ItemKind::QuickLink => "Quicklink",
         ItemKind::WebSearch => "Web Search",
@@ -4182,7 +4492,11 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return copy_answer(s, tx, true);
         }
         if s.picked_app_item()
-            .is_some_and(|it| matches!(it.actions.first(), Some(Action::RunSnippet(_))))
+            .is_some_and(|it| match it.actions.first() {
+                Some(Action::RunSnippet(_)) => true,
+                Some(Action::SystemCommand(cmd)) => cmd.supports_immediate(),
+                _ => false,
+            })
         {
             execute_picked(s, tx, true);
             return true;
@@ -4451,7 +4765,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                 let Some(item) = s.list_item(i) else {
                                     return el();
                                 };
-                                let item_id = item.id.0.clone();
+                                let press_id = item.id.0.clone();
+                                let double_id = item.id.0.clone();
+                                let secondary_id = item.id.0.clone();
                                 let on = (i + answer_slot) == s.picked;
                                 let icon = s.icon_for(item);
                                 let is_active_theme = matches!(
@@ -4478,13 +4794,19 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                     .radius(8.0)
                                     .center_y()
                                     .fill(if on { p.hover } else { Color::TRANSPARENT })
-                                    .hover(p.hover)
-                                    .on_press_tx(move |s: &mut Launcher, tx| {
-                                        if let Some(pos) = (0..s.list_len()).position(|j| {
-                                            s.list_item(j).is_some_and(|it| it.id.0 == item_id)
-                                        }) {
-                                            s.picked = pos + s.answer_slots();
+                                    .hover(p.row_hover(on))
+                                    .preserve_focus_on_press(true)
+                                    .on_press_tx(move |s: &mut Launcher, _| {
+                                        s.select_root_item_by_id(&press_id);
+                                    })
+                                    .on_double_press_tx(move |s: &mut Launcher, tx| {
+                                        if s.select_root_item_by_id(&double_id) {
                                             execute_picked(s, tx, false);
+                                        }
+                                    })
+                                    .on_secondary_press(move |s: &mut Launcher, press, tx| {
+                                        if s.select_root_item_by_id(&secondary_id) {
+                                            s.open_action_panel_at(Some([press.x, press.y]), tx);
                                         }
                                     })
                                     .child(item_icon(s, icon, item, item_idx, scale, &p))
@@ -4542,8 +4864,16 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             s.picked == 0,
             scale,
             &p,
+            |s: &mut Launcher, _| {
+                s.picked = 0;
+            },
             |s: &mut Launcher, tx| {
+                s.picked = 0;
                 copy_answer(s, tx, false);
+            },
+            |s: &mut Launcher, press, tx| {
+                s.picked = 0;
+                s.open_action_panel_at(Some([press.x, press.y]), tx);
             },
         ));
     }
@@ -4554,8 +4884,10 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             && s.caff_top.is_none()
             && s.web_top.is_empty()
             && s.filtered.iter().all(|&idx| {
-                matches!(s.items[idx].kind, ItemKind::Builtin)
-                    || matches!(s.items[idx].actions.first(), Some(Action::SetTheme(_)))
+                matches!(
+                    s.items[idx].kind,
+                    ItemKind::Builtin | ItemKind::SystemCommand
+                ) || matches!(s.items[idx].actions.first(), Some(Action::SetTheme(_)))
             })
         {
             "Commands"
@@ -7405,5 +7737,584 @@ mod tests {
             }
             other => panic!("expected File(.txt), got {other:?}"),
         }
+    }
+
+    fn pointer_click(rt: &mut Runtime<Launcher>, x: f32, y: f32) {
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    }
+
+    fn pointer_double_click(rt: &mut Runtime<Launcher>, x: f32, y: f32) {
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    }
+
+    fn pointer_right_click(rt: &mut Runtime<Launcher>, x: f32, y: f32) {
+        rt.secondary_down(x, y);
+        rt.frame(0.016);
+        rt.secondary_up(x, y);
+        rt.frame(0.016);
+    }
+
+    fn assert_action_panel_in_bounds(rt: &Runtime<Launcher>) -> [f32; 4] {
+        let (rect, _) = rt
+            .presented("action-panel")
+            .expect("expected action-panel to be presented");
+        assert!(rect[0] >= 7.5, "action-panel left out of bounds: {rect:?}");
+        assert!(rect[1] >= 7.5, "action-panel top out of bounds: {rect:?}");
+        assert!(
+            rect[0] + rect[2] <= LAUNCHER_WIDTH - 7.5,
+            "action-panel right out of bounds: {rect:?}"
+        );
+        assert!(
+            rect[1] + rect[3] <= LAUNCHER_HEIGHT - 7.5,
+            "action-panel bottom out of bounds: {rect:?}"
+        );
+        rect
+    }
+
+    #[test]
+    fn clipboard_mouse_select_preview_right_click_and_double_click() {
+        let dir = LocalTempDir::new("clip-mouse");
+        let img_dir = dir.0.join("images");
+        let store = ClipboardStore::in_memory(
+            launch_clipboard::sample_items(Some(&img_dir)),
+            Some(img_dir),
+            ClipboardConfig::default(),
+        );
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.data_dir = dir.0.clone();
+        state.icon_cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.use_clipboard(&board);
+        rt.update(|s, tx| {
+            *s.clipboard_store.lock().unwrap() = store;
+            s.clipboard_revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            s.enter_clipboard_mode(Some(tx));
+        });
+        rt.frame(0.016);
+
+        // Single-clicking row 2 (image entry "clip-003") selects it without copying or closing.
+        let (ix, iy) = rt.find("clip-003").expect("clip-003 row");
+        pointer_click(&mut rt, ix, iy);
+        assert_eq!(
+            rt.state.selected_clipboard_item().map(|i| i.id),
+            Some("clip-003".to_owned())
+        );
+        assert!(board.text().is_none(), "single click must not copy");
+        assert_eq!(rt.shell_request, None, "single click must not close");
+        assert_eq!(rt.presented_focus_key(), Some("clip-query"));
+        assert!(
+            rt.presented("clip-image-preview").is_some(),
+            "image preview must appear on single click"
+        );
+
+        // Double-clicking the image preview toggles Quick Look without copying or closing.
+        let (px, py) = rt.find("clip-image-preview").expect("clip-image-preview");
+        pointer_double_click(&mut rt, px, py);
+        assert!(
+            rt.state.clip_zoom,
+            "double-click image must open Quick Look"
+        );
+        assert!(board.text().is_none());
+        assert_eq!(rt.shell_request, None);
+
+        // Double-clicking the zoomed image exits Quick Look back to split view.
+        let (zx, zy) = rt.find("clip-zoom-image").expect("clip-zoom-image");
+        pointer_double_click(&mut rt, zx, zy);
+        assert!(
+            !rt.state.clip_zoom,
+            "double-click zoom image must close Quick Look"
+        );
+
+        // Right-clicking row "clip-001" selects it and opens Action Panel anchored near cursor.
+        let (c1x, c1y) = rt.find("clip-001").expect("clip-001 row");
+        pointer_right_click(&mut rt, c1x, c1y);
+        assert_eq!(
+            rt.state.selected_clipboard_item().map(|i| i.id),
+            Some("clip-001".to_owned())
+        );
+        assert!(rt.state.is_action_panel_open());
+        let rect = assert_action_panel_in_bounds(&rt);
+        assert!(
+            (rect[0] - c1x).abs() < 2.0 && (rect[1] - c1y).abs() < 2.0,
+            "expected panel anchored near ({c1x}, {c1y}), got {rect:?}"
+        );
+
+        // Escape closes Action Panel and restores focus to clip-query.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(!rt.state.is_action_panel_open());
+        assert_eq!(rt.presented_focus_key(), Some("clip-query"));
+
+        // Right-clicking near bottom-right of clip-preview clamps the Action Panel inside bounds.
+        let (prev_rect, _) = rt.presented("clip-preview").expect("clip-preview");
+        let corner_x = prev_rect[0] + prev_rect[2] - 20.0;
+        let corner_y = prev_rect[1] + prev_rect[3] - 20.0;
+        pointer_right_click(&mut rt, corner_x, corner_y);
+        assert!(rt.state.is_action_panel_open());
+        let clamped_rect = assert_action_panel_in_bounds(&rt);
+        assert!(clamped_rect[0] < corner_x);
+        assert!(clamped_rect[1] < corner_y);
+
+        // Close Action Panel, advance past double-click window, then double-click "clip-001" to trigger.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0);
+        let (c1x, c1y) = rt.find("clip-001").expect("clip-001 row");
+        pointer_double_click(&mut rt, c1x, c1y);
+        assert!(
+            board
+                .text()
+                .is_some_and(|txt| txt.contains("ClipboardOpGuard")),
+            "expected double-click on clip-001 to copy its text"
+        );
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn root_and_answer_card_mouse_interactions() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.use_clipboard(&board);
+        rt.frame(0.016);
+
+        // Single-clicking Terminal selects it without launching or blurring query.
+        let _ = rt.take_path_requests();
+        let (tx, ty) = rt.find("sample:Terminal").expect("Terminal row");
+        pointer_click(&mut rt, tx, ty);
+        assert_eq!(
+            rt.state.picked_app_item().map(|i| i.id.0.as_str()),
+            Some("sample:Terminal")
+        );
+        assert!(rt.take_path_requests().is_empty());
+        assert_eq!(rt.shell_request, None);
+        assert_eq!(rt.presented_focus_key(), Some("query"));
+
+        // Right-clicking Safari (row 0) selects it and opens Action Panel right at the click point.
+        let (sx, sy) = rt.find("sample:Safari").expect("Safari row");
+        pointer_right_click(&mut rt, sx, sy);
+        assert_eq!(
+            rt.state.picked_app_item().map(|i| i.id.0.as_str()),
+            Some("sample:Safari")
+        );
+        assert!(rt.state.is_action_panel_open());
+        let rect = assert_action_panel_in_bounds(&rt);
+        assert!(
+            (rect[0] - sx).abs() < 2.0 && (rect[1] - sy).abs() < 2.0,
+            "expected panel anchored near ({sx}, {sy}), got {rect:?}"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(!rt.state.is_action_panel_open());
+
+        // Right-clicking Notes (lower row) selects Notes and clamps Action Panel inside window bounds.
+        let (nx, ny) = rt.find("sample:Notes").expect("Notes row");
+        pointer_right_click(&mut rt, nx, ny);
+        assert_eq!(
+            rt.state.picked_app_item().map(|i| i.id.0.as_str()),
+            Some("sample:Notes")
+        );
+        assert!(rt.state.is_action_panel_open());
+        assert_action_panel_in_bounds(&rt);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0);
+        assert!(!rt.state.is_action_panel_open());
+
+        // Double-clicking Safari launches it and closes the window.
+        let (sx, sy) = rt.find("sample:Safari").expect("Safari row");
+        pointer_double_click(&mut rt, sx, sy);
+        let paths = rt.take_path_requests();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path, PathBuf::from("/Applications/Safari.app"));
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+
+        // Answer card: single-click selects without copying, right-click opens panel, double-click copies.
+        rt.shell_request = None;
+        rt.update(|s, _| {
+            s.query = TextEdit::new("2 + 2");
+            s.query.focused = true;
+            s.recompute_filter_sync();
+            s.picked = 1;
+        });
+        rt.frame(1.0);
+        assert!(rt.state.answer.is_some());
+
+        let (ax, ay) = rt.find("answer-card").expect("answer-card");
+        pointer_click(&mut rt, ax, ay);
+        assert_eq!(rt.state.picked, 0);
+        assert!(board.text().is_none());
+        assert_eq!(rt.shell_request, None);
+        assert_eq!(rt.presented_focus_key(), Some("query"));
+
+        pointer_right_click(&mut rt, ax, ay);
+        assert!(rt.state.is_action_panel_open());
+        assert_action_panel_in_bounds(&rt);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0);
+
+        let (ax, ay) = rt.find("answer-card").expect("answer-card");
+        pointer_double_click(&mut rt, ax, ay);
+        assert_eq!(board.text().as_deref().map(String::as_str), Some("4"));
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn subview_rows_and_previews_mouse_interactions() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.use_clipboard(&board);
+
+        // 1. Snippets browse: single-click selects, right-click row/preview opens panel, double-click copies.
+        rt.update(|s, tx| s.enter_snippets_mode(Some(tx)));
+        rt.frame(0.016);
+        let snip1_id = {
+            let store = rt.state.snippet_store.lock().unwrap();
+            let idx = rt.state.snippet_filtered[1];
+            store.items()[idx].id.clone()
+        };
+        let snip0_id = {
+            let store = rt.state.snippet_store.lock().unwrap();
+            let idx = rt.state.snippet_filtered[0];
+            store.items()[idx].id.clone()
+        };
+        let (s1x, s1y) = rt.find(&snip1_id).expect("snippet row 1");
+        pointer_click(&mut rt, s1x, s1y);
+        assert_eq!(rt.state.snippet_picked, 1);
+        assert!(board.text().is_none());
+        assert_eq!(rt.presented_focus_key(), Some("snip-query"));
+
+        let (spx, spy) = rt.find("snip-preview").expect("snip-preview");
+        pointer_right_click(&mut rt, spx, spy);
+        assert!(rt.state.is_action_panel_open());
+        assert_action_panel_in_bounds(&rt);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+
+        // First click selects snippet row 0, second click within double-click window copies it.
+        let (s0x, s0y) = rt.find(&snip0_id).expect("snippet row 0");
+        pointer_double_click(&mut rt, s0x, s0y);
+        assert_eq!(rt.state.snippet_picked, 0);
+        assert!(
+            board.text().is_some(),
+            "expected snippet copy on double-click"
+        );
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+
+        // 2. Quicklinks browse: single-click selects, right-click detail/row opens panel, double-click opens.
+        rt.shell_request = None;
+        rt.update(|s, tx| s.enter_quicklinks_mode(Some(tx)));
+        rt.frame(1.0);
+        let _ = url_open::take_requests();
+        let (qx, qy) = rt.find("ql-row-1").expect("ql-row-1");
+        pointer_click(&mut rt, qx, qy);
+        assert_eq!(rt.state.ql.picked, 1);
+        assert!(url_open::take_requests().is_empty());
+        assert_eq!(rt.presented_focus_key(), Some("ql-query"));
+
+        let (qdx, qdy) = rt.find("ql-detail").expect("ql-detail");
+        pointer_right_click(&mut rt, qdx, qdy);
+        assert!(rt.state.is_action_panel_open());
+        assert_action_panel_in_bounds(&rt);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0);
+
+        let (q0x, q0y) = rt.find("ql-row-0").expect("ql-row-0");
+        pointer_double_click(&mut rt, q0x, q0y);
+        assert_eq!(rt.state.ql.picked, 0);
+        assert!(
+            !url_open::take_requests().is_empty() || rt.state.ql.prompt.is_some(),
+            "expected double-click on ql-row-0 to open or prompt"
+        );
+
+        // 3. Notes search: single-click selects, right-click preview opens panel, double-click opens note.
+        rt.shell_request = None;
+        rt.update(|s, tx| s.enter_notes_mode(Some(tx)));
+        rt.frame(1.0);
+        let (nx, ny) = rt.find("notes-search-row-1").expect("notes-search-row-1");
+        pointer_click(&mut rt, nx, ny);
+        assert_eq!(rt.state.notes_search.picked, 1);
+        assert_eq!(rt.shell_request, None);
+        assert_eq!(rt.presented_focus_key(), Some("notes-query"));
+
+        let (npx, npy) = rt
+            .find("notes-search-preview")
+            .expect("notes-search-preview");
+        pointer_right_click(&mut rt, npx, npy);
+        assert!(rt.state.is_action_panel_open());
+        assert_action_panel_in_bounds(&rt);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0);
+
+        let (n0x, n0y) = rt.find("notes-search-row-0").expect("notes-search-row-0");
+        pointer_double_click(&mut rt, n0x, n0y);
+        assert_eq!(rt.state.notes_search.picked, 0);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+
+        // 4. Caffeinate durations: single-click selects, right-click opens panel, double-click activates.
+        rt.shell_request = None;
+        rt.update(|s, tx| s.enter_caffeinate_mode(Some(tx)));
+        rt.frame(1.0);
+        let (cx, cy) = rt.find("caff-row-1").expect("caff-row-1");
+        pointer_click(&mut rt, cx, cy);
+        assert_eq!(rt.state.caff.picked, 1);
+        assert!(!rt.state.caffeine.state().active);
+        assert_eq!(rt.presented_focus_key(), Some("caff-query"));
+
+        let (c0x, c0y) = rt.find("caff-row-0").expect("caff-row-0");
+        pointer_right_click(&mut rt, c0x, c0y);
+        assert_eq!(rt.state.caff.picked, 0);
+        assert!(rt.state.is_action_panel_open());
+        assert_action_panel_in_bounds(&rt);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0);
+
+        let (c0x, c0y) = rt.find("caff-row-0").expect("caff-row-0");
+        pointer_double_click(&mut rt, c0x, c0y);
+        assert!(rt.state.caffeine.state().active);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn system_commands_search_execute_immediate_and_prefs() {
+        let _ = system_cmd::take_requests();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+
+        for (query, expected) in [
+            ("log out", SystemCommand::LogOut),
+            ("restart", SystemCommand::Restart),
+            ("reboot", SystemCommand::Restart),
+            ("shut down", SystemCommand::ShutDown),
+            ("shutdown", SystemCommand::ShutDown),
+            ("sleep", SystemCommand::Sleep),
+            ("screen saver", SystemCommand::ScreenSaver),
+            ("empty trash", SystemCommand::EmptyTrash),
+            ("quit all", SystemCommand::QuitAllApps),
+            ("hide all", SystemCommand::HideAllApps),
+            ("show desktop", SystemCommand::HideAllApps),
+        ] {
+            rt.update(|s, _| {
+                s.query = TextEdit::new(query);
+                s.recompute_filter_sync();
+            });
+            t += 0.016;
+            rt.frame(t);
+            let top = rt
+                .state
+                .picked_app_item()
+                .unwrap_or_else(|| panic!("expected top match for '{query}'"));
+            assert_eq!(top.kind, ItemKind::SystemCommand, "query '{query}'");
+            assert_eq!(
+                top.actions.first(),
+                Some(&Action::SystemCommand(expected)),
+                "query '{query}'"
+            );
+        }
+
+        // Enter executes non-immediate Restart without recording it in recents.
+        rt.update(|s, _| {
+            s.query = TextEdit::new("restart");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            system_cmd::take_requests(),
+            vec![system_cmd::SystemCommandRequest {
+                command: SystemCommand::Restart,
+                immediate: false,
+            }]
+        );
+        assert!(
+            !rt.state
+                .recents
+                .entries
+                .iter()
+                .any(|e| e.id == "system:restart"),
+            "system commands must not float into empty-query suggestions"
+        );
+
+        // Shift+Enter executes immediate Shut Down.
+        rt.shell_request = None;
+        rt.update(|s, _| {
+            s.query = TextEdit::new("shut down");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            system_cmd::take_requests(),
+            vec![system_cmd::SystemCommandRequest {
+                command: SystemCommand::ShutDown,
+                immediate: true,
+            }]
+        );
+
+        // Action Panel offers "Log Out Immediately" for Log Out.
+        rt.shell_request = None;
+        rt.update(|s, _| {
+            s.query = TextEdit::new("log out");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.is_action_panel_open());
+        rt.update(|s, _| {
+            s.action_panel.query = TextEdit::new("Immediately");
+            s.action_panel.picked = 0;
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            system_cmd::take_requests(),
+            vec![system_cmd::SystemCommandRequest {
+                command: SystemCommand::LogOut,
+                immediate: true,
+            }]
+        );
+
+        // Disabling and aliasing system commands via prefs works cleanly.
+        rt.update(|s, _| {
+            s.prefs.commands.insert(
+                "system:sleep".to_owned(),
+                CommandPref {
+                    enabled: false,
+                    alias: String::new(),
+                    hotkey: String::new(),
+                },
+            );
+            s.refresh_items_from_prefs();
+            s.query = TextEdit::new("sleep");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(
+            !rt.state
+                .filtered
+                .iter()
+                .any(|&idx| rt.state.items[idx].id.0 == "system:sleep"),
+            "disabled system:sleep must not appear in results"
+        );
+
+        rt.update(|s, _| {
+            s.prefs.commands.insert(
+                "system:sleep".to_owned(),
+                CommandPref {
+                    enabled: true,
+                    alias: "zz".to_owned(),
+                    hotkey: String::new(),
+                },
+            );
+            s.refresh_items_from_prefs();
+            s.query = TextEdit::new("zz");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            rt.state.picked_app_item().map(|i| i.id.0.as_str()),
+            Some("system:sleep")
+        );
     }
 }

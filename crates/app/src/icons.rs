@@ -26,11 +26,19 @@ pub enum Glyph {
     Eye,         // Clipboard Preview
     Download,    // Import from Raycast
     Expand,      // Clipboard Quick Look
+    Power,       // Shut Down
+    Restart,     // Restart
+    LogOut,      // Log Out
+    Moon,        // Sleep
+    Monitor,     // Start Screen Saver
+    Trash,       // Empty Trash
+    XCircle,     // Quit All Apps
+    EyeOff,      // Hide All Apps
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 21] = [
+    const ALL: [Glyph; 29] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -52,6 +60,14 @@ impl Glyph {
         Glyph::Eye,
         Glyph::Download,
         Glyph::Expand,
+        Glyph::Power,
+        Glyph::Restart,
+        Glyph::LogOut,
+        Glyph::Moon,
+        Glyph::Monitor,
+        Glyph::Trash,
+        Glyph::XCircle,
+        Glyph::EyeOff,
     ];
 }
 
@@ -261,6 +277,69 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              M 7.8 11.2 L 12 15.4 L 16.2 11.2 \
              M 4.5 16.2 V 18.2 C 4.5 19.2 5.3 20 6.3 20 H 17.7 \
              C 18.7 20 19.5 19.2 19.5 18.2 V 16.2",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Power => shape.stroke_svg(
+            "M 12 3.5 V 11.5 \
+             M 7.2 6.8 A 7.5 7.5 0 1 0 16.8 6.8",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Restart => shape.stroke_svg(
+            "M 19.5 12 A 7.5 7.5 0 1 1 17.3 6.7 \
+             M 17.5 3.5 V 7.5 H 13.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::LogOut => shape.stroke_svg(
+            "M 9.5 4.5 H 6 C 4.9 4.5 4 5.4 4 6.5 V 17.5 C 4 18.6 4.9 19.5 6 19.5 H 9.5 \
+             M 15.5 8 L 20 12 L 15.5 16 \
+             M 9.5 12 H 19.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Moon => shape.stroke_svg(
+            "M 19.2 14.2 A 7.5 7.5 0 0 1 9.8 4.8 A 7.5 7.5 0 1 0 19.2 14.2 Z",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Monitor => shape.stroke_svg(
+            "M 4.5 4.5 H 19.5 C 20.3 4.5 21 5.2 21 6 V 15 C 21 15.8 20.3 16.5 19.5 16.5 H 4.5 \
+             C 3.7 16.5 3 15.8 3 15 V 6 C 3 5.2 3.7 4.5 4.5 4.5 Z \
+             M 12 16.5 V 20 \
+             M 8.5 20 H 15.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Trash => shape.stroke_svg(
+            "M 4.5 6.5 H 19.5 \
+             M 9 6.5 V 4.5 C 9 3.9 9.4 3.5 10 3.5 H 14 C 14.6 3.5 15 3.9 15 4.5 V 6.5 \
+             M 6.5 6.5 L 7.4 18.8 C 7.5 19.8 8.3 20.5 9.3 20.5 H 14.7 C 15.7 20.5 16.5 19.8 16.6 18.8 L 17.5 6.5 \
+             M 10.2 10.5 V 16.5 \
+             M 13.8 10.5 V 16.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::XCircle => shape.stroke_svg(
+            "M 20.4 12 A 8.4 8.4 0 1 0 3.6 12 A 8.4 8.4 0 1 0 20.4 12 Z \
+             M 9.2 9.2 L 14.8 14.8 \
+             M 14.8 9.2 L 9.2 14.8",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::EyeOff => shape.stroke_svg(
+            "M 2.5 12 C 5.2 6.8 8.6 4.8 12 4.8 C 15.4 4.8 18.8 6.8 21.5 12 \
+             C 18.8 17.2 15.4 19.2 12 19.2 C 8.6 19.2 5.2 17.2 2.5 12 Z \
+             M 4.2 4.2 L 19.8 19.8",
             stroke_w,
             LineCap::Round,
             color,

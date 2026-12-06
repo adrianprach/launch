@@ -297,6 +297,7 @@ impl SettingsSection {
             SettingsSection::Commands => &[
                 "commands",
                 "command",
+                "system",
                 "alias",
                 "aliases",
                 "application",
@@ -2963,9 +2964,9 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             .font(TextStyle::new(11.0, 500.0))
             .color(p.text_faint)
     };
-    let mut command_rows = vec![
+    let table_header = |key: &'static str| {
         row()
-            .key("cmd-list-header")
+            .key(key)
             .w_full()
             .h(28.0)
             .px(ROW_PAD_X)
@@ -2974,12 +2975,21 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             .child(column_label("Command").grow(1.0).min_w(0.0))
             .child(column_label("Alias").w(ALIAS_FIELD_W))
             .child(column_label("Hotkey").w(RECORDER_MIN_WIDTH))
-            .child(column_label("On").w(32.0)),
-    ];
+            .child(column_label("On").w(32.0))
+    };
+
+    let mut command_rows = vec![table_header("cmd-list-header")];
+    let mut system_rows = vec![table_header("cmd-system-list-header")];
     for cmd in crate::BUILTIN_COMMANDS {
-        command_rows.push(render_command_row(s, cmd, p));
+        let target = if cmd.id.starts_with("system:") {
+            &mut system_rows
+        } else {
+            &mut command_rows
+        };
+        target.push(render_command_row(s, cmd, p));
     }
     let commands_card = settings_card("commands-builtin-card", command_rows, p);
+    let system_card = settings_card("commands-system-card", system_rows, p);
 
     let mut scope_rows: Vec<El> = Vec::new();
     if s.prefs.app_search_paths.is_empty() {
@@ -3058,6 +3068,13 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             Some("Exact aliases rank first · hotkeys work globally".to_owned()),
             None,
             commands_card,
+            p,
+        ),
+        group_with(
+            "System commands",
+            Some("Log out, restart, shut down, sleep & macOS utilities".to_owned()),
+            None,
+            system_card,
             p,
         ),
         group_with(
@@ -5160,6 +5177,10 @@ mod tests {
     fn commands_toggle_alias_and_search_paths_update_prefs() {
         let mut h = Harness::new("commands");
         h.open_section(SettingsSection::Commands);
+        assert!(h.has_key("commands-builtin-card"));
+        assert!(h.has_key("commands-system-card"));
+        assert!(h.has_key("cmd-list-header"));
+        assert!(h.has_key("cmd-system-list-header"));
         for cmd in crate::BUILTIN_COMMANDS {
             assert!(h.has_key(&format!("cmd-enable-{}", cmd.id)));
             assert!(h.has_key(&format!("cmd-hotkey-{}", cmd.id)));

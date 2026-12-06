@@ -1534,7 +1534,9 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
             .px(8.0);
         for (i, q) in rows.into_iter().enumerate() {
             let on = i == s.ql.picked;
-            let id = q.id.clone();
+            let press_id = q.id.clone();
+            let double_id = q.id.clone();
+            let secondary_id = q.id;
             let mut r = row()
                 .key(format!("ql-row-{i}"))
                 .role("option")
@@ -1546,10 +1548,18 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
                 .radius(8.0)
                 .center_y()
                 .fill(if on { p.hover } else { Color::TRANSPARENT })
-                .hover(p.hover)
-                .on_press_tx(move |s: &mut Launcher, tx| {
-                    s.select_browse_quicklink(&id);
+                .hover(p.row_hover(on))
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |s: &mut Launcher, _| {
+                    s.select_browse_quicklink(&press_id);
+                })
+                .on_double_press_tx(move |s: &mut Launcher, tx| {
+                    s.select_browse_quicklink(&double_id);
                     s.open_picked_browse_quicklink(tx);
+                })
+                .on_secondary_press(move |s: &mut Launcher, press, tx| {
+                    s.select_browse_quicklink(&secondary_id);
+                    s.open_action_panel_at(Some([press.x, press.y]), tx);
                 })
                 .child(render_quicklink_tile(
                     q.icon,
@@ -1741,6 +1751,9 @@ fn render_detail(s: &Launcher, q: Option<&Quicklink>, scale: f32, p: &Palette) -
         .child(info_row("Arguments", args_label, args.is_empty(), scale, p));
 
     container
+        .on_secondary_press(|s: &mut Launcher, press, tx| {
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
         .child(top)
         .child(el().h(1.0).w_full().fill(p.separator))
         .child(info)

@@ -1675,6 +1675,9 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
             .px(8.0);
         for (i, (id, title, preview, pinned, updated)) in rows.into_iter().enumerate() {
             let on = i == s.notes_search.picked;
+            let press_id = id.clone();
+            let double_id = id.clone();
+            let secondary_id = id;
             let mut r = row()
                 .key(format!("notes-search-row-{i}"))
                 .role("option")
@@ -1686,13 +1689,19 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
                 .radius(8.0)
                 .center_y()
                 .fill(if on { p.hover } else { Color::TRANSPARENT })
-                .hover(p.hover)
-                .on_press_tx(move |s: &mut Launcher, tx| {
-                    if let Some(pos) = s.notes_search.filtered.iter().position(|idx| {
-                        s.notes.lock().notes().get(*idx).is_some_and(|n| n.id == id)
-                    }) {
-                        s.notes_search.picked = pos;
+                .hover(p.row_hover(on))
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |s: &mut Launcher, _| {
+                    s.select_note_by_id(&press_id);
+                })
+                .on_double_press_tx(move |s: &mut Launcher, tx| {
+                    if s.select_note_by_id(&double_id) {
                         s.open_picked_note(tx);
+                    }
+                })
+                .on_secondary_press(move |s: &mut Launcher, press, tx| {
+                    if s.select_note_by_id(&secondary_id) {
+                        s.open_action_panel_at(Some([press.x, press.y]), tx);
                     }
                 })
                 .child({
@@ -1845,6 +1854,9 @@ fn render_note_preview(s: &crate::Launcher, now: i64, scale: f32, p: &Palette) -
     };
 
     container
+        .on_secondary_press(|s: &mut crate::Launcher, press, tx| {
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
         .child(
             col()
                 .key("notes-preview-scroll")

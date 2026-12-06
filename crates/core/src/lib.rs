@@ -185,6 +185,46 @@ impl IconTheme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SystemCommand {
+    LogOut,
+    Restart,
+    ShutDown,
+    Sleep,
+    ScreenSaver,
+    EmptyTrash,
+    QuitAllApps,
+    HideAllApps,
+}
+
+impl SystemCommand {
+    pub const fn supports_immediate(self) -> bool {
+        matches!(self, Self::LogOut | Self::Restart | Self::ShutDown)
+    }
+
+    pub const fn primary_label(self) -> &'static str {
+        match self {
+            Self::LogOut => "Log Out…",
+            Self::Restart => "Restart…",
+            Self::ShutDown => "Shut Down…",
+            Self::Sleep => "Sleep",
+            Self::ScreenSaver => "Start Screen Saver",
+            Self::EmptyTrash => "Empty Trash",
+            Self::QuitAllApps => "Quit All Apps",
+            Self::HideAllApps => "Hide All Apps",
+        }
+    }
+
+    pub const fn immediate_label(self) -> Option<&'static str> {
+        match self {
+            Self::LogOut => Some("Log Out Immediately"),
+            Self::Restart => Some("Restart Immediately"),
+            Self::ShutDown => Some("Shut Down Immediately"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenPath(PathBuf),
@@ -217,6 +257,7 @@ pub enum Action {
     /// Keep the Mac awake until this Unix time (seconds).
     CaffeinateUntil(i64),
     Decaffeinate,
+    SystemCommand(SystemCommand),
 }
 
 static CLIPBOARD_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
