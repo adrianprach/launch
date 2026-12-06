@@ -292,7 +292,8 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
     .on_input_change(|s: &mut Launcher, _| s.recompute_snippet_filter())
     .on_input_key(crate::handle_snippet_browse_key)
     .on_submit(|s: &mut Launcher, tx| {
-        crate::run_selected_snippet(s, tx, false);
+        let paste = crate::snippet_paste_on_enter(s, false);
+        crate::run_selected_snippet(s, tx, paste);
     });
 
     let new_btn = row()
@@ -454,11 +455,17 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
         .child(el().w(1.0).h_full().fill(p.separator))
         .child(preview_pane);
 
+    let primary_label = if crate::snippet_paste_on_enter(s, false) {
+        "Paste to Active App"
+    } else {
+        "Copy Snippet"
+    };
     let footer = crate::render_action_bar(
         format!("Snippets · {total_count} items"),
-        "Copy Snippet",
+        primary_label,
         |s, tx| {
-            crate::run_selected_snippet(s, tx, false);
+            let paste = crate::snippet_paste_on_enter(s, false);
+            crate::run_selected_snippet(s, tx, paste);
         },
         scale,
         p,
@@ -516,7 +523,8 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, scale: f32, p: 
         })
         .on_double_press_tx(move |s: &mut Launcher, tx| {
             if s.select_snippet_by_id(&double_id) {
-                crate::run_selected_snippet(s, tx, false);
+                let paste = crate::snippet_paste_on_enter(s, false);
+                crate::run_selected_snippet(s, tx, paste);
             }
         })
         .on_secondary_press(move |s: &mut Launcher, press, tx| {
@@ -1266,9 +1274,10 @@ pub(crate) fn handle_snippet_arg_key(
         return true;
     }
     if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        let alternate_paste = crate::snippet_paste_on_enter(s, true);
         if let SnippetSubview::PromptArgs(prompt) = &mut s.snippet_subview {
             if ev.mods.shift {
-                prompt.paste = true;
+                prompt.paste = alternate_paste;
             }
             if idx.is_none() || ev.mods.shift {
                 s.confirm_snippet_arg_prompt(tx);

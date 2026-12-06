@@ -2800,6 +2800,27 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         "snippets-behavior-card",
         vec![
             setting_row(
+                "Primary action",
+                Some("Swaps ↵ and ⇧↵ when running a snippet from the launcher".to_owned()),
+                segmented_control(
+                    "seg-snip-primary",
+                    &["Copy", "Paste"],
+                    usize::from(s.prefs.snippets_primary == ClipboardPrimaryAction::Paste),
+                    true,
+                    p,
+                    |st, idx, tx| {
+                        st.prefs.snippets_primary = if idx == 1 {
+                            ClipboardPrimaryAction::Paste
+                        } else {
+                            ClipboardPrimaryAction::Copy
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
                 "Expand when",
                 Some("Immediately, or after a space or punctuation".to_owned()),
                 segmented_control(
@@ -5166,11 +5187,17 @@ mod tests {
             h.rt.state.prefs.snippets_expand_trigger,
             SnippetExpandTrigger::AsTyped
         );
+        h.click("seg-snip-primary-0");
+        assert_eq!(
+            h.rt.state.prefs.snippets_primary,
+            ClipboardPrimaryAction::Copy
+        );
         h.click("toggle-snip-restore-clip");
         assert!(!h.rt.state.prefs.snippets_restore_clipboard);
         let saved = h.saved();
         assert_eq!(saved.snippets_expand_trigger, SnippetExpandTrigger::AsTyped);
         assert!(!saved.snippets_restore_clipboard);
+        assert_eq!(saved.snippets_primary, ClipboardPrimaryAction::Copy);
     }
 
     #[test]

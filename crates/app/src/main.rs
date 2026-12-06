@@ -781,6 +781,19 @@ pub(crate) fn clipboard_paste_on_enter(s: &Launcher, shift: bool) -> bool {
     (s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste) ^ shift
 }
 
+pub(crate) fn snippet_paste_on_enter(s: &Launcher, shift: bool) -> bool {
+    (s.prefs.snippets_primary == ClipboardPrimaryAction::Paste) ^ shift
+}
+
+/// Whether a synthetic ⌘V will reach the active app. Without post-event access macOS drops it
+/// silently, so this asks for it (a system prompt the first time) and the caller copies instead.
+fn can_post_paste() -> bool {
+    has_post_event_access() || {
+        let _ = request_post_event_access();
+        false
+    }
+}
+
 impl Launcher {
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1844,7 +1857,7 @@ impl Launcher {
         self.snippet_revision.fetch_add(1, Ordering::AcqRel);
         self.on_snippets_changed();
 
-        if paste && !cfg!(test) && !rune::is_headless() {
+        if paste && !cfg!(test) && !rune::is_headless() && can_post_paste() {
             let restore = self.prefs.snippets_restore_clipboard;
             reset_and_close(self, tx);
             paste_rendered_delayed(rendered, restore);
@@ -2917,7 +2930,8 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::RunSnippet(snippet_id)) => {
             s.record_recent(&item.id.0);
             let id = snippet_id.clone();
-            s.execute_snippet_by_id(&id, tx, alt);
+            let paste = snippet_paste_on_enter(s, alt);
+            s.execute_snippet_by_id(&id, tx, paste);
         }
         Some(Action::OpenSettings) => {
             s.record_recent(&item.id.0);
@@ -3097,15 +3111,9 @@ fn copy_or_paste_clipboard_item(
     }
 
     reset_and_close(s, tx);
-    if paste && !cfg!(test) && !rune::is_headless() {
-        // Without post-event access macOS drops the synthetic ⌘V silently, so ask for it (a
-        // system prompt the first time) instead of pretending to paste. The text is already
-        // on the clipboard either way.
-        if has_post_event_access() {
-            post_cmd_v_delayed();
-        } else {
-            let _ = request_post_event_access();
-        }
+    // The item is already on the clipboard, so without paste access it stays copied.
+    if paste && !cfg!(test) && !rune::is_headless() && can_post_paste() {
+        post_cmd_v_delayed();
     }
     true
 }
@@ -3266,12 +3274,14 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
         return true;
     }
     if ev.key == Key::Enter && ev.mods.shift {
-        return run_selected_snippet(s, tx, true);
+        let paste = snippet_paste_on_enter(s, true);
+        return run_selected_snippet(s, tx, paste);
     }
     if let Some(slot) = digit_slot(ev) {
         if slot < s.snippet_filtered.len() {
             s.snippet_picked = slot;
-            return run_selected_snippet(s, tx, ev.mods.shift);
+            let paste = snippet_paste_on_enter(s, ev.mods.shift);
+            return run_selected_snippet(s, tx, paste);
         }
         return true;
     }
@@ -3885,20 +3895,31 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         }
         LauncherMode::Snippets => {
             if let Some(item) = s.selected_snippet() {
-                actions.push(PanelActionItem {
+                let paste_first = snippet_paste_on_enter(s, false);
+                let (copy_keys, paste_keys): (&[&str], &[&str]) = if paste_first {
+                    (&["⇧", "↵"], &["↵"])
+                } else {
+                    (&["↵"], &["⇧", "↵"])
+                };
+                let copy = PanelActionItem {
                     id: PanelActionId::SnipCopy,
                     group: 0,
                     label: "Copy Snippet".to_owned(),
-                    keycaps: &["↵"],
+                    keycaps: copy_keys,
                     destructive: false,
-                });
-                actions.push(PanelActionItem {
+                };
+                let paste = PanelActionItem {
                     id: PanelActionId::SnipPaste,
                     group: 0,
-                    label: "Paste Snippet".to_owned(),
-                    keycaps: &["⇧", "↵"],
+                    label: "Paste to Active App".to_owned(),
+                    keycaps: paste_keys,
                     destructive: false,
-                });
+                };
+                if paste_first {
+                    actions.extend([paste, copy]);
+                } else {
+                    actions.extend([copy, paste]);
+                }
                 actions.push(PanelActionItem {
                     id: PanelActionId::SnipEdit,
                     group: 1,
@@ -4600,7 +4621,8 @@ impl Launcher {
                         return true;
                     }
                     if plain_enter {
-                        return run_selected_snippet(self, tx, false);
+                        let paste = snippet_paste_on_enter(self, false);
+                        return run_selected_snippet(self, tx, paste);
                     }
                     false
                 }
