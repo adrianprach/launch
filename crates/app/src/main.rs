@@ -247,6 +247,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: 0,
     },
     BuiltinCommandMeta {
+        id: "builtin:setup-permissions",
+        title: "Set Up Permissions",
+        subtitle: "Allow Accessibility, Input Monitoring & Calendar in one go",
+        glyph: icons::Glyph::Shield,
+        tile_idx: 4,
+    },
+    BuiltinCommandMeta {
         id: "builtin:cycle-theme",
         title: "Cycle Theme",
         subtitle: "Switch to the next available color theme",
@@ -750,6 +757,20 @@ fn builtin_command_items(
                 Action::OpenSettings,
                 "G",
             ),
+            "builtin:setup-permissions" => (
+                vec![
+                    "permissions".to_owned(),
+                    "set up permissions".to_owned(),
+                    "setup".to_owned(),
+                    "accessibility".to_owned(),
+                    "input monitoring".to_owned(),
+                    "privacy".to_owned(),
+                    "allow".to_owned(),
+                    "grant".to_owned(),
+                ],
+                Action::SetUpPermissions,
+                "P",
+            ),
             "builtin:cycle-theme" => (
                 vec![
                     "cycle theme".to_owned(),
@@ -997,8 +1018,13 @@ pub(crate) fn snippet_paste_on_enter(s: &Launcher, shift: bool) -> bool {
 /// Whether a synthetic ⌘V will reach the active app. Without post-event access macOS drops it
 /// silently, so this asks for it (a system prompt the first time) and the caller copies instead.
 pub(crate) fn can_post_paste() -> bool {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     has_post_event_access() || {
-        let _ = request_post_event_access();
+        // Ask once per run: the system prompt takes keyboard focus, so asking on every paste
+        // would swallow whatever the user types next. Set Up Permissions asks again on demand.
+        if !ASKED.swap(true, Ordering::AcqRel) {
+            let _ = request_post_event_access();
+        }
         false
     }
 }
@@ -1156,6 +1182,18 @@ impl Launcher {
         }
     }
 
+    /// Asks macOS for every permission Launch needs and shows Settings → Permissions, where
+    /// each one's status updates as the user switches it on.
+    pub(crate) fn open_permissions_setup(&mut self) {
+        self.settings.update(|st, _| {
+            st.ui.section = settings::SettingsSection::Permissions;
+            st.ui.open_dropdown = None;
+            st.request_all_permissions();
+        });
+        self.settings.open();
+        self.settings.focus();
+    }
+
     pub(crate) fn ensure_post_paste_access(&self) -> bool {
         if can_post_paste() {
             true
@@ -1163,6 +1201,12 @@ impl Launcher {
             self.settings.update(|st, _| {
                 st.post_access_granted = false;
             });
+            if !cfg!(test) && !rune::is_headless() {
+                self.notch.push_toast(
+                    notch::ToastKind::Copied,
+                    "Copied · allow Accessibility to paste (Set Up Permissions)",
+                );
+            }
             false
         }
     }
@@ -1724,6 +1768,7 @@ impl Launcher {
                 self.settings.open();
                 self.settings.focus();
             }
+            "builtin:setup-permissions" => self.open_permissions_setup(),
             "builtin:import-raycast" => {
                 self.settings.update(|st, _| {
                     st.ui.section = settings::SettingsSection::Advanced;
@@ -3487,6 +3532,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.settings.open();
             s.settings.focus();
         }
+        Some(Action::SetUpPermissions) => {
+            s.record_recent(&item.id.0);
+            s.open_permissions_setup();
+        }
         Some(Action::ImportFromRaycast) => {
             s.record_recent(&item.id.0);
             s.settings.update(|st, _| {
@@ -4220,6 +4269,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::SearchEmoji) => "Search Emoji",
         Some(Action::QuickAi) => "Open Quick AI",
         Some(Action::SearchAiChats) => "Browse Chats",
+        Some(Action::SetUpPermissions) => "Allow All",
         Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
@@ -6201,6 +6251,11 @@ fn main() {
                         QuicklinkStore::in_memory(launch_quicklinks::sample_quicklinks());
                     st.ql_ui = settings::QuicklinksSettingsUi::default();
                 }),
+                ("permissions", |st| {
+                    st.ui.section = SettingsSection::Permissions;
+                    st.post_access_granted = false;
+                    st.input_access_granted = true;
+                }),
                 ("caffeinate", |st| {
                     st.ui.section = SettingsSection::Caffeinate;
                     st.caffeine.set_scene_state(CaffeinateState {
@@ -6508,6 +6563,10 @@ fn main() {
                 ("quick-ai", ai_view::load_ai_chat_scene),
                 ("quick-ai-error", ai_view::load_ai_error_scene),
                 ("quick-ai-history", ai_view::load_ai_history_scene),
+                (
+                    "quick-ai-history-pinned-empty",
+                    ai_view::load_ai_history_pinned_empty_scene,
+                ),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;

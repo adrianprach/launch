@@ -110,6 +110,10 @@ fn extract_choice_text(val: &serde_json::Value) -> Option<&str> {
 }
 
 fn extract_error_message(val: &serde_json::Value) -> Option<String> {
+    // Gemini's OpenAI-compatible endpoint wraps errors in a list: `[{"error": {...}}]`.
+    if let Some(items) = val.as_array() {
+        return items.iter().find_map(extract_error_message);
+    }
     let err = val.get("error")?;
     if let Some(msg) = err.get("message").and_then(serde_json::Value::as_str) {
         let trimmed = msg.trim();
@@ -124,11 +128,20 @@ fn extract_error_message(val: &serde_json::Value) -> Option<String> {
 }
 
 pub fn format_http_error(status: u16, body: &str) -> String {
-    let api_msg = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| extract_error_message(&v));
+    let api_msg = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => extract_error_message(&v),
+        // A short plain-text body (some proxies and local servers) is still worth showing.
+        Err(_) => {
+            let text = body.trim();
+            (!text.is_empty() && text.len() <= 300 && !text.starts_with('<'))
+                .then(|| text.to_owned())
+        }
+    };
     let prefix = match status {
         401 | 403 => "Authentication failed (check your API key in Settings → Quick AI)",
+        402 => {
+            "Payment required by provider (out of credits, or billing not enabled for this model)"
+        }
         404 => "Endpoint or model not found (check Base URL and Model)",
         429 => "Rate limited by provider",
         500..=599 => "Provider server error",
@@ -413,6 +426,19 @@ mod tests {
 
         let msg = format_http_error(401, r#"{"error":{"message":"Incorrect API key"}}"#);
         assert!(msg.contains("Authentication failed") && msg.contains("Incorrect API key"));
-        assert!(format_http_error(429, "too many").contains("HTTP 429"));
+        assert!(format_http_error(429, "<html>busy</html>").contains("HTTP 429"));
+        assert!(format_http_error(429, "too many").contains("too many"));
+
+        // Gemini wraps the error object in a list.
+        let gemini = r#"[{"error":{"code":402,"message":"Billing required for this model","status":"FAILED_PRECONDITION"}}]"#;
+        let msg = format_http_error(402, gemini);
+        assert!(
+            msg.contains("Payment required") && msg.contains("Billing required for this model"),
+            "{msg}"
+        );
+        assert_eq!(
+            parse_sse_line(&format!("data: {gemini}")),
+            SseLine::Error("Billing required for this model".to_owned())
+        );
     }
 }

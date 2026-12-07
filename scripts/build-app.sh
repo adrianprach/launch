@@ -23,7 +23,8 @@ Options:
 
 Environment variables:
   LAUNCH_SIGN_IDENTITY  Code signing identity (e.g. "Developer ID Application: ...").
-                        If unset, signs ad-hoc ("-").
+                        If unset, uses "Launch Local Signing" when that identity exists
+                        (see scripts/make-signing-cert.sh), else signs ad-hoc ("-").
   LAUNCH_NOTARY_PROFILE Keychain profile name for xcrun notarytool.
   APPLE_ID              Apple ID email (used with APPLE_TEAM_ID and APPLE_APP_PASSWORD).
   APPLE_TEAM_ID         Apple Developer Team ID.
@@ -179,7 +180,16 @@ cp "$ICNS_PATH" "$OUTPUT_APP/Contents/Resources/Launch.icns"
 
 xattr -cr "$OUTPUT_APP"
 
-if [[ -n "${LAUNCH_SIGN_IDENTITY:-}" ]]; then
+LOCAL_SIGN_IDENTITY="${LAUNCH_LOCAL_CERT_NAME:-Launch Local Signing}"
+if [[ -z "${LAUNCH_SIGN_IDENTITY:-}" ]] \
+    && security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$LOCAL_SIGN_IDENTITY\""; then
+    # A stable local certificate keeps macOS privacy permissions across rebuilds.
+    echo "==> Signing Launch.app with local identity: $LOCAL_SIGN_IDENTITY"
+    codesign --force --deep --options runtime --timestamp=none \
+        --entitlements "$ROOT_DIR/packaging/entitlements.plist" \
+        --sign "$LOCAL_SIGN_IDENTITY" \
+        "$OUTPUT_APP"
+elif [[ -n "${LAUNCH_SIGN_IDENTITY:-}" ]]; then
     echo "==> Signing Launch.app with Developer ID identity: $LAUNCH_SIGN_IDENTITY"
     codesign --force --deep --options runtime --timestamp \
         --entitlements "$ROOT_DIR/packaging/entitlements.plist" \
@@ -187,6 +197,8 @@ if [[ -n "${LAUNCH_SIGN_IDENTITY:-}" ]]; then
         "$OUTPUT_APP"
 else
     echo "Warning: LAUNCH_SIGN_IDENTITY is not set; signing ad-hoc (-)." >&2
+    echo "         macOS will drop Accessibility/Input Monitoring on every rebuild; run" >&2
+    echo "         scripts/make-signing-cert.sh once to keep them." >&2
     codesign --force --deep --sign - "$OUTPUT_APP"
 fi
 

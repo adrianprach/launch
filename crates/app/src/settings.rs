@@ -93,12 +93,13 @@ pub enum SettingsSection {
     Notch,
     Caffeinate,
     Commands,
+    Permissions,
     Advanced,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 13] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
@@ -109,6 +110,7 @@ impl SettingsSection {
         SettingsSection::Notch,
         SettingsSection::Caffeinate,
         SettingsSection::Commands,
+        SettingsSection::Permissions,
         SettingsSection::Advanced,
         SettingsSection::About,
     ];
@@ -125,6 +127,7 @@ impl SettingsSection {
             SettingsSection::Notch => "settings-nav-notch",
             SettingsSection::Caffeinate => "settings-nav-caffeinate",
             SettingsSection::Commands => "settings-nav-commands",
+            SettingsSection::Permissions => "settings-nav-permissions",
             SettingsSection::Advanced => "settings-nav-advanced",
             SettingsSection::About => "settings-nav-about",
         }
@@ -142,6 +145,7 @@ impl SettingsSection {
             SettingsSection::Notch => "Notch",
             SettingsSection::Caffeinate => "Caffeinate",
             SettingsSection::Commands => "Commands",
+            SettingsSection::Permissions => "Permissions",
             SettingsSection::Advanced => "Advanced",
             SettingsSection::About => "About",
         }
@@ -169,6 +173,9 @@ impl SettingsSection {
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
             }
+            SettingsSection::Permissions => {
+                "Accessibility, Input Monitoring and Calendar access, allowed in one pass."
+            }
             SettingsSection::Advanced => "Search tuning, formatting and data management.",
             SettingsSection::About => "Version, privacy guarantees and theme credits.",
         }
@@ -186,6 +193,7 @@ impl SettingsSection {
             SettingsSection::Notch => 3,
             SettingsSection::Caffeinate => crate::caffeinate_view::CAFFEINATE_TILE,
             SettingsSection::Commands => 3,
+            SettingsSection::Permissions => 4,
             SettingsSection::Advanced => 5,
             SettingsSection::About => 0,
         }
@@ -203,6 +211,7 @@ impl SettingsSection {
             SettingsSection::Notch => Glyph::Notch,
             SettingsSection::Caffeinate => Glyph::Cup,
             SettingsSection::Commands => Glyph::Terminal,
+            SettingsSection::Permissions => Glyph::Shield,
             SettingsSection::Advanced => Glyph::Sliders,
             SettingsSection::About => Glyph::Info,
         }
@@ -319,6 +328,7 @@ impl SettingsSection {
                 "hotkey",
                 "paths",
             ],
+            SettingsSection::Permissions => permissions_section::KEYWORDS,
             SettingsSection::Advanced => &[
                 "advanced",
                 "search",
@@ -404,6 +414,7 @@ impl SettingsSection {
                 "Status",
             ],
             SettingsSection::Commands => &["Built-in commands", "Application search scope"],
+            SettingsSection::Permissions => permissions_section::ROW_LABELS,
             SettingsSection::Advanced => &[
                 "Search sensitivity",
                 "Suggestions on empty search",
@@ -697,6 +708,8 @@ impl Default for SettingsUiState {
 mod ai_section;
 #[path = "settings/notch_section.rs"]
 mod notch_section;
+#[path = "settings/permissions_section.rs"]
+mod permissions_section;
 
 pub use ai_section::AiSettingsUi;
 
@@ -4088,6 +4101,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Notch => notch_section::render_notch_section(s, &p),
         SettingsSection::Caffeinate => render_caffeinate_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
+        SettingsSection::Permissions => permissions_section::render_permissions_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
         SettingsSection::About => render_about_section(&p),
     };
@@ -5237,6 +5251,7 @@ mod tests {
                 Glyph::Notch,
                 Glyph::Cup,
                 Glyph::Terminal,
+                Glyph::Shield,
                 Glyph::Sliders,
                 Glyph::Info,
             ]
@@ -5614,7 +5629,7 @@ mod tests {
     fn sidebar_search_filters_sections_and_selects_a_result() {
         let mut h = Harness::new("search");
         // Sidebar order: General, Themes, Clipboard History, Snippets, Quicklinks, Notes,
-        // Notch, Caffeinate, Commands, Advanced, About.
+        // Quick AI, Notch, Caffeinate, Commands, Permissions, Advanced, About.
         assert_eq!(
             SettingsSection::ALL.map(SettingsSection::title),
             [
@@ -5628,6 +5643,7 @@ mod tests {
                 "Notch",
                 "Caffeinate",
                 "Commands",
+                "Permissions",
                 "Advanced",
                 "About"
             ]
@@ -6630,6 +6646,34 @@ mod tests {
                 n.label() == Some("Needs Accessibility") || n.value() == Some("Needs Accessibility")
             }),
             "expected Needs Accessibility status pill in snippets settings"
+        );
+    }
+
+    #[test]
+    fn permissions_section_lists_each_permission_and_offers_allow_all() {
+        let mut h = Harness::new("permissions");
+        h.open_section(SettingsSection::Permissions);
+        for key in [
+            "permissions-allow-all",
+            "permissions-open-accessibility",
+            "permissions-open-input-monitoring",
+            "permissions-open-calendar",
+        ] {
+            assert!(h.has_key(key), "missing {key}");
+        }
+        assert!(h.rt.state.all_required_permissions_granted());
+
+        h.rt.state.post_access_granted = false;
+        h.frame();
+        assert!(!h.rt.state.all_required_permissions_granted());
+        // Headless: Allow All asks nothing of macOS and keeps the state it was given.
+        h.click("permissions-allow-all");
+        assert!(!h.rt.state.post_access_granted);
+
+        let hits = search_settings("accessibility");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.section == SettingsSection::Permissions)
         );
     }
 

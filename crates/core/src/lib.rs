@@ -276,6 +276,8 @@ pub enum Action {
     QuickAi,
     /// Browse saved Quick AI conversations.
     SearchAiChats,
+    /// Ask for every macOS permission Launch needs and open Settings → Permissions.
+    SetUpPermissions,
     SystemCommand(SystemCommand),
 }
 

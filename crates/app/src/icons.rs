@@ -53,11 +53,12 @@ pub enum Glyph {
     Grid,
     Sparkle,   // Quick AI
     PlayPause, // Notch now playing, state unknown (browser tab)
+    Shield,    // Permissions
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 44] = [
+    const ALL: [Glyph; 45] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -102,6 +103,7 @@ impl Glyph {
         Glyph::Grid,
         Glyph::Sparkle,
         Glyph::PlayPause,
+        Glyph::Shield,
     ];
 }
 
@@ -454,6 +456,13 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              H 14.2 C 13.8 18 13.4 17.6 13.4 17.2 V 6.8 C 13.4 6.4 13.8 6 14.2 6 Z \
              M 19.2 6 H 20.8 C 21.2 6 21.6 6.4 21.6 6.8 V 17.2 C 21.6 17.6 21.2 18 20.8 18 \
              H 19.2 C 18.8 18 18.4 17.6 18.4 17.2 V 6.8 C 18.4 6.4 18.8 6 19.2 6 Z",
+            color,
+        ),
+        Glyph::Shield => shape.stroke_svg(
+            "M 12 3.5 L 19 6.2 V 11.5 C 19 15.8 16.1 19 12 20.5 C 7.9 19 5 15.8 5 11.5 V 6.2 Z \
+             M 9 12 L 11.2 14.2 L 15.2 9.8",
+            stroke_w,
+            LineCap::Round,
             color,
         ),
         Glyph::Activity => shape.stroke_svg(

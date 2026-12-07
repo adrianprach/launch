@@ -14,8 +14,8 @@ use launch_ai::{
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::{
-    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text,
-    text_input,
+    Align, Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
+    text, text_input,
 };
 
 use crate::icons::{self, Glyph};
@@ -1525,9 +1525,12 @@ fn render_ai_history_view(s: &Launcher, p: &Palette) -> El {
             .px(18.0)
             .child(
                 text(msg)
-                    .font(TextStyle::new(13.0 * scale, 400.0))
+                    .font(TextStyle::new(13.0 * scale, 400.0).lh(19.0 * scale))
                     .color(p.text_muted)
-                    .wrap(),
+                    .wrap()
+                    .align(Align::Center)
+                    .w_full()
+                    .min_w(0.0),
             )
     } else {
         let mut list = col()
@@ -1698,8 +1701,12 @@ fn render_ai_history_preview(s: &Launcher, now: i64, scale: f32, p: &Palette) ->
     let Some(conv) = s.picked_history_conversation() else {
         return container.center().px(18.0).child(
             text("Select a conversation to preview")
-                .font(TextStyle::new(13.0 * scale, 400.0))
-                .color(p.text_muted),
+                .font(TextStyle::new(13.0 * scale, 400.0).lh(19.0 * scale))
+                .color(p.text_muted)
+                .wrap()
+                .align(Align::Center)
+                .w_full()
+                .min_w(0.0),
         );
     };
 
@@ -1822,4 +1829,22 @@ pub(crate) fn load_ai_history_scene(s: &mut Launcher) {
     let samples = sample_conversations(now);
     *s.ai.store.lock().unwrap_or_else(|e| e.into_inner()) = AiConversationStore::in_memory(samples);
     s.enter_ai_history_mode(None);
+}
+
+/// The Pinned filter with nothing pinned: the empty-state message must wrap inside the list.
+pub(crate) fn load_ai_history_pinned_empty_scene(s: &mut Launcher) {
+    load_ai_history_scene(s);
+    {
+        let mut store = s.ai.store.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned: Vec<String> = store
+            .conversations()
+            .iter()
+            .filter(|c| c.pinned)
+            .map(|c| c.id.clone())
+            .collect();
+        for id in pinned {
+            let _ = store.toggle_pin(&id);
+        }
+    }
+    s.set_ai_history_filter(AiHistoryFilter::Pinned);
 }
