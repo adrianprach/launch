@@ -58,6 +58,10 @@ const POP_TO_ROOT_OPTIONS: &[(u32, &str)] = &[
 /// cards plus four 8pt gaps (552pt) fit cleanly in one row with room for the scroll gutter.
 const THEME_CARD_WIDTH: f32 = 104.0;
 
+/// Height of the empty strip above the sidebar search box that clears the
+/// window's traffic lights (they overlay the transparent titlebar).
+const SIDEBAR_TITLEBAR_H: f32 = 30.0;
+
 /// Row geometry shared by every settings group.
 const ROW_MIN_H: f32 = 44.0;
 const ROW_PAD_X: f32 = 14.0;
@@ -1708,8 +1712,17 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
         .h_full()
         .fill(p.surface)
         .px(10.0)
-        .py(14.0)
+        .pb(14.0)
         .gap(2.0)
+        // Keeps the search box clear of the traffic lights, which sit over
+        // the transparent titlebar, and lets the strip drag the window.
+        .child(
+            row()
+                .key("settings-sidebar-titlebar")
+                .w_full()
+                .h(SIDEBAR_TITLEBAR_H)
+                .window_drag(),
+        )
         .child(search_box);
 
     let hits = search_settings(query);
