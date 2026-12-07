@@ -2,6 +2,8 @@
 
 A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS for now; Windows and Linux are on the list. Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
 
+The only network calls are two features you have to turn on yourself: currency rates from the European Central Bank, and Quick AI talking to an endpoint you configure. Both are off by default.
+
 MIT licensed.
 
 > **Heads up:** this is a passion project I build in my spare time. It's free, there's nothing to buy, and it's still rough around the edges. Expect bugs and unpolished corners. Issues and PRs are welcome.
@@ -11,18 +13,27 @@ MIT licensed.
 Hit `Option+Space` and start typing.
 
 - **Apps**: fuzzy search, opens on Enter.
-- **Calculator**: `20% of 150`, `10 km in miles`, `0xff to bin`, `sqrt(144)`.
+- **Calculator**: `20% of 150`, `10 km in miles`, `0xff to bin`, `sqrt(144)`. With currency conversion turned on, `100 usd to eur` too.
 - **Dates and time**: `next friday`, `days until dec 25`, `in 2h 30m`, `time in tokyo`, `now in london + 14h`. Type `calendar` for a month view.
-- **Clipboard history** (`Option+Shift+V`): the last 500 items, searchable and pinnable. Password managers are skipped.
+- **Dictionary** (Define Word): look a word up in the dictionaries you've enabled in Dictionary.app, offline.
+- **My Schedule**: today's and upcoming Calendar events (read-only).
+- **Emoji & symbols**: search and paste emoji by name or category.
+- **Quick AI**: ask any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, LM Studio…) and keep a local, searchable chat history. Opt-in.
+- **Clipboard history** (`Option+Shift+V`): the last 500 items, searchable and pinnable. Password managers are skipped. Enter pastes straight into the app you were using.
 - **Snippets**: text with placeholders like `{date}` and `{clipboard}`, plus optional keyword expansion and hotkeys.
 - **Quicklinks**: saved URL templates and `!bang` web searches.
 - **Notes**: a floating sticky note on a hotkey.
+- **System Monitor / Kill Process / Open Ports**: see what's using CPU and memory, quit apps, and find and stop whatever is listening on a port.
 - **Caffeinate**: keep the Mac awake for a while.
-- **Virtual notch**: status and toasts drawn around the camera notch.
+- **Virtual notch**: status, toasts, volume and brightness, and a now-playing card for Music, Spotify and YouTube Music in a browser, drawn around the camera notch.
 
 It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. You can bring over snippets and quicklinks from Raycast's JSON exports.
 
 Everything lives in `~/Library/Application Support/Launch`.
+
+### Permissions
+
+Pasting into other apps and snippet keyword expansion need **Accessibility**, and keyword expansion also needs **Input Monitoring**. Settings shows what's missing and has a button to grant it. My Schedule asks for Calendar access the first time you open it. If a permission stops working after an update, remove Launch from that list in **System Settings → Privacy & Security** and add it again.
 
 ## Install
 
@@ -71,10 +82,45 @@ Pushing a `v*` tag runs the release workflow. It signs when these repo secrets a
 
 | Crate | What's in it |
 |---|---|
-| `core` | shared types, preferences, themes, Raycast import parsing |
-| `search` | app catalog, fuzzy matching, calculator, date engine |
+| `core` | shared types, preferences, themes, Ghostty theme parsing, Raycast import parsing |
+| `search` | app catalog, fuzzy matching, calculator and currency rates, date engine, emoji, dictionary queries |
+| `ai` | Quick AI: streaming OpenAI-compatible client, API key storage, chat history |
 | `clipboard`, `snippets`, `notes`, `quicklinks` | one crate per feature, no UI |
-| `macos-ffi` | the only crate allowed `unsafe`, kept to a few AppKit calls |
-| `app` | the UI, Settings window and menu-bar icon |
+| `macos-ffi` | the only crate allowed `unsafe`, kept to a short, audited list of system calls |
+| `app` | the UI, Settings window, notch and menu-bar icon |
 
-Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` only does notch hover tracking and screen/Space change notifications, and each `unsafe` block carries a `// SAFETY:` comment.
+Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` covers notch hover tracking, screen/Space notifications, output volume, read-only CPU/memory and socket counters, Dictionary Services, read-only EventKit, and Accessibility tab titles. Each `unsafe` block carries a `// SAFETY:` comment; [AGENTS.md](AGENTS.md) lists everything that's allowed and why.
+
+## Credits and acknowledgements
+
+Launch stands on a lot of other people's work. Thank you.
+
+**Design and ideas**
+
+- [Raycast](https://www.raycast.com): the overall launcher model — command list, action panel, snippets, quicklinks, clipboard history — and the JSON export format Launch can import. Launch isn't affiliated with Raycast.
+- [Ghostty](https://ghostty.org) by Mitchell Hashimoto: Launch reads Ghostty's theme and config format, so any Ghostty theme works here.
+- [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme) by enkia: the default theme's palette.
+- [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes): the bundled Adventure palette, and the theme collection Ghostty ships.
+- Night City: a cyberpunk palette in the spirit of CD PROJEKT RED's *Cyberpunk 2077*. Not affiliated.
+- Apple's Dynamic Island: the idea of living status around the camera housing, behind the virtual notch.
+- [DuckDuckGo](https://duckduckgo.com) `!bangs`: the syntax behind Launch's web-search shortcuts.
+
+**Built with**
+
+- [Rune](https://github.com/anomalyco/rune): the UI framework everything is drawn with.
+- [objc2](https://github.com/madsmtm/objc2) and the `objc2-*` framework crates: safe Rust bindings to AppKit, Foundation, CoreGraphics, CoreAudio, EventKit and friends.
+- [nucleo](https://github.com/helix-editor/nucleo) (from the Helix editor): fuzzy matching.
+- [fend](https://github.com/printfn/fend): the calculator and unit conversions.
+- [jiff](https://github.com/BurntSushi/jiff): dates, times and time zones.
+- [emojis](https://github.com/rossmacarthur/emojis): emoji names and categories, from Unicode's data.
+- [ureq](https://github.com/algesten/ureq): the small HTTP client behind currency rates and Quick AI.
+- [image](https://github.com/image-rs/image), [blake3](https://github.com/BLAKE3-team/BLAKE3), [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json).
+- [JetBrains Mono](https://www.jetbrains.com/lp/mono/) for monospaced text, when installed.
+
+**Data and integrations**
+
+- [European Central Bank](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) euro reference rates, for currency conversion.
+- [BetterDisplay](https://github.com/waydabber/BetterDisplay) by waydabber: its integration API powers the notch brightness slider.
+- Apple Music and Spotify, through their standard Apple Events, for the now-playing card.
+
+All trademarks belong to their owners. If you see your work here and want it credited differently, or I've missed you, please open an issue.

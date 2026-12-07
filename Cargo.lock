@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "launch-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "launch-core",
  "nucleo-matcher",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "launch-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "image",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "launch-clipboard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "image",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "launch-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "launch-macos-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "launch-notes"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "launch-core",
  "nucleo-matcher",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "launch-quicklinks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "launch-snippets",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "launch-search"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "emojis",
  "fend-core",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "launch-snippets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "core-foundation 0.10.1",
