@@ -4,6 +4,7 @@ mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
 mod currency_rates;
+mod dictionary_view;
 mod icons;
 mod notch;
 mod notch_host;
@@ -65,6 +66,7 @@ use rune::{
 
 use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
 use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
+use dictionary_view::DictionaryUi;
 use ports_view::PortsUi;
 use process_view::{ProcessSort, ProcessUi};
 use quicklinks_view::{QuicklinksLink, QuicklinksUi};
@@ -187,6 +189,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: ports_view::PORTS_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:define-word",
+        title: "Define Word",
+        subtitle: "Look up meanings, usage & origins",
+        glyph: icons::Glyph::Book,
+        tile_idx: dictionary_view::DICTIONARY_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:kill-process",
         title: "Kill Process",
         subtitle: "Quit or force quit a running app",
@@ -283,6 +292,7 @@ pub(crate) enum LauncherMode {
     Caffeinate,
     Processes,
     Ports,
+    Dictionary,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -407,6 +417,7 @@ pub struct Launcher {
     pub(crate) caff: CaffeinateUi,
     pub(crate) procs: ProcessUi,
     pub(crate) ports: PortsUi,
+    pub(crate) dict: DictionaryUi,
     seen_caffeine_revision: u64,
     pub(crate) caff_top: Option<SearchItem>,
     /// Virtual notch overlays: toasts, Caffeinate status, panel hotkey.
@@ -600,6 +611,20 @@ fn builtin_command_items(
                 ],
                 Action::OpenPorts,
                 "P",
+            ),
+            "builtin:define-word" => (
+                vec![
+                    "define".to_owned(),
+                    "define word".to_owned(),
+                    "dictionary".to_owned(),
+                    "definition".to_owned(),
+                    "meaning".to_owned(),
+                    "lookup".to_owned(),
+                    "look up".to_owned(),
+                    "dict".to_owned(),
+                ],
+                Action::Define,
+                "D",
             ),
             "builtin:kill-process" => (
                 vec![
@@ -992,6 +1017,7 @@ impl Launcher {
             caff: CaffeinateUi::default(),
             procs: ProcessUi::default(),
             ports: PortsUi::default(),
+            dict: DictionaryUi::default(),
             seen_caffeine_revision: seen_caff_rev,
             caff_top: None,
             notch: notch_host::NotchLink::default(),
@@ -1145,6 +1171,12 @@ impl Launcher {
                     tx.focus_when_shown("ports-query", false);
                 }
             }
+            LauncherMode::Dictionary => {
+                self.dict.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("dict-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1185,6 +1217,7 @@ impl Launcher {
             self.caff.picked = 0;
             self.procs.reset();
             self.ports.reset();
+            self.dict.reset();
             self.query.clear();
             self.search.cancel();
             self.clear_all_field_focus();
@@ -1347,6 +1380,10 @@ impl Launcher {
             LauncherMode::Ports => {
                 self.ports.query.focused = true;
                 Some("ports-query")
+            }
+            LauncherMode::Dictionary => {
+                self.dict.query.focused = true;
+                Some("dict-query")
             }
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
@@ -1667,6 +1704,7 @@ impl Launcher {
         self.caff.clear_focus();
         self.procs.query.focused = false;
         self.ports.query.focused = false;
+        self.dict.query.focused = false;
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -2578,11 +2616,14 @@ impl Launcher {
         self.icon_cache = Some(ImageCache::new(waker.clone()));
         self.search.set_waker(waker.clone());
         self.fx.set_waker(waker.clone());
+        self.dict.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
+        // Real dictionary offline; headless scenes install a sample lookup themselves.
         if self.use_latest {
+            launch_search::dictionary::set_lookup(Some(launch_macos_ffi::dictionary_definition));
             if self.prefs.clipboard_enabled {
                 self.start_watcher_if_ready();
             }
@@ -3056,7 +3097,11 @@ fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.caff.picked = 0;
     s.procs.reset();
     s.ports.reset();
-    if matches!(s.mode, LauncherMode::Processes | LauncherMode::Ports) {
+    s.dict.reset();
+    if matches!(
+        s.mode,
+        LauncherMode::Processes | LauncherMode::Ports | LauncherMode::Dictionary
+    ) {
         s.mode = LauncherMode::Root;
     }
     s.exit_snippets_mode(Some(tx));
@@ -3089,6 +3134,14 @@ fn copy_answer(s: &mut Launcher, tx: &mut Tx, alt: bool) -> bool {
 
 fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
     if s.answer.is_some() && s.picked == 0 {
+        if !alt
+            && s.answer
+                .as_ref()
+                .is_some_and(|c| c.kind == AnswerKind::Definition)
+        {
+            s.open_answer_definition(tx);
+            return;
+        }
         copy_answer(s, tx, alt);
         return;
     }
@@ -3214,6 +3267,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::OpenPorts) => {
             s.record_recent(&item.id.0);
             s.enter_ports_mode(Some(tx));
+        }
+        Some(Action::Define) => {
+            s.record_recent(&item.id.0);
+            s.enter_dictionary_mode(None, Some(tx));
         }
         Some(Action::SystemMonitor) => {
             s.record_recent(&item.id.0);
@@ -3722,6 +3779,10 @@ enum PanelActionId {
     PortStop,
     PortForceStop,
     PortReload,
+    DictCopyDefinition,
+    DictCopyEntry,
+    DictCopyWord,
+    DictOpenApp,
 }
 
 #[derive(Clone, Debug)]
@@ -3735,6 +3796,13 @@ struct PanelActionItem {
 
 fn root_primary_action_label(s: &Launcher) -> &'static str {
     if s.answer.is_some() && s.picked == 0 {
+        if let Some(preview) = s.answer.as_ref().and_then(|c| c.definition.as_ref()) {
+            return if preview.definition.is_some() {
+                "Show Entry"
+            } else {
+                "Open in Dictionary"
+            };
+        }
         return "Copy Answer";
     }
     match s.picked_app_item().and_then(|item| item.actions.first()) {
@@ -3763,6 +3831,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::KillProcess) => "Choose App",
         Some(Action::SystemMonitor) => "Open Monitor",
         Some(Action::OpenPorts) => "Show Ports",
+        Some(Action::Define) => "Define Word",
         Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
@@ -3775,21 +3844,56 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
             if let Some(card) = s.answer.as_ref()
                 && s.picked == 0
             {
-                actions.push(PanelActionItem {
-                    id: PanelActionId::RootCopyAnswer { alt: false },
-                    group: 0,
-                    label: "Copy Answer".to_owned(),
-                    keycaps: &["↵"],
-                    destructive: false,
-                });
-                if card.alt_copy_value.is_some() {
+                if card.kind == AnswerKind::Definition {
+                    let open_label = if card
+                        .definition
+                        .as_ref()
+                        .is_some_and(|d| d.definition.is_some())
+                    {
+                        "Show Full Entry"
+                    } else {
+                        "Open in Dictionary"
+                    };
                     actions.push(PanelActionItem {
-                        id: PanelActionId::RootCopyAnswer { alt: true },
+                        id: PanelActionId::RootExecutePicked { alt: false },
                         group: 0,
-                        label: "Copy ISO / Alt".to_owned(),
-                        keycaps: &["⇧", "↵"],
+                        label: open_label.to_owned(),
+                        keycaps: &["↵"],
                         destructive: false,
                     });
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::RootCopyAnswer { alt: false },
+                        group: 0,
+                        label: "Copy Definition".to_owned(),
+                        keycaps: &["⌘", "C"],
+                        destructive: false,
+                    });
+                    if card.alt_copy_value.is_some() {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootCopyAnswer { alt: true },
+                            group: 0,
+                            label: "Copy Full Entry".to_owned(),
+                            keycaps: &["⇧", "↵"],
+                            destructive: false,
+                        });
+                    }
+                } else {
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::RootCopyAnswer { alt: false },
+                        group: 0,
+                        label: "Copy Answer".to_owned(),
+                        keycaps: &["↵"],
+                        destructive: false,
+                    });
+                    if card.alt_copy_value.is_some() {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootCopyAnswer { alt: true },
+                            group: 0,
+                            label: "Copy ISO / Alt".to_owned(),
+                            keycaps: &["⇧", "↵"],
+                            destructive: false,
+                        });
+                    }
                 }
                 actions.push(PanelActionItem {
                     id: PanelActionId::CycleTheme,
@@ -4214,6 +4318,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::Caffeinate => caffeinate_view::caffeinate_panel_actions(s),
         LauncherMode::Processes => process_view::process_panel_actions(s),
         LauncherMode::Ports => ports_view::ports_panel_actions(s),
+        LauncherMode::Dictionary => dictionary_view::dictionary_panel_actions(s),
     }
 }
 
@@ -4353,6 +4458,12 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::PortForceStop
         | PanelActionId::PortReload) => {
             ports_view::execute_ports_action(s, other, tx);
+        }
+        other @ (PanelActionId::DictCopyDefinition
+        | PanelActionId::DictCopyEntry
+        | PanelActionId::DictCopyWord
+        | PanelActionId::DictOpenApp) => {
+            dictionary_view::execute_dictionary_action(s, other, tx);
         }
     }
 }
@@ -4703,6 +4814,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Caffeinate => caffeinate_view::render_caffeinate_view(s, &p),
         LauncherMode::Processes => process_view::render_process_view(s, &p),
         LauncherMode::Ports => ports_view::render_ports_view(s, &p),
+        LauncherMode::Dictionary => dictionary_view::render_dictionary_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -4937,6 +5049,16 @@ impl Launcher {
                 }
                 false
             }
+            LauncherMode::Dictionary => {
+                if dictionary_view::handle_dictionary_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_dictionary_action(tx);
+                    return true;
+                }
+                false
+            }
             LauncherMode::Root => {
                 if self.ql.prompt.is_some() {
                     if quicklinks_view::handle_prompt_key(self, None, ev, tx) {
@@ -5009,6 +5131,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             | AnswerKind::Duration
             | AnswerKind::TimeZone
             | AnswerKind::CalendarMonth => "Calendar",
+            AnswerKind::Definition => "Dictionary",
         };
         header = header.child(
             text(context_tag)
@@ -5201,6 +5324,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     let context_left = match (&s.answer, s.list_len()) {
         (Some(card), 0) => match card.kind {
             AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base => "Calculator".to_owned(),
+            AnswerKind::Definition => "Dictionary".to_owned(),
             _ => "Calendar".to_owned(),
         },
         (Some(_), n) => format!("1 answer · {n} results"),
@@ -5672,7 +5796,7 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
-                if s.poll_process_usage(tx) || s.poll_ports(tx) {
+                if s.poll_process_usage(tx) || s.poll_ports(tx) || s.poll_dictionary() {
                     tx.instant();
                     changed = true;
                 }
@@ -5827,6 +5951,7 @@ fn main() {
                 ("kill-process", process_view::load_kill_process_scene),
                 ("system-monitor", process_view::load_system_monitor_scene),
                 ("open-ports", ports_view::load_ports_scene),
+                ("dictionary", dictionary_view::load_dictionary_scene),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -7626,6 +7751,73 @@ mod tests {
                 force: true
             }]
         );
+    }
+
+    #[test]
+    fn define_word_opens_dictionary_and_looks_up_a_sample_entry() {
+        let _ = dictionary_view::take_opened();
+        // Install after the first launcher is built: a query like "Define Word" is itself a
+        // dictionary lookup (`define` + `Word`), which would steal the answer-card slot.
+        let state = test_launcher(apps::sample_apps(), "look up");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Define Word")
+        );
+        launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt.key(enter.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Dictionary);
+
+        rt.state.dict.query = TextEdit::new("ephemeral");
+        rt.state.dict.query.focused = true;
+        rt.state.look_up_dictionary_query();
+        rt.frame(0.032);
+        let entry = rt.state.dict.entry().expect("sample entry");
+        assert_eq!(entry.headword, "ephemeral");
+        assert!(entry.first_sense().is_some());
+
+        // ⌘O opens Dictionary.app with the headword, then closes the panel.
+        rt.key(KeyEvent {
+            key: Key::Text("o".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.048);
+        assert_eq!(dictionary_view::take_opened(), ["ephemeral"]);
+        assert!(!rt.state.me.is_visible());
+
+        // A `define …` answer card's ↵ opens the full entry screen.
+        launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+        let state = test_launcher(apps::sample_apps(), "define ephemeral");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.answer.as_ref().map(|a| a.kind),
+            Some(AnswerKind::Definition)
+        );
+        rt.key(enter);
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Dictionary);
+        assert_eq!(rt.state.dict.term(), "ephemeral");
+        assert!(rt.state.dict.entry().is_some());
     }
 
     #[test]

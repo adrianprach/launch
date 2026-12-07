@@ -2,6 +2,7 @@ pub mod apps;
 pub mod calculator;
 pub mod calendar;
 pub mod currency;
+pub mod dictionary;
 
 pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};
@@ -18,11 +19,15 @@ pub struct SearchOutput {
 /// Evaluates natural-language calendar/date queries first (so `2026-12-25` and
 /// `dec 25 - today` resolve as dates), then falls back to the gated `fend-core` calculator.
 pub fn evaluate_answer(query: &str) -> Option<AnswerCard> {
-    calendar::evaluate(query).or_else(|| calculator::evaluate(query))
+    dictionary::evaluate(query)
+        .or_else(|| calendar::evaluate(query))
+        .or_else(|| calculator::evaluate(query))
 }
 
 pub fn evaluate_answer_at(query: &str, now: &ZonedDateTime) -> Option<AnswerCard> {
-    calendar::evaluate_at(query, now).or_else(|| calculator::evaluate(query))
+    dictionary::evaluate(query)
+        .or_else(|| calendar::evaluate_at(query, now))
+        .or_else(|| calculator::evaluate(query))
 }
 
 pub fn evaluate_answer_at_with(
@@ -30,7 +35,9 @@ pub fn evaluate_answer_at_with(
     now: &ZonedDateTime,
     opts: CalendarOptions,
 ) -> Option<AnswerCard> {
-    calendar::evaluate_at_with(query, now, opts).or_else(|| calculator::evaluate(query))
+    dictionary::evaluate(query)
+        .or_else(|| calendar::evaluate_at_with(query, now, opts))
+        .or_else(|| calculator::evaluate(query))
 }
 
 #[cfg(test)]

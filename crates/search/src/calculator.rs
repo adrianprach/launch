@@ -105,6 +105,7 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
         secondary,
         copy_value,
         alt_copy_value,
+        definition: None,
         calendar: None,
     })
 }
@@ -134,6 +135,7 @@ fn currency_card(
         primary,
         secondary: format!("{source} · Enter copies value"),
         copy_value,
+        definition: None,
         calendar: None,
     })
 }

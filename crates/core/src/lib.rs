@@ -263,6 +263,8 @@ pub enum Action {
     SystemMonitor,
     /// Show listening ports, port forwards and connections.
     OpenPorts,
+    /// Open the dictionary screen.
+    Define,
     SystemCommand(SystemCommand),
 }
 
@@ -312,6 +314,8 @@ pub enum AnswerKind {
     Duration,
     TimeZone,
     CalendarMonth,
+    /// A dictionary entry (`define serendipity`).
+    Definition,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -374,6 +378,24 @@ pub struct AnswerCard {
     pub copy_value: String,
     pub alt_copy_value: Option<String>,
     pub calendar: Option<CalendarPreview>,
+    /// The dictionary card's details, for `AnswerKind::Definition`.
+    pub definition: Option<DefinitionPreview>,
+}
+
+/// What a dictionary answer card shows. `definition` is `None` when the dictionary had no
+/// entry for `term`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefinitionPreview {
+    /// What was looked up, as typed.
+    pub term: String,
+    /// The entry's word (`run` for `ran`).
+    pub headword: String,
+    pub pronunciation: Option<String>,
+    pub part_of_speech: Option<String>,
+    pub definition: Option<String>,
+    pub example: Option<String>,
+    /// Further senses in the full entry.
+    pub more: usize,
 }
 
 pub trait SyncSearchProvider: Send + Sync {

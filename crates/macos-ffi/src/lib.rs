@@ -19,12 +19,16 @@
 //! - [`open_sockets`] / [`process_name`] / [`signal_process`]: read the TCP/UDP sockets of
 //!   the user's processes (`proc_pidinfo` / `proc_pidfdinfo`) for the Open Ports screen, and
 //!   send `SIGTERM` / `SIGKILL` to one process the user owns.
+//! - [`dictionary_definition`]: `DCSCopyTextDefinition`, the macOS dictionary as plain text.
+//!   Read-only and offline; works from any thread.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
 //! No child processes, no network, no polling.
 
+#[cfg(target_os = "macos")]
+mod dictionary;
 mod geometry;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -370,6 +374,21 @@ pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
     #[cfg(not(target_os = "macos"))]
     {
         Err(SignalError::Refused)
+    }
+}
+
+/// The entry for `term` from the dictionaries the user has turned on in Dictionary.app, as
+/// plain text (`word | pronunciation | noun 1 …`). `None` when nothing matches, when no
+/// dictionary has been downloaded yet, or on other platforms. Safe from any thread.
+#[allow(unused_variables)]
+pub fn dictionary_definition(term: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        dictionary::define(term)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

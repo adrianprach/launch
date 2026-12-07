@@ -43,11 +43,12 @@ pub enum Glyph {
     Previous,    // Notch now playing
     Next,        // Notch now playing
     Music,       // Notch now playing, no artwork
+    Book,        // Define Word / Dictionary
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 38] = [
+    const ALL: [Glyph; 39] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -86,6 +87,7 @@ impl Glyph {
         Glyph::Previous,
         Glyph::Next,
         Glyph::Music,
+        Glyph::Book,
     ];
 }
 
@@ -414,6 +416,14 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
             )
             .fill_svg(&circle_svg(6.8, 17.5, 2.3), color)
             .fill_svg(&circle_svg(16.8, 15.5, 2.3), color),
+        Glyph::Book => shape.stroke_svg(
+            "M 5 4.8 C 8.2 3.6 10.2 3.6 12 5 C 13.8 3.6 15.8 3.6 19 4.8 V 18.4 \
+             C 15.8 17.2 13.8 17.2 12 18.6 C 10.2 17.2 8.2 17.2 5 18.4 Z \
+             M 12 5 V 18.6",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
         Glyph::Activity => shape.stroke_svg(
             "M 3 12 H 7 L 9.5 5 L 14.5 19 L 17 12 H 21",
             stroke_w,
