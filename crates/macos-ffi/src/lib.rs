@@ -19,6 +19,9 @@
 //! - [`open_sockets`] / [`process_name`] / [`signal_process`]: read the TCP/UDP sockets of
 //!   the user's processes (`proc_pidinfo` / `proc_pidfdinfo`) for the Open Ports screen, and
 //!   send `SIGTERM` / `SIGKILL` to one process the user owns.
+//! - [`tab_titles`]: Accessibility (`AXUIElementCopyAttributeValue`) reads of another app's
+//!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
+//!   never read. Works from any thread; needs Launch's existing Accessibility permission.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
@@ -30,6 +33,8 @@ mod geometry;
 mod macos;
 #[cfg(target_os = "macos")]
 mod sockets;
+#[cfg(target_os = "macos")]
+mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
 
@@ -200,6 +205,22 @@ pub fn on_distributed_notification(
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// Titles of the tabs in the windows of the app with process id `pid`, read through the
+/// Accessibility API (tab buttons only, never page content). Empty when Launch isn't trusted
+/// for Accessibility, the app exposes no tabs, or on other platforms. Blocks while the app
+/// answers (≤0.5 s a request), so call it off the main thread.
+#[allow(unused_variables)]
+pub fn tab_titles(pid: i32) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        tabs::tab_titles(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 

@@ -3,7 +3,7 @@ name = "launch-macos-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover, notification observers, distributed notifications, CoreAudio output volume and read-only CPU/memory counters, open-socket listing and process signals behind a safe API."
+description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover, notification observers, distributed notifications, CoreAudio output volume, read-only CPU/memory counters, open-socket listing, process signals and Accessibility tab titles behind a safe API."
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
@@ -12,6 +12,8 @@ objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "N
 objc2-app-kit = { workspace = true, features = ["NSEvent", "NSGraphics", "NSScreen", "NSTrackingArea", "NSView"] }
 objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGDisplayConfiguration", "libc"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "libc"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFArray", "CFBase"] }
 libc = "0.2"
 
 # The one exception to the workspace-wide `unsafe_code = "forbid"` (see README): `deny`, so

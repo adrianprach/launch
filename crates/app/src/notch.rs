@@ -244,6 +244,9 @@ pub enum Brightness {
     NoReply,
 }
 
+/// After a button press on a browser tab's card, how long until its title is read again (the
+/// tab needs a moment to load the next song).
+const TAB_REFRESH_SECS: f64 = 1.2;
 /// How long to wait for BetterDisplay before saying it didn't answer.
 const BRIGHTNESS_REPLY_SECS: f64 = 1.5;
 /// Slider steps: 1/16 for volume (the volume keys' step) and 1/20 for brightness.
@@ -552,6 +555,8 @@ pub struct NotchState {
     /// The current track's artwork, shared by every slot and filled by `notch_host`.
     pub artwork: rune::Pixels,
     has_artwork: bool,
+    /// When to read a browser tab's title again after a button press.
+    player_refresh_due: Option<f64>,
 }
 
 impl NotchState {
@@ -599,6 +604,7 @@ impl NotchState {
             now_playing_at: 0.0,
             artwork: rune::Pixels::new(),
             has_artwork: false,
+            player_refresh_due: None,
         }
     }
 
@@ -773,7 +779,10 @@ impl NotchState {
             return;
         };
         let player = t.player;
-        if control == Control::PlayPause {
+        if !t.exact {
+            // A browser tab says nothing when it changes: read its title again shortly.
+            self.player_refresh_due = Some(self.last_clock + TAB_REFRESH_SECS);
+        } else if control == Control::PlayPause {
             // Show the new state now; the player's change notification confirms it.
             t.position = (t.position
                 + if t.playing {
@@ -1240,6 +1249,17 @@ impl NotchState {
                     self.brightness = Brightness::NoReply;
                     changed = true;
                 }
+            } else {
+                tx.wake_at(due);
+            }
+        }
+
+        if let Some(due) = self.player_refresh_due {
+            if self.expanded.is_none() {
+                self.player_refresh_due = None;
+            } else if clock >= due {
+                self.player_refresh_due = None;
+                self.send(NotchCommand::RefreshNowPlaying);
             } else {
                 tx.wake_at(due);
             }
@@ -2291,15 +2311,24 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
         .join(" — ");
-    let subtitle = if subtitle.is_empty() {
-        track.player.label().to_owned()
-    } else {
-        subtitle
+    let source = match track.via {
+        Some(browser) => format!("{} · {browser}", track.player.label()),
+        None => track.player.label().to_owned(),
     };
+    // With nothing else to say, the second line names the source (and the third goes).
+    let bare = subtitle.is_empty();
+    let subtitle = if bare { source.clone() } else { subtitle };
 
     let pos = s.track_position(track);
     let time_style = TextStyle::new(10.5, 500.0).features("'tnum' 1");
-    let progress = if track.duration > 0.0 {
+    let progress = if !track.exact {
+        // A browser tab: no state or time to show, so say where it plays.
+        if bare {
+            el()
+        } else {
+            row().child(text(source).font(time_style).color(white(0.5)))
+        }
+    } else if track.duration > 0.0 {
         let frac = (pos / track.duration).clamp(0.0, 1.0) as f32;
         row()
             .gap(8.0)
@@ -2361,12 +2390,20 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
             s,
             p,
             FOCUS_PLAY,
-            if track.playing {
+            if !track.exact {
+                Glyph::PlayPause
+            } else if track.playing {
                 Glyph::Pause
             } else {
                 Glyph::Play
             },
-            if track.playing { "Pause" } else { "Play" },
+            if !track.exact {
+                "Play or pause"
+            } else if track.playing {
+                "Pause"
+            } else {
+                "Play"
+            },
             19.0,
         ))
         .child(transport_button(
@@ -2662,6 +2699,8 @@ fn load_player(s: &mut NotchState) {
         duration: 245.0,
         position: 83.0,
         id: "scene".into(),
+        via: None,
+        exact: true,
     });
     let n = 96u32;
     let mut rgba = Vec::with_capacity((n * n * 4) as usize);
@@ -2769,6 +2808,23 @@ pub fn build_preview_app() -> rune::App<NotchState> {
                 s.expanded = Some(OpenedBy::Hotkey);
                 s.keyboard_focus = true;
                 s.focus = FOCUS_PLAY;
+                s.settle();
+            }),
+            ("notch-youtube", |s| {
+                load_scene(s, false);
+                s.now_playing = Lookup::Track(Track {
+                    player: Player::YouTubeMusic,
+                    playing: false,
+                    title: "Weightless Afternoon".into(),
+                    artist: "The Quiet Hours".into(),
+                    album: String::new(),
+                    duration: 0.0,
+                    position: 0.0,
+                    id: "scene".into(),
+                    via: Some("Zen"),
+                    exact: false,
+                });
+                s.expanded = Some(OpenedBy::Hover);
                 s.settle();
             }),
             ("notch-left-player", |s| {
@@ -3104,6 +3160,8 @@ mod tests {
             duration: 200.0,
             position,
             id: "1".into(),
+            via: None,
+            exact: true,
         });
     }
 
@@ -3170,6 +3228,31 @@ mod tests {
             unreachable!()
         };
         assert_eq!(s.track_position(t), 200.0);
+    }
+
+    #[test]
+    fn browser_tab_buttons_reread_the_tab_instead_of_guessing() {
+        let mut s = state(NOTCH);
+        let sent = with_sink(&mut s);
+        playing(&mut s, 0.0);
+        if let Lookup::Track(t) = &mut s.now_playing {
+            t.player = Player::YouTubeMusic;
+            t.exact = false;
+        }
+        s.last_clock = 5.0;
+        s.player_control(Control::PlayPause);
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert!(t.playing, "unknown state is left alone");
+        assert_eq!(s.player_refresh_due, Some(5.0 + TAB_REFRESH_SECS));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![NotchCommand::Player(
+                Player::YouTubeMusic,
+                Control::PlayPause
+            )]
+        );
     }
 
     #[test]
