@@ -4,8 +4,8 @@ pub mod release;
 pub mod theme_file;
 
 pub use notch::{
-    DEFAULT_NOTCH_SHORTCUT, NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition,
-    NotchSettings, NotchWithoutNotch,
+    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchDisplays, NotchItem,
+    NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget, NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
 

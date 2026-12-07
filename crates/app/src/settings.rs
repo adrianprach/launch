@@ -5355,6 +5355,8 @@ mod tests {
             vec![
                 SettingsSection::Clipboard,
                 SettingsSection::Snippets,
+                // Its "Clipboard tile" row.
+                SettingsSection::Notch,
                 SettingsSection::Commands
             ]
         );
@@ -5366,8 +5368,12 @@ mod tests {
                 "row-restore-clipboard-after-expanding".to_owned()
             )]
         );
+        assert_eq!(
+            hits[2].rows,
+            vec![("Clipboard tile".to_owned(), "row-clipboard-tile".to_owned())]
+        );
         assert!(
-            hits[2]
+            hits[3]
                 .rows
                 .iter()
                 .any(|(label, key)| label == "Clipboard History"

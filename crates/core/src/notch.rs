@@ -53,6 +53,113 @@ pub enum NotchWithoutNotch {
 
 pub const DEFAULT_NOTCH_SHORTCUT: &str = "alt+shift+space";
 
+/// A section of the expanded panel. People pick which ones it keeps and in what order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchWidget {
+    /// The Caffeinate card, duration chips and "Display on".
+    Caffeinate,
+    /// Volume and (through BetterDisplay) display brightness sliders.
+    Sound,
+    /// The quick-launch tiles.
+    QuickLaunch,
+    /// The "Last copied" row that pastes it.
+    LastCopied,
+}
+
+/// Every widget, in the default order.
+pub const NOTCH_WIDGETS: [NotchWidget; 4] = [
+    NotchWidget::Caffeinate,
+    NotchWidget::Sound,
+    NotchWidget::QuickLaunch,
+    NotchWidget::LastCopied,
+];
+
+impl NotchWidget {
+    pub fn label(self) -> &'static str {
+        match self {
+            NotchWidget::Caffeinate => "Caffeinate controls",
+            NotchWidget::Sound => "Sound and brightness",
+            NotchWidget::QuickLaunch => "Quick launch tiles",
+            NotchWidget::LastCopied => "Last copied",
+        }
+    }
+}
+
+/// A quick-launch tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchTile {
+    Clipboard,
+    Snippets,
+    Notes,
+    Quicklinks,
+}
+
+/// Every tile, in the default order.
+pub const NOTCH_TILES: [NotchTile; 4] = [
+    NotchTile::Clipboard,
+    NotchTile::Snippets,
+    NotchTile::Notes,
+    NotchTile::Quicklinks,
+];
+
+/// One entry of an ordered, individually hideable list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NotchItem<T> {
+    pub item: T,
+    pub shown: bool,
+}
+
+/// `list` with duplicates dropped (first wins) and anything missing from `all` appended,
+/// shown, in its default position order. Keeps old or hand-edited prefs usable.
+fn normalized<T: Copy + PartialEq>(list: &[NotchItem<T>], all: &[T]) -> Vec<NotchItem<T>> {
+    let mut out: Vec<NotchItem<T>> = Vec::with_capacity(all.len());
+    for entry in list {
+        if all.contains(&entry.item) && !out.iter().any(|e| e.item == entry.item) {
+            out.push(*entry);
+        }
+    }
+    for &item in all {
+        if !out.iter().any(|e| e.item == item) {
+            out.push(NotchItem { item, shown: true });
+        }
+    }
+    out
+}
+
+fn defaults<T: Copy>(all: &[T]) -> Vec<NotchItem<T>> {
+    all.iter()
+        .map(|&item| NotchItem { item, shown: true })
+        .collect()
+}
+
+fn set_shown<T: Copy + PartialEq>(list: &mut Vec<NotchItem<T>>, all: &[T], item: T, shown: bool) {
+    *list = normalized(list, all);
+    if let Some(e) = list.iter_mut().find(|e| e.item == item) {
+        e.shown = shown;
+    }
+}
+
+/// Moves `item` one place up (`-1`) or down (`1`); returns whether it moved.
+fn move_item<T: Copy + PartialEq>(
+    list: &mut Vec<NotchItem<T>>,
+    all: &[T],
+    item: T,
+    by: i32,
+) -> bool {
+    *list = normalized(list, all);
+    let Some(at) = list.iter().position(|e| e.item == item) else {
+        return false;
+    };
+    let to = at as i64 + i64::from(by);
+    if to < 0 || to >= list.len() as i64 {
+        return false;
+    }
+    list.swap(at, to as usize);
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotchSettings {
@@ -68,8 +175,10 @@ pub struct NotchSettings {
     pub show_caffeinate: bool,
     pub show_copies: bool,
     pub show_snippets: bool,
-    /// Volume and (through BetterDisplay) display brightness sliders in the panel.
-    pub show_media: bool,
+    /// The panel's sections, in order, each shown or hidden.
+    pub widgets: Vec<NotchItem<NotchWidget>>,
+    /// The quick-launch tiles, in order, each shown or hidden.
+    pub tiles: Vec<NotchItem<NotchTile>>,
     pub without_notch: NotchWithoutNotch,
 }
 
@@ -85,9 +194,64 @@ impl Default for NotchSettings {
             show_caffeinate: true,
             show_copies: true,
             show_snippets: false,
-            show_media: true,
+            widgets: defaults(&NOTCH_WIDGETS),
+            tiles: defaults(&NOTCH_TILES),
             without_notch: NotchWithoutNotch::FloatingPill,
         }
+    }
+}
+
+impl NotchSettings {
+    /// Every widget in its order, with whether it is shown.
+    pub fn widget_list(&self) -> Vec<NotchItem<NotchWidget>> {
+        normalized(&self.widgets, &NOTCH_WIDGETS)
+    }
+
+    /// Every tile in its order, with whether it is shown.
+    pub fn tile_list(&self) -> Vec<NotchItem<NotchTile>> {
+        normalized(&self.tiles, &NOTCH_TILES)
+    }
+
+    /// The widgets the panel shows, top to bottom.
+    pub fn panel_widgets(&self) -> Vec<NotchWidget> {
+        self.widget_list()
+            .into_iter()
+            .filter(|e| e.shown)
+            .map(|e| e.item)
+            .collect()
+    }
+
+    /// The tiles the quick-launch widget shows, in order.
+    pub fn panel_tiles(&self) -> Vec<NotchTile> {
+        self.tile_list()
+            .into_iter()
+            .filter(|e| e.shown)
+            .map(|e| e.item)
+            .collect()
+    }
+
+    pub fn shows(&self, widget: NotchWidget) -> bool {
+        self.widget_list()
+            .iter()
+            .any(|e| e.item == widget && e.shown)
+    }
+
+    pub fn set_widget_shown(&mut self, widget: NotchWidget, shown: bool) {
+        set_shown(&mut self.widgets, &NOTCH_WIDGETS, widget, shown);
+    }
+
+    pub fn set_tile_shown(&mut self, tile: NotchTile, shown: bool) {
+        set_shown(&mut self.tiles, &NOTCH_TILES, tile, shown);
+    }
+
+    /// Moves a widget one place up (`-1`) or down (`1`).
+    pub fn move_widget(&mut self, widget: NotchWidget, by: i32) -> bool {
+        move_item(&mut self.widgets, &NOTCH_WIDGETS, widget, by)
+    }
+
+    /// Moves a tile one place earlier (`-1`) or later (`1`).
+    pub fn move_tile(&mut self, tile: NotchTile, by: i32) -> bool {
+        move_item(&mut self.tiles, &NOTCH_TILES, tile, by)
     }
 }
 
@@ -102,7 +266,12 @@ mod tests {
         assert_eq!(s.position, NotchPosition::Top);
         assert_eq!(s.alignment, NotchAlignment::Center);
         assert!(s.enabled && s.show_caffeinate && s.show_copies && !s.show_snippets);
-        assert!(s.show_media, "sound and brightness are on by default");
+        assert_eq!(
+            s.panel_widgets(),
+            NOTCH_WIDGETS.to_vec(),
+            "every widget by default"
+        );
+        assert_eq!(s.panel_tiles(), NOTCH_TILES.to_vec());
         assert_eq!(s.shortcut, DEFAULT_NOTCH_SHORTCUT);
         assert_eq!(s.without_notch, NotchWithoutNotch::FloatingPill);
     }
@@ -126,6 +295,57 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<NotchSettings>(&json).expect("parse"),
             s
+        );
+    }
+
+    #[test]
+    fn widgets_hide_and_reorder() {
+        let mut s = NotchSettings::default();
+        s.set_widget_shown(NotchWidget::Sound, false);
+        assert!(!s.shows(NotchWidget::Sound));
+        assert!(s.move_widget(NotchWidget::LastCopied, -1));
+        assert_eq!(
+            s.panel_widgets(),
+            vec![
+                NotchWidget::Caffeinate,
+                NotchWidget::LastCopied,
+                NotchWidget::QuickLaunch
+            ]
+        );
+        // Hidden widgets keep their place in the order.
+        assert_eq!(s.widget_list()[1].item, NotchWidget::Sound);
+        assert!(!s.move_widget(NotchWidget::Caffeinate, -1), "already first");
+
+        s.set_tile_shown(NotchTile::Notes, false);
+        assert!(s.move_tile(NotchTile::Quicklinks, -1));
+        assert_eq!(
+            s.panel_tiles(),
+            vec![
+                NotchTile::Clipboard,
+                NotchTile::Snippets,
+                NotchTile::Quicklinks
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_or_duplicated_lists_are_completed() {
+        let s: NotchSettings = serde_json::from_str(
+            r#"{"widgets":[{"item":"last_copied","shown":true},{"item":"last_copied","shown":false},{"item":"sound","shown":false}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            s.panel_widgets(),
+            vec![
+                NotchWidget::LastCopied,
+                NotchWidget::Caffeinate,
+                NotchWidget::QuickLaunch
+            ]
+        );
+        let json = serde_json::to_string(&NotchSettings::default()).expect("json");
+        assert!(
+            json.contains(r#"{"item":"quick_launch","shown":true}"#),
+            "{json}"
         );
     }
 }
