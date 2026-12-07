@@ -13,6 +13,9 @@
 //!   (BetterDisplay, for display brightness) without launching a process.
 //! - [`output_volume`] / [`set_output_volume`] / [`set_output_muted`]: CoreAudio property calls
 //!   on the default output device.
+//! - [`cpu_ticks`] / [`memory_usage`] / [`process_usage`]: read-only `host_statistics`,
+//!   `host_statistics64` and `proc_pid_rusage` counters for the System Monitor. These are
+//!   plain syscalls and work from any thread; the app decides when to sample.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
@@ -22,6 +25,8 @@
 mod geometry;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod usage;
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
@@ -193,6 +198,68 @@ pub fn on_distributed_notification(
     }
 }
 
+/// Cumulative CPU ticks across all cores since boot. Usage over an interval is
+/// `Δbusy / Δtotal` between two samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTicks {
+    pub busy: u64,
+    pub total: u64,
+}
+
+/// System memory in bytes: `used` matches Activity Monitor's "Memory Used" (app memory +
+/// wired + compressed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// One process's cumulative CPU time and current memory footprint (Activity Monitor's
+/// "Memory" column).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessUsage {
+    pub cpu_time_ns: u64,
+    pub footprint_bytes: u64,
+}
+
+/// Cumulative system CPU ticks, or `None` on failure or other platforms.
+pub fn cpu_ticks() -> Option<CpuTicks> {
+    #[cfg(target_os = "macos")]
+    {
+        usage::cpu_ticks()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// System memory use, or `None` on failure or other platforms.
+pub fn memory_usage() -> Option<MemoryUsage> {
+    #[cfg(target_os = "macos")]
+    {
+        usage::memory()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// CPU time and memory of the process `pid`, or `None` when it is gone, belongs to another
+/// user, or on other platforms.
+#[allow(unused_variables)]
+pub fn process_usage(pid: i32) -> Option<ProcessUsage> {
+    #[cfg(target_os = "macos")]
+    {
+        usage::process(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +274,22 @@ mod tests {
             assert!(screens().is_empty());
             assert!(!set_shows_in_fullscreen(1, false));
             assert!(on_distributed_notification("launch.test", |_| {}).is_none());
+        });
+        handle.join().expect("no panic off the main thread");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn usage_counters_read_real_values_from_any_thread() {
+        let handle = std::thread::spawn(|| {
+            let a = cpu_ticks().expect("host CPU ticks");
+            assert!(a.total > 0 && a.busy <= a.total);
+            let mem = memory_usage().expect("host memory");
+            assert!(mem.total_bytes > 0);
+            assert!(mem.used_bytes > 0 && mem.used_bytes <= mem.total_bytes);
+            let me = process_usage(std::process::id() as i32).expect("own rusage");
+            assert!(me.footprint_bytes > 0);
+            assert!(process_usage(-1).is_none(), "bad PID fails cleanly");
         });
         handle.join().expect("no panic off the main thread");
     }
