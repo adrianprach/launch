@@ -33,7 +33,7 @@ Everything lives in `~/Library/Application Support/Launch`.
 
 ### Permissions
 
-Pasting into other apps and snippet keyword expansion need **Accessibility**, and keyword expansion also needs **Input Monitoring**. Settings shows what's missing and has a button to grant it. My Schedule asks for Calendar access the first time you open it. If a permission stops working after an update, remove Launch from that list in **System Settings → Privacy & Security** and add it again.
+Pasting into other apps and snippet keyword expansion need **Accessibility**, and keyword expansion also needs **Input Monitoring**. My Schedule can read your **Calendar**. Run **Set Up Permissions** from the launcher (or open Settings → Permissions) and click **Allow All**: Launch asks for everything at once and shows each one's status, so you only have to switch Launch on in each list. If a permission stops working after an update, remove Launch from that list in **System Settings → Privacy & Security** and add it again.
 
 ## Install
 
@@ -64,6 +64,8 @@ cargo test --workspace --release
 ```
 
 Point `LAUNCH_DATA_DIR` at a temp folder while developing so you don't touch your real data.
+
+macOS ties Accessibility and Input Monitoring to the app's signature, and ad-hoc signatures change on every build. Run `./scripts/make-signing-cert.sh` once to create a local signing certificate; `build-app.sh` and `update-app.sh` then use it automatically and your permissions survive rebuilds.
 
 ## Packaging
 

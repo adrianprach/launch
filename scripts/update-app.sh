@@ -26,9 +26,10 @@ Options:
   -h, --help      Show this help message.
 
 Environment:
-  LAUNCH_SIGN_IDENTITY  Signing identity (default: ad-hoc). A stable identity keeps macOS
-                        privacy grants (Accessibility, Input Monitoring) across updates;
-                        with ad-hoc signing macOS may ask for them again.
+  LAUNCH_SIGN_IDENTITY  Signing identity. Default: "Launch Local Signing" if present (create it
+                        once with scripts/make-signing-cert.sh), else ad-hoc. A stable identity
+                        keeps macOS privacy grants (Accessibility, Input Monitoring) across
+                        updates; with ad-hoc signing they're lost on every rebuild.
 EOF
 }
 

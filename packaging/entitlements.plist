@@ -9,9 +9,10 @@
   - No JIT / unsigned executable memory / library-validation bypass (pure static
     Rust binary linking only Apple system frameworks).
   - No network.client (Launch makes zero background or runtime network calls).
-  - No camera or microphone entitlements. Calendar access is requested at
-    runtime through EventKit (TCC) for My Schedule; no calendar entitlement is
-    required outside the App Sandbox.
+  - No camera or microphone entitlements.
+  - com.apple.security.personal-information.calendars: the hardened runtime
+    blocks EventKit without it. My Schedule still asks through the usual TCC
+    prompt and only reads events.
   - com.apple.security.automation.apple-events lets hardened-runtime builds send
     standard Apple Events to loginwindow and Finder for macOS system commands
     (Log Out, Restart, Shut Down, Sleep, Empty Trash), and to Music and Spotify for
@@ -22,6 +23,8 @@
 -->
 <dict>
     <key>com.apple.security.automation.apple-events</key>
+    <true/>
+    <key>com.apple.security.personal-information.calendars</key>
     <true/>
 </dict>
 </plist>
