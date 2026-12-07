@@ -59,6 +59,8 @@ pub const DEFAULT_NOTCH_SHORTCUT: &str = "alt+shift+space";
 pub enum NotchWidget {
     /// The Caffeinate card, duration chips and "Display on".
     Caffeinate,
+    /// The track Music or Spotify is playing, with artwork and transport buttons.
+    NowPlaying,
     /// Volume and (through BetterDisplay) display brightness sliders.
     Sound,
     /// The quick-launch tiles.
@@ -68,8 +70,9 @@ pub enum NotchWidget {
 }
 
 /// Every widget, in the default order.
-pub const NOTCH_WIDGETS: [NotchWidget; 4] = [
+pub const NOTCH_WIDGETS: [NotchWidget; 5] = [
     NotchWidget::Caffeinate,
+    NotchWidget::NowPlaying,
     NotchWidget::Sound,
     NotchWidget::QuickLaunch,
     NotchWidget::LastCopied,
@@ -79,6 +82,7 @@ impl NotchWidget {
     pub fn label(self) -> &'static str {
         match self {
             NotchWidget::Caffeinate => "Caffeinate controls",
+            NotchWidget::NowPlaying => "Now playing",
             NotchWidget::Sound => "Sound and brightness",
             NotchWidget::QuickLaunch => "Quick launch tiles",
             NotchWidget::LastCopied => "Last copied",
@@ -303,6 +307,7 @@ mod tests {
         let mut s = NotchSettings::default();
         s.set_widget_shown(NotchWidget::Sound, false);
         assert!(!s.shows(NotchWidget::Sound));
+        s.set_widget_shown(NotchWidget::NowPlaying, false);
         assert!(s.move_widget(NotchWidget::LastCopied, -1));
         assert_eq!(
             s.panel_widgets(),
@@ -313,7 +318,7 @@ mod tests {
             ]
         );
         // Hidden widgets keep their place in the order.
-        assert_eq!(s.widget_list()[1].item, NotchWidget::Sound);
+        assert_eq!(s.widget_list()[2].item, NotchWidget::Sound);
         assert!(!s.move_widget(NotchWidget::Caffeinate, -1), "already first");
 
         s.set_tile_shown(NotchTile::Notes, false);
@@ -334,11 +339,13 @@ mod tests {
             r#"{"widgets":[{"item":"last_copied","shown":true},{"item":"last_copied","shown":false},{"item":"sound","shown":false}]}"#,
         )
         .expect("parse");
+        // Widgets missing from saved prefs (like one added in a later version) come at the end.
         assert_eq!(
             s.panel_widgets(),
             vec![
                 NotchWidget::LastCopied,
                 NotchWidget::Caffeinate,
+                NotchWidget::NowPlaying,
                 NotchWidget::QuickLaunch
             ]
         );

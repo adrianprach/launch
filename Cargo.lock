@@ -1415,6 +1415,7 @@ name = "launch-app"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
+ "image",
  "jiff",
  "launch-clipboard",
  "launch-core",

@@ -10,11 +10,14 @@ use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::time::Duration;
 
-use rune::{Color, Drag, El, Key, KeyEvent, LineCap, Shape, TextStyle, Tx, col, el, row, text};
+use rune::{
+    Color, Drag, El, Key, KeyEvent, LineCap, Shape, SurfaceFit, TextStyle, Tx, col, el, row, text,
+};
 
 use launch_core::{NotchTile, NotchWidget};
 
 use crate::icons::{Glyph, render_glyph, render_tile_glyph};
+use crate::now_playing::{Control, Lookup, Player, Track};
 use crate::theme::{MONO_FAMILY, Palette};
 
 // --- Geometry (points) ------------------------------------------------------------------------
@@ -47,6 +50,10 @@ const SECTION_GAP: f32 = 12.0;
 /// Height of the panel's content below its top padding with the default widgets but no sound row.
 #[cfg(test)]
 const PANEL_CONTENT_H: f32 = CARD_H + CHIPS_H + TILES_H + LAST_H + 3.0 * SECTION_GAP;
+/// The now-playing card: artwork, title and artist, and the transport buttons.
+const NOW_H: f32 = 64.0;
+/// Artwork size in points.
+const ART: f32 = 48.0;
 /// The note shown when every widget is hidden.
 const EMPTY_H: f32 = 36.0;
 
@@ -220,6 +227,9 @@ pub enum NotchCommand {
         display_id: u32,
         level: f32,
     },
+    /// Ask Music and Spotify what they're playing (the panel opened, or a player changed).
+    RefreshNowPlaying,
+    Player(Player, Control),
 }
 
 /// This display's brightness as far as the panel knows (it comes from BetterDisplay).
@@ -361,14 +371,22 @@ pub const FOCUS_TILE0: usize = FOCUS_DISPLAY + 1;
 pub const FOCUS_PASTE: usize = FOCUS_TILE0 + QUICK_TARGETS.len();
 pub const FOCUS_VOLUME: usize = FOCUS_PASTE + 1;
 pub const FOCUS_BRIGHTNESS: usize = FOCUS_VOLUME + 1;
+pub const FOCUS_PREV: usize = FOCUS_BRIGHTNESS + 1;
+pub const FOCUS_PLAY: usize = FOCUS_PREV + 1;
+pub const FOCUS_NEXT: usize = FOCUS_PLAY + 1;
 
 /// The panel's focusable controls as rows, top to bottom, for the shown widgets and tiles.
 /// Wide panels put the chips and "Display on" on one row and both sliders on one row; a side
 /// drawer stacks them and lays the tiles out two per row.
-fn focus_rows_for(settings: &NotchSettings, vertical: bool) -> Vec<Vec<usize>> {
+fn focus_rows_for(settings: &NotchSettings, vertical: bool, track: bool) -> Vec<Vec<usize>> {
     let mut rows = Vec::new();
     for widget in settings.panel_widgets() {
         match widget {
+            NotchWidget::NowPlaying => {
+                if track {
+                    rows.push(vec![FOCUS_PREV, FOCUS_PLAY, FOCUS_NEXT]);
+                }
+            }
             NotchWidget::Caffeinate => {
                 rows.push(vec![FOCUS_TOGGLE]);
                 let mut chips: Vec<usize> = (FOCUS_CHIP0..FOCUS_DISPLAY).collect();
@@ -423,7 +441,7 @@ pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
 fn move_focus_for(idx: usize, dx: i32, dy: i32, vertical: bool, media: bool) -> usize {
     let mut settings = NotchSettings::default();
     settings.set_widget_shown(NotchWidget::Sound, media);
-    move_focus_in(&focus_rows_for(&settings, vertical), idx, dx, dy)
+    move_focus_in(&focus_rows_for(&settings, vertical, false), idx, dx, dy)
 }
 
 /// One slider step from `value` in direction `dir`, snapped to the step grid.
@@ -528,6 +546,12 @@ pub struct NotchState {
     /// This display's brightness, through BetterDisplay.
     pub brightness: Brightness,
     brightness_due: Option<f64>,
+    /// What Music or Spotify has loaded, and the clock it was read at.
+    pub now_playing: Lookup,
+    now_playing_at: f64,
+    /// The current track's artwork, shared by every slot and filled by `notch_host`.
+    pub artwork: rune::Pixels,
+    has_artwork: bool,
 }
 
 impl NotchState {
@@ -571,6 +595,10 @@ impl NotchState {
             muted: false,
             brightness: Brightness::Unknown,
             brightness_due: None,
+            now_playing: Lookup::Nothing,
+            now_playing_at: 0.0,
+            artwork: rune::Pixels::new(),
+            has_artwork: false,
         }
     }
 
@@ -624,6 +652,7 @@ impl NotchState {
                 NotchWidget::Caffeinate => {
                     Some(CARD_H + SIDE_CHIPS_H + SIDE_DISPLAY_H + 2.0 * SIDE_GAP)
                 }
+                NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
                 NotchWidget::Sound => Some(2.0 * MEDIA_H + SIDE_GAP),
                 NotchWidget::QuickLaunch if tiles == 0 => None,
                 NotchWidget::QuickLaunch => {
@@ -668,6 +697,7 @@ impl NotchState {
             .into_iter()
             .filter_map(|w| match w {
                 NotchWidget::Caffeinate => Some(CARD_H + SECTION_GAP + CHIPS_H),
+                NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
                 NotchWidget::Sound => Some(MEDIA_H),
                 NotchWidget::QuickLaunch if tiles == 0 => None,
                 NotchWidget::QuickLaunch => Some(TILES_H),
@@ -678,7 +708,88 @@ impl NotchState {
     }
 
     fn focus_rows(&self) -> Vec<Vec<usize>> {
-        focus_rows_for(&self.settings, self.is_vertical_edge())
+        focus_rows_for(
+            &self.settings,
+            self.is_vertical_edge(),
+            matches!(self.now_playing, Lookup::Track(_)),
+        )
+    }
+
+    /// Whether the now-playing card takes room: a track, or a permission note to show.
+    fn has_player_card(&self) -> bool {
+        !matches!(self.now_playing, Lookup::Nothing)
+    }
+
+    fn send(&self, cmd: NotchCommand) {
+        if let Some(sink) = &self.commands {
+            sink(cmd);
+        }
+    }
+
+    /// What Music or Spotify has loaded, from `notch_host`. `clock` is when it was read, so
+    /// the elapsed time can run on while the panel is open.
+    pub fn set_now_playing(&mut self, lookup: Lookup, clock: f64, tx: &mut Tx) {
+        let resize = self.has_player_card() != !matches!(lookup, Lookup::Nothing);
+        self.now_playing = lookup;
+        self.now_playing_at = clock;
+        if self.expanded.is_some() && matches!(self.now_playing, Lookup::Track(ref t) if t.playing)
+        {
+            tx.wake_after(Duration::from_secs(1));
+        }
+        if resize {
+            self.sync(tx);
+        }
+    }
+
+    /// Whether `notch_host` has artwork for the current track in [`NotchState::artwork`].
+    pub fn set_has_artwork(&mut self, has: bool) {
+        self.has_artwork = has;
+    }
+
+    /// A player says its track or state changed: ask again if the panel is showing.
+    pub fn on_player_changed(&mut self) {
+        if self.expanded.is_some() && self.settings.shows(NotchWidget::NowPlaying) {
+            self.send(NotchCommand::RefreshNowPlaying);
+        }
+    }
+
+    /// Seconds into the track now, counting on from when it was read while it plays.
+    fn track_position(&self, t: &Track) -> f64 {
+        let run = if t.playing {
+            (self.last_clock - self.now_playing_at).max(0.0)
+        } else {
+            0.0
+        };
+        let pos = t.position + run;
+        if t.duration > 0.0 {
+            pos.min(t.duration)
+        } else {
+            pos
+        }
+    }
+
+    fn player_control(&mut self, control: Control) {
+        let Lookup::Track(t) = &mut self.now_playing else {
+            return;
+        };
+        let player = t.player;
+        if control == Control::PlayPause {
+            // Show the new state now; the player's change notification confirms it.
+            t.position = (t.position
+                + if t.playing {
+                    (self.last_clock - self.now_playing_at).max(0.0)
+                } else {
+                    0.0
+                })
+            .min(if t.duration > 0.0 {
+                t.duration
+            } else {
+                f64::MAX
+            });
+            t.playing = !t.playing;
+            self.now_playing_at = self.last_clock;
+        }
+        self.send(NotchCommand::Player(player, control));
     }
 
     /// Where keyboard focus starts when the panel opens: its first control.
@@ -692,6 +803,9 @@ impl NotchState {
 
     /// The panel just opened: refresh volume and ask for this display's brightness.
     fn on_opened(&mut self, clock: f64, tx: &mut Tx) {
+        if self.settings.shows(NotchWidget::NowPlaying) {
+            self.send(NotchCommand::RefreshNowPlaying);
+        }
         if !self.settings.shows(NotchWidget::Sound) {
             return;
         }
@@ -1131,6 +1245,15 @@ impl NotchState {
             }
         }
 
+        // The elapsed time runs on once a second, only while the panel shows a playing track.
+        if self.expanded.is_some()
+            && self.settings.shows(NotchWidget::NowPlaying)
+            && matches!(&self.now_playing, Lookup::Track(t) if t.playing)
+        {
+            changed = true;
+            tx.wake_after(Duration::from_secs(1));
+        }
+
         if let Some(due) = self.leave_due {
             if self.hovering || self.expanded.is_none() {
                 self.leave_due = None;
@@ -1274,6 +1397,15 @@ impl NotchState {
             }
             FOCUS_BRIGHTNESS => {
                 self.focus = idx;
+                return;
+            }
+            FOCUS_PREV | FOCUS_PLAY | FOCUS_NEXT => {
+                self.focus = idx;
+                self.player_control(match idx {
+                    FOCUS_PREV => Control::Previous,
+                    FOCUS_NEXT => Control::Next,
+                    _ => Control::PlayPause,
+                });
                 return;
             }
             _ => NotchCommand::PasteLastCopied,
@@ -1965,6 +2097,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         for widget in &widgets {
             let part = match widget {
                 NotchWidget::Caffeinate => caffeinate.take(),
+                NotchWidget::NowPlaying => now_playing_card(s, p),
                 NotchWidget::Sound => Some(media_controls(s, p, true)),
                 NotchWidget::QuickLaunch => tiles_grid.take(),
                 NotchWidget::LastCopied => last_row.take(),
@@ -2044,6 +2177,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
     for widget in &widgets {
         let part = match widget {
             NotchWidget::Caffeinate => caffeinate.take(),
+            NotchWidget::NowPlaying => now_playing_card(s, p),
             NotchWidget::Sound => Some(media_controls(s, p, false)),
             NotchWidget::QuickLaunch => tiles_row.take(),
             NotchWidget::LastCopied => last_row.take(),
@@ -2056,6 +2190,195 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         panel = panel.child(empty_note());
     }
     panel
+}
+
+/// `m:ss` (or `h:mm:ss`) for a track time.
+fn track_time(secs: f64) -> String {
+    let t = secs.max(0.0).floor() as u64;
+    let (h, m, s) = (t / 3600, (t / 60) % 60, t % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn transport_button(
+    s: &NotchState,
+    p: &Palette,
+    idx: usize,
+    glyph: Glyph,
+    a11y: &str,
+    size: f32,
+) -> El {
+    let on = s.keyboard_focus && s.focus == idx;
+    focus_ring(on, p, 15.0)(
+        el().key(format!("notch-player-{idx}"))
+            .role("button")
+            .label(a11y)
+            .size(30.0, 30.0)
+            .shrink()
+            .center()
+            .radius(15.0)
+            .hover(white(0.12))
+            .child(render_glyph(glyph, size, white(0.9)))
+            .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
+    )
+}
+
+/// The track Music or Spotify has loaded: artwork (Music only), title, artist and album, the
+/// elapsed time, and previous / play-pause / next. `None` when no player has a track.
+fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
+    let art_placeholder = || {
+        el().size(ART, ART)
+            .shrink()
+            .radius(9.0)
+            .fill(white(0.1))
+            .center()
+            .child(render_glyph(Glyph::Music, 22.0, white(0.6)))
+    };
+    let card = || {
+        row()
+            .key("notch-now-playing")
+            .h(NOW_H)
+            .pl(8.0)
+            .pr(10.0)
+            .gap(12.0)
+            .center_y()
+            .radius(14.0)
+            .fill(white(0.07))
+    };
+    let track = match &s.now_playing {
+        Lookup::Nothing => return None,
+        Lookup::NotPermitted(player) => {
+            return Some(
+                card().child(art_placeholder()).child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(label(
+                            format!("Allow Launch to read {}", player.label()),
+                            13.5,
+                            600.0,
+                            white(0.92),
+                        ))
+                        .child(
+                            text("System Settings → Privacy & Security → Automation")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(white(0.55))
+                                .truncate()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                ),
+            );
+        }
+        Lookup::Track(t) => t,
+    };
+
+    let art = if s.has_artwork && track.player == Player::Music {
+        el().size(ART, ART)
+            .shrink()
+            .radius(9.0)
+            .clip_rounded(9.0)
+            .pixels_fit(&s.artwork, SurfaceFit::Fill)
+    } else {
+        art_placeholder()
+    };
+    let subtitle = [track.artist.as_str(), track.album.as_str()]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+    let subtitle = if subtitle.is_empty() {
+        track.player.label().to_owned()
+    } else {
+        subtitle
+    };
+
+    let pos = s.track_position(track);
+    let time_style = TextStyle::new(10.5, 500.0).features("'tnum' 1");
+    let progress = if track.duration > 0.0 {
+        let frac = (pos / track.duration).clamp(0.0, 1.0) as f32;
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(text(track_time(pos)).font(time_style).color(white(0.5)))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .h(3.0)
+                    .radius(1.5)
+                    .clip_rounded(1.5)
+                    .fill(white(0.15))
+                    .child(el().w_frac(frac).h_full().fill(white(0.75))),
+            )
+            .child(
+                text(format!("-{}", track_time(track.duration - pos)))
+                    .font(time_style)
+                    .color(white(0.5)),
+            )
+    } else {
+        row().child(text(track_time(pos)).font(time_style).color(white(0.5)))
+    };
+
+    let info = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(track.title.clone())
+                .font(TextStyle::new(13.5, 600.0))
+                .color(white(0.95))
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(subtitle)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(white(0.55))
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(progress);
+
+    let controls = row()
+        .gap(2.0)
+        .center_y()
+        .shrink()
+        .child(transport_button(
+            s,
+            p,
+            FOCUS_PREV,
+            Glyph::Previous,
+            "Previous track",
+            17.0,
+        ))
+        .child(transport_button(
+            s,
+            p,
+            FOCUS_PLAY,
+            if track.playing {
+                Glyph::Pause
+            } else {
+                Glyph::Play
+            },
+            if track.playing { "Pause" } else { "Play" },
+            19.0,
+        ))
+        .child(transport_button(
+            s,
+            p,
+            FOCUS_NEXT,
+            Glyph::Next,
+            "Next track",
+            17.0,
+        ));
+
+    Some(card().child(art).child(info).child(controls))
 }
 
 /// Shown when every widget is hidden, so the panel never opens blank.
@@ -2237,7 +2560,7 @@ fn scene_backdrop(s: &NotchState, overlay: El) -> El {
 
 // --- Headless preview ---------------------------------------------------------------------------
 
-pub const PREVIEW_SIZE: (f32, f32) = (900.0, 500.0);
+pub const PREVIEW_SIZE: (f32, f32) = (900.0, 580.0);
 const PREVIEW_NOTCH: (f32, f32) = (188.0, 37.0);
 
 impl NotchState {
@@ -2328,6 +2651,35 @@ fn load_edge_scene(s: &mut NotchState, edge: NotchPosition, alignment: NotchAlig
     });
 }
 
+/// A playing Music track with generated artwork, for the preview scenes.
+fn load_player(s: &mut NotchState) {
+    s.now_playing = Lookup::Track(Track {
+        player: Player::Music,
+        playing: true,
+        title: "Weightless Afternoon".into(),
+        artist: "The Quiet Hours".into(),
+        album: "Low Light".into(),
+        duration: 245.0,
+        position: 83.0,
+        id: "scene".into(),
+    });
+    let n = 96u32;
+    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let t = (x + y) as f32 / (2 * n) as f32;
+            rgba.extend_from_slice(&[
+                (240.0 - 120.0 * t) as u8,
+                (120.0 + 40.0 * t) as u8,
+                (90.0 + 140.0 * t) as u8,
+                255,
+            ]);
+        }
+    }
+    s.artwork.set(n, n, rgba);
+    s.has_artwork = true;
+}
+
 /// A rearranged panel for the preview scenes.
 fn customize(s: &mut NotchState) {
     s.settings.move_widget(NotchWidget::Sound, -1);
@@ -2407,6 +2759,27 @@ pub fn build_preview_app() -> rune::App<NotchState> {
             ("notch-right-expanded", |s| {
                 load_edge_scene(s, NotchPosition::Right, NotchAlignment::Center);
                 timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-player", |s| {
+                load_scene(s, false);
+                timed(s, 18, 42);
+                load_player(s);
+                s.expanded = Some(OpenedBy::Hotkey);
+                s.keyboard_focus = true;
+                s.focus = FOCUS_PLAY;
+                s.settle();
+            }),
+            ("notch-left-player", |s| {
+                load_edge_scene(s, NotchPosition::Left, NotchAlignment::Center);
+                load_player(s);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-player-permission", |s| {
+                load_scene(s, false);
+                s.now_playing = Lookup::NotPermitted(Player::Spotify);
                 s.expanded = Some(OpenedBy::Hover);
                 s.settle();
             }),
@@ -2678,7 +3051,7 @@ mod tests {
     fn rows(vertical: bool, media: bool) -> Vec<Vec<usize>> {
         let mut settings = NotchSettings::default();
         settings.set_widget_shown(NotchWidget::Sound, media);
-        focus_rows_for(&settings, vertical)
+        focus_rows_for(&settings, vertical, false)
     }
 
     #[test]
@@ -2716,9 +3089,95 @@ mod tests {
 
         // Side drawer: three tiles make two rows, the last one alone.
         s.settings.set_tile_shown(NotchTile::Notes, true);
-        let side = focus_rows_for(&s.settings, true);
+        let side = focus_rows_for(&s.settings, true, false);
         assert_eq!(side.len(), 3);
         assert_eq!(side[1].len(), 1);
+    }
+
+    fn playing(s: &mut NotchState, position: f64) {
+        s.now_playing = Lookup::Track(Track {
+            player: Player::Music,
+            playing: true,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: 200.0,
+            position,
+            id: "1".into(),
+        });
+    }
+
+    #[test]
+    fn player_card_shows_only_with_a_track_or_a_permission_note() {
+        let mut s = state(NOTCH);
+        s.expanded = Some(OpenedBy::Click);
+        s.settle();
+        let without = s.frame.expect("shown").h;
+        assert!(!s.focus_rows().iter().any(|r| r.contains(&FOCUS_PLAY)));
+
+        playing(&mut s, 0.0);
+        s.settle();
+        assert_eq!(s.frame.expect("shown").h, without + NOW_H + SECTION_GAP);
+        // Right under the Caffeinate rows, by default.
+        assert_eq!(s.focus_rows()[2], vec![FOCUS_PREV, FOCUS_PLAY, FOCUS_NEXT]);
+
+        // A permission note takes the room but has no buttons.
+        s.now_playing = Lookup::NotPermitted(Player::Music);
+        s.settle();
+        assert_eq!(s.frame.expect("shown").h, without + NOW_H + SECTION_GAP);
+        assert!(!s.focus_rows().iter().any(|r| r.contains(&FOCUS_PLAY)));
+
+        // Hidden in Settings: no room even with a track.
+        playing(&mut s, 0.0);
+        s.settings.set_widget_shown(NotchWidget::NowPlaying, false);
+        s.settle();
+        assert_eq!(s.frame.expect("shown").h, without);
+    }
+
+    #[test]
+    fn transport_buttons_send_commands_and_play_pause_flips_at_once() {
+        let mut s = state(NOTCH);
+        let sent = with_sink(&mut s);
+        playing(&mut s, 50.0);
+        s.now_playing_at = 10.0;
+        s.last_clock = 14.0;
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert_eq!(s.track_position(t), 54.0, "time runs on while playing");
+
+        s.player_control(Control::PlayPause);
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert!(!t.playing);
+        s.last_clock = 30.0;
+        assert_eq!(s.track_position(t), 54.0, "and stops when paused");
+
+        s.player_control(Control::Next);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                NotchCommand::Player(Player::Music, Control::PlayPause),
+                NotchCommand::Player(Player::Music, Control::Next)
+            ]
+        );
+        // The position never runs past the end.
+        playing(&mut s, 199.0);
+        s.now_playing_at = 0.0;
+        s.last_clock = 60.0;
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert_eq!(s.track_position(t), 200.0);
+    }
+
+    #[test]
+    fn track_times_read_like_a_player() {
+        assert_eq!(track_time(0.0), "0:00");
+        assert_eq!(track_time(83.9), "1:23");
+        assert_eq!(track_time(3725.0), "1:02:05");
+        assert_eq!(track_time(-3.0), "0:00");
     }
 
     #[test]

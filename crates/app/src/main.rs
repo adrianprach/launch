@@ -7,6 +7,7 @@ mod icons;
 mod notch;
 mod notch_host;
 mod notes_view;
+mod now_playing;
 mod platform_dialogs;
 mod process_view;
 mod processes;
@@ -2950,11 +2951,13 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
         launcher.update(move |s, tx| {
             let now = s.current_now_secs();
             match cmd {
-                // Sound and brightness are handled in notch_host before reaching here.
+                // Sound, brightness and the player are handled in notch_host before reaching here.
                 notch::NotchCommand::RefreshMedia { .. }
                 | notch::NotchCommand::SetVolume(_)
                 | notch::NotchCommand::SetMuted(_)
-                | notch::NotchCommand::SetBrightness { .. } => {}
+                | notch::NotchCommand::SetBrightness { .. }
+                | notch::NotchCommand::RefreshNowPlaying
+                | notch::NotchCommand::Player(..) => {}
                 notch::NotchCommand::ToggleCaffeinate => {
                     s.caffeine.toggle(
                         s.prefs.caffeinate_default_duration,

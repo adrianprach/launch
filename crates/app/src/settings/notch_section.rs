@@ -40,6 +40,10 @@ pub(super) const KEYWORDS: &[&str] = &[
     "reorder",
     "last copied",
     "quick launch",
+    "music",
+    "spotify",
+    "now playing",
+    "player",
 ];
 
 pub(super) const ROW_LABELS: &[&str] = &[
@@ -53,6 +57,7 @@ pub(super) const ROW_LABELS: &[&str] = &[
     "Copy confirmations",
     "Snippet expansions",
     "Caffeinate controls",
+    "Now playing",
     "Sound and brightness",
     "Quick launch tiles",
     "Last copied",
@@ -328,6 +333,9 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
 fn widget_hint(widget: NotchWidget) -> &'static str {
     match widget {
         NotchWidget::Caffeinate => "Keep-awake switch, durations and Display on",
+        NotchWidget::NowPlaying => {
+            "What Music or Spotify is playing, with previous, play/pause and next"
+        }
         NotchWidget::Sound => "Volume and mute; display brightness needs BetterDisplay running",
         NotchWidget::QuickLaunch => "Open Clipboard, Snippets, Notes or Quicklinks",
         NotchWidget::LastCopied => "Your newest clipboard item, pasted on click",
@@ -337,6 +345,7 @@ fn widget_hint(widget: NotchWidget) -> &'static str {
 fn widget_key(widget: NotchWidget) -> &'static str {
     match widget {
         NotchWidget::Caffeinate => "caffeinate",
+        NotchWidget::NowPlaying => "now-playing",
         NotchWidget::Sound => "sound",
         NotchWidget::QuickLaunch => "quick-launch",
         NotchWidget::LastCopied => "last-copied",
