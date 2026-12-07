@@ -1,0 +1,7 @@
+{"events": [
+  {"t": 0.9, "type": "key", "name": "Down"},
+  {"t": 1.9, "type": "key", "name": "Down"},
+  {"t": 2.9, "type": "key", "name": "Down"},
+  {"t": 4.0, "type": "type", "text": "email", "every": 0.09},
+  {"t": 6.2, "type": "mark", "name": "end"}
+]}

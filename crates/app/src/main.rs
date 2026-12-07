@@ -6200,8 +6200,20 @@ fn main() {
     let notes_shortcut_id = Arc::new(Mutex::new(None));
     let shortcut_registry = Arc::new(Mutex::new(ShortcutRegistry::default()));
 
-    let mut catalog = AppCatalog::discover_in(&initial_prefs.app_search_paths);
-    if catalog.items.is_empty() && initial_prefs.app_search_paths == default_app_search_paths() {
+    // Headless scenes always list the sample apps, so snapshots and recordings look the same
+    // on every machine and never show what's installed on this one.
+    let mut catalog = if headless {
+        AppCatalog {
+            items: Vec::new(),
+            discovery_ms: 0.0,
+        }
+    } else {
+        AppCatalog::discover_in(&initial_prefs.app_search_paths)
+    };
+    if headless
+        || (catalog.items.is_empty()
+            && initial_prefs.app_search_paths == default_app_search_paths())
+    {
         catalog.items = apps::sample_apps();
     }
     let app_count = catalog.items.len();
@@ -6440,6 +6452,8 @@ fn main() {
                         launch_search::currency::set_enabled(true);
                         launch_search::currency::set_rates(rates);
                     }
+                    // Keep it on when setup applies the preference after the scene.
+                    s.prefs.currency_conversion = true;
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "100 usd to eur", false);
                 }),

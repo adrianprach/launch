@@ -31,6 +31,19 @@ It also ships with a few themes and can load any Ghostty theme, or follow your G
 
 Everything lives in `~/Library/Application Support/Launch`.
 
+### See it in action
+
+Short clips of the real launcher (click one to play it):
+
+| | |
+|---|---|
+| [![Answers: math, units, currency and dates](docs/demos/answers.png)](docs/demos/answers.mp4) | [![Clipboard history](docs/demos/clipboard.png)](docs/demos/clipboard.mp4) |
+| [![Snippets](docs/demos/snippets.png)](docs/demos/snippets.mp4) | [![Dictionary](docs/demos/define.png)](docs/demos/define.mp4) |
+| [![Emoji & symbols](docs/demos/emoji.png)](docs/demos/emoji.mp4) | [![System Monitor](docs/demos/system.png)](docs/demos/system.mp4) |
+| [![Open Ports](docs/demos/ports.png)](docs/demos/ports.mp4) | [![Themes](docs/demos/themes.png)](docs/demos/themes.mp4) |
+
+They're recorded headless with sample data and framed with [fframes](https://github.com/dmtrKovalenko/fframes); [demos/](demos/) has the scripts to make them again.
+
 ### Permissions
 
 Pasting into other apps and snippet keyword expansion need **Accessibility**, and keyword expansion also needs **Input Monitoring**. My Schedule can read your **Calendar**. Run **Set Up Permissions** from the launcher (or open Settings → Permissions) and click **Allow All**: Launch asks for everything at once and shows each one's status, so you only have to switch Launch on in each list. If a permission stops working after an update, remove Launch from that list in **System Settings → Privacy & Security** and add it again.

@@ -1,0 +1,7 @@
+{"events": [
+  {"t": 0.05, "type": "key", "name": "a", "cmd": true},
+  {"t": 0.08, "type": "key", "name": "Backspace"},
+  {"t": 0.6, "type": "type", "text": "define ephemeral", "every": 0.07},
+  {"t": 3.4, "type": "key", "name": "Enter"},
+  {"t": 6.4, "type": "mark", "name": "end"}
+]}
