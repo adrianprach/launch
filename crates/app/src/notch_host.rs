@@ -679,9 +679,12 @@ pub fn install<S: 'static>(
             on_space.refresh_displays();
         }));
         for player in crate::now_playing::PLAYERS {
+            let Some(name) = player.changed_notification() else {
+                continue;
+            };
             let on_change = link.clone();
             o.extend(launch_macos_ffi::on_distributed_notification(
-                player.changed_notification(),
+                name,
                 move |_| on_change.on_player_changed(player),
             ));
         }

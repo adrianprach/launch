@@ -51,12 +51,13 @@ pub enum Glyph {
     /// Category grid filter (kept for the glyph sheet; wired when emoji search ships).
     #[allow(dead_code)]
     Grid,
-    Sparkle, // Quick AI
+    Sparkle,   // Quick AI
+    PlayPause, // Notch now playing, state unknown (browser tab)
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 43] = [
+    const ALL: [Glyph; 44] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -100,6 +101,7 @@ impl Glyph {
         Glyph::Smile,
         Glyph::Grid,
         Glyph::Sparkle,
+        Glyph::PlayPause,
     ];
 }
 
@@ -443,6 +445,15 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              M 15 4.5 V 8",
             stroke_w,
             LineCap::Round,
+            color,
+        ),
+        Glyph::PlayPause => shape.fill_svg(
+            "M 3.5 6.6 C 3.5 5.8 4.4 5.4 5 5.8 L 11.6 10.9 C 12.2 11.3 12.2 12.7 11.6 13.1 \
+             L 5 18.2 C 4.4 18.6 3.5 18.2 3.5 17.4 Z \
+             M 14.2 6 H 15.8 C 16.2 6 16.6 6.4 16.6 6.8 V 17.2 C 16.6 17.6 16.2 18 15.8 18 \
+             H 14.2 C 13.8 18 13.4 17.6 13.4 17.2 V 6.8 C 13.4 6.4 13.8 6 14.2 6 Z \
+             M 19.2 6 H 20.8 C 21.2 6 21.6 6.4 21.6 6.8 V 17.2 C 21.6 17.6 21.2 18 20.8 18 \
+             H 19.2 C 18.8 18 18.4 17.6 18.4 17.2 V 6.8 C 18.4 6.4 18.8 6 19.2 6 Z",
             color,
         ),
         Glyph::Activity => shape.stroke_svg(
