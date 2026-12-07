@@ -1,0 +1,14 @@
+{"events": [
+  {"t": 0.05, "type": "key", "name": "a", "cmd": true},
+  {"t": 0.08, "type": "key", "name": "Backspace"},
+  {"t": 0.7, "type": "type", "text": "(12*7)+15%", "every": 0.075},
+  {"t": 2.9, "type": "key", "name": "a", "cmd": true},
+  {"t": 2.95, "type": "type", "text": "10 km in miles", "every": 0.065},
+  {"t": 5.4, "type": "key", "name": "a", "cmd": true},
+  {"t": 5.45, "type": "type", "text": "100 usd to eur", "every": 0.065},
+  {"t": 7.9, "type": "key", "name": "a", "cmd": true},
+  {"t": 7.95, "type": "type", "text": "days until dec 25", "every": 0.065},
+  {"t": 10.6, "type": "key", "name": "a", "cmd": true},
+  {"t": 10.65, "type": "type", "text": "time in tokyo", "every": 0.065},
+  {"t": 13.0, "type": "mark", "name": "end"}
+]}
