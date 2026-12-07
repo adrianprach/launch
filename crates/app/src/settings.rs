@@ -3773,7 +3773,7 @@ fn render_about_section(p: &Palette) -> Vec<El> {
                         )
                         .child(
                             el().px(6.0).py(2.0).radius(5.0).fill(p.badge_bg).child(
-                                text("v0.1.0")
+                                text(concat!("v", env!("CARGO_PKG_VERSION")))
                                     .font(TextStyle::new(11.0, 500.0).family(MONO_FAMILY))
                                     .color(p.text_muted),
                             ),
