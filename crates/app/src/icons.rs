@@ -37,11 +37,12 @@ pub enum Glyph {
     Speaker,     // Notch volume
     SpeakerOff,  // Notch volume, muted
     Sun,         // Notch brightness
+    Activity,    // System Monitor
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 32] = [
+    const ALL: [Glyph; 33] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -74,6 +75,7 @@ impl Glyph {
         Glyph::Speaker,
         Glyph::SpeakerOff,
         Glyph::Sun,
+        Glyph::Activity,
     ];
 }
 
@@ -362,6 +364,12 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
             "M 20.4 12 A 8.4 8.4 0 1 0 3.6 12 A 8.4 8.4 0 1 0 20.4 12 Z \
              M 9.2 9.2 L 14.8 14.8 \
              M 14.8 9.2 L 9.2 14.8",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Activity => shape.stroke_svg(
+            "M 3 12 H 7 L 9.5 5 L 14.5 19 L 17 12 H 21",
             stroke_w,
             LineCap::Round,
             color,

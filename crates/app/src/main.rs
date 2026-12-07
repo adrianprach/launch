@@ -8,6 +8,8 @@ mod notch;
 mod notch_host;
 mod notes_view;
 mod platform_dialogs;
+mod process_view;
+mod processes;
 mod quicklinks_view;
 mod raycast_import;
 mod settings;
@@ -59,6 +61,7 @@ use rune::{
 
 use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
 use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
+use process_view::{ProcessSort, ProcessUi};
 use quicklinks_view::{QuicklinksLink, QuicklinksUi};
 use settings::{SettingsSection, SettingsState, SettingsUiState, settings_view};
 use shortcut_ui::{AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, format_shortcut_hint};
@@ -165,6 +168,20 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: CAFFEINATE_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:system-monitor",
+        title: "System Monitor",
+        subtitle: "CPU & memory use of running apps",
+        glyph: icons::Glyph::Activity,
+        tile_idx: process_view::MONITOR_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:kill-process",
+        title: "Kill Process",
+        subtitle: "Quit or force quit a running app",
+        glyph: icons::Glyph::XCircle,
+        tile_idx: process_view::KILL_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:settings",
         title: "Launch Settings",
         subtitle: "Configure preferences, themes & commands",
@@ -252,6 +269,7 @@ pub(crate) enum LauncherMode {
     Notes,
     Quicklinks,
     Caffeinate,
+    Processes,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -373,6 +391,7 @@ pub struct Launcher {
     seen_quicklink_revision: u64,
     pub(crate) caffeine: CaffeinateLink,
     pub(crate) caff: CaffeinateUi,
+    pub(crate) procs: ProcessUi,
     seen_caffeine_revision: u64,
     pub(crate) caff_top: Option<SearchItem>,
     /// Virtual notch overlays: toasts, Caffeinate status, panel hotkey.
@@ -538,6 +557,31 @@ fn builtin_command_items(
                 ],
                 Action::Decaffeinate,
                 "caff",
+            ),
+            "builtin:system-monitor" => (
+                vec![
+                    "system monitor".to_owned(),
+                    "activity monitor".to_owned(),
+                    "cpu".to_owned(),
+                    "memory".to_owned(),
+                    "ram".to_owned(),
+                    "usage".to_owned(),
+                    "task manager".to_owned(),
+                ],
+                Action::SystemMonitor,
+                "M",
+            ),
+            "builtin:kill-process" => (
+                vec![
+                    "kill".to_owned(),
+                    "kill process".to_owned(),
+                    "force quit".to_owned(),
+                    "quit app".to_owned(),
+                    "process".to_owned(),
+                    "task manager".to_owned(),
+                ],
+                Action::KillProcess,
+                "K",
             ),
             "builtin:settings" => (
                 vec![
@@ -915,6 +959,7 @@ impl Launcher {
             seen_quicklink_revision: seen_ql_rev,
             caffeine,
             caff: CaffeinateUi::default(),
+            procs: ProcessUi::default(),
             seen_caffeine_revision: seen_caff_rev,
             caff_top: None,
             notch: notch_host::NotchLink::default(),
@@ -1056,6 +1101,12 @@ impl Launcher {
                     tx.focus_when_shown("caff-query", false);
                 }
             }
+            LauncherMode::Processes => {
+                self.procs.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("proc-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1094,6 +1145,7 @@ impl Launcher {
             self.snippet_query.clear();
             self.caff.query.clear();
             self.caff.picked = 0;
+            self.procs.reset();
             self.query.clear();
             self.search.cancel();
             self.clear_all_field_focus();
@@ -1104,6 +1156,10 @@ impl Launcher {
                 self.sync_window_size(tx);
             }
         } else {
+            if self.mode == LauncherMode::Processes {
+                // Apps may have launched or quit while the panel was hidden.
+                self.resume_process_sampling(tx.as_deref_mut());
+            }
             self.refocus_active_input(tx.as_deref_mut());
             if let Some(tx) = tx {
                 self.sync_window_size(tx);
@@ -1242,6 +1298,10 @@ impl Launcher {
             LauncherMode::Caffeinate => {
                 self.caff.query.focused = true;
                 Some("caff-query")
+            }
+            LauncherMode::Processes => {
+                self.procs.query.focused = true;
+                Some("proc-query")
             }
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
@@ -1557,6 +1617,7 @@ impl Launcher {
         self.notes_search.query.focused = false;
         self.ql.clear_focus();
         self.caff.clear_focus();
+        self.procs.query.focused = false;
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -2508,6 +2569,16 @@ impl Launcher {
         )
     }
 
+    /// The icon of the app bundle at `path`, cached like the root list's app icons.
+    pub(crate) fn app_icon_at(&self, path: &Path) -> Option<Image> {
+        let cache = self.icon_cache.as_ref()?;
+        Some(
+            self.icon_lru
+                .borrow_mut()
+                .get_or_load(path.to_path_buf(), |p| cache.app_icon_scaled(p, 22.0, 2.0)),
+        )
+    }
+
     fn refresh_caff_top(&mut self) {
         self.caff_top = caffeinate_view::query_search_item(
             &self.query.text,
@@ -2928,6 +2999,10 @@ fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.snippet_filter_open = false;
     s.caff.query.clear();
     s.caff.picked = 0;
+    s.procs.reset();
+    if s.mode == LauncherMode::Processes {
+        s.mode = LauncherMode::Root;
+    }
     s.exit_snippets_mode(Some(tx));
     s.query.clear();
     let caff_rev = s.caffeine.revision();
@@ -3075,6 +3150,14 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
                 s.record_recent(&item.id.0);
             }
             s.stop_caffeinate(tx);
+        }
+        Some(Action::KillProcess) => {
+            s.record_recent(&item.id.0);
+            s.enter_process_mode(ProcessSort::Name, Some(tx));
+        }
+        Some(Action::SystemMonitor) => {
+            s.record_recent(&item.id.0);
+            s.enter_process_mode(ProcessSort::Cpu, Some(tx));
         }
         Some(Action::SystemCommand(cmd)) => {
             let cmd = *cmd;
@@ -3569,6 +3652,10 @@ enum PanelActionId {
     CaffUntil(i64),
     CaffToggleDisplay,
     CaffStop,
+    ProcQuit,
+    ProcForceQuit,
+    ProcCycleSort,
+    ProcReload,
 }
 
 #[derive(Clone, Debug)]
@@ -3607,6 +3694,8 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::CaffeinateMenu) => "Choose Duration",
         Some(Action::CaffeinateFor(_)) | Some(Action::CaffeinateUntil(_)) => "Keep Awake",
         Some(Action::Decaffeinate) => "Decaffeinate",
+        Some(Action::KillProcess) => "Choose App",
+        Some(Action::SystemMonitor) => "Open Monitor",
         Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
@@ -4056,6 +4145,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
             }
         },
         LauncherMode::Caffeinate => caffeinate_view::caffeinate_panel_actions(s),
+        LauncherMode::Processes => process_view::process_panel_actions(s),
     }
 }
 
@@ -4181,6 +4271,12 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::CaffToggleDisplay
         | PanelActionId::CaffStop) => {
             caffeinate_view::execute_caffeinate_action(s, other, tx);
+        }
+        other @ (PanelActionId::ProcQuit
+        | PanelActionId::ProcForceQuit
+        | PanelActionId::ProcCycleSort
+        | PanelActionId::ProcReload) => {
+            process_view::execute_process_action(s, other, tx);
         }
     }
 }
@@ -4529,6 +4625,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Notes => notes_view::render_notes_search_view(s, &p),
         LauncherMode::Quicklinks => quicklinks_view::render_quicklinks_view(s, &p),
         LauncherMode::Caffeinate => caffeinate_view::render_caffeinate_view(s, &p),
+        LauncherMode::Processes => process_view::render_process_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -4739,6 +4836,16 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.execute_picked_caffeinate_option(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Processes => {
+                if process_view::handle_process_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.kill_picked_process(false);
                     return true;
                 }
                 false
@@ -5472,6 +5579,10 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
+                if s.poll_process_usage(tx) {
+                    tx.instant();
+                    changed = true;
+                }
                 changed
             }),
             scenes: &[
@@ -5609,6 +5720,8 @@ fn main() {
                     "caffeinate-durations",
                     caffeinate_view::load_caffeinate_durations_scene,
                 ),
+                ("kill-process", process_view::load_kill_process_scene),
+                ("system-monitor", process_view::load_system_monitor_scene),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -7188,6 +7301,152 @@ mod tests {
         });
         rt.frame(0.048);
         assert!(!rt.state.caffeine.state_at(now_secs).active);
+    }
+
+    #[test]
+    fn kill_process_command_quits_and_force_quits_picked_app() {
+        let _ = processes::take_requests();
+        let state = test_launcher(apps::sample_apps(), "Kill Process");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Kill Process")
+        );
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt.key(enter.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Processes);
+        let first = rt.state.procs.entries[0].clone();
+        assert_eq!(first.name, "Finder");
+
+        // ↵ quits the picked app and keeps the list open without it.
+        rt.key(enter.clone());
+        rt.frame(0.032);
+        assert_eq!(rt.state.mode, LauncherMode::Processes);
+        assert!(rt.state.procs.entries.iter().all(|e| e.pid != first.pid));
+
+        // Filter, then ⌘↵ force quits the match.
+        rt.state.procs.query = TextEdit::new("terminal");
+        rt.state.procs.query.focused = true;
+        rt.frame(0.048);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.064);
+        assert_eq!(
+            processes::take_requests(),
+            [
+                processes::TerminateRequest {
+                    pid: first.pid,
+                    force: false
+                },
+                processes::TerminateRequest {
+                    pid: 801,
+                    force: true
+                },
+            ]
+        );
+
+        // ⌘R brings the full list back; Esc clears the filter, then leaves the mode.
+        rt.key(KeyEvent {
+            key: Key::Text("r".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.08);
+        assert!(rt.state.procs.entries.iter().any(|e| e.pid == first.pid));
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        rt.key(esc.clone());
+        rt.frame(0.096);
+        assert_eq!(rt.state.mode, LauncherMode::Processes);
+        assert!(rt.state.procs.query.text.is_empty());
+        rt.key(esc);
+        rt.frame(0.112);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+    }
+
+    #[test]
+    fn system_monitor_ranks_apps_by_usage_and_can_quit_them() {
+        let _ = processes::take_requests();
+        let state = test_launcher(apps::sample_apps(), "System Monitor");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("System Monitor")
+        );
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt.key(enter.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Processes);
+        assert_eq!(rt.state.procs.sort, ProcessSort::Cpu);
+        assert_eq!(rt.state.procs.usage.cpu_percent, Some(23.0));
+        assert!(rt.state.procs.usage.memory.is_some());
+
+        // Busiest first: Terminal (41.7 %) is picked, and ↵ quits it.
+        rt.key(enter);
+        rt.frame(0.032);
+        assert_eq!(
+            processes::take_requests(),
+            [processes::TerminateRequest {
+                pid: 801,
+                force: false
+            }]
+        );
+
+        // ⌘S: CPU → Memory puts Safari (1.2 GB) on top.
+        let cmd_s = KeyEvent {
+            key: Key::Text("s".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        rt.key(cmd_s);
+        rt.frame(0.048);
+        assert_eq!(rt.state.procs.sort, ProcessSort::Memory);
+        rt.state.procs.picked = 0;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.064);
+        assert_eq!(
+            processes::take_requests(),
+            [processes::TerminateRequest {
+                pid: 612,
+                force: true
+            }]
+        );
     }
 
     #[test]

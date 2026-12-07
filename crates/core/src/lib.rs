@@ -257,6 +257,10 @@ pub enum Action {
     /// Keep the Mac awake until this Unix time (seconds).
     CaffeinateUntil(i64),
     Decaffeinate,
+    /// Show the running apps to quit or force quit.
+    KillProcess,
+    /// Show running apps with live CPU and memory use.
+    SystemMonitor,
     SystemCommand(SystemCommand),
 }
 
