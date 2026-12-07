@@ -1,26 +1,51 @@
-//! Now playing from Music and Spotify, for the notch.
+//! Now playing from Music, Spotify and YouTube Music in a browser, for the notch.
 //!
 //! macOS's system-wide Now Playing is private (and since macOS 15.4 closed to unentitled apps),
-//! so Launch asks the two players directly with standard Apple Events (`NSAppleEventDescriptor`,
-//! in-process: no child process, no network). Each player broadcasts a distributed notification
-//! when its track or play state changes; `notch_host` listens for those and only then asks, so
-//! nothing polls. Calls block until the player answers (and, the first time, until the person
-//! answers macOS's Automation prompt), so callers run them off the main thread.
+//! so Launch asks the players itself, in-process (no child process, no network):
+//!
+//! - Music and Spotify answer standard Apple Events (`NSAppleEventDescriptor`) for the track,
+//!   play state, position and (Music) artwork, and take previous / play-pause / next. Each
+//!   broadcasts a distributed notification when its track or state changes; `notch_host` asks
+//!   again only then, so nothing polls.
+//! - YouTube Music in a browser: the song comes from its tab title, read through
+//!   Accessibility (`launch_macos_ffi::tab_titles`), and the buttons send the media keys, which
+//!   macOS routes to the browser. Play state and position aren't knowable that way.
+//!
+//! Calls block until the app answers (and, the first time, until the person answers macOS's
+//! Automation prompt), so callers run them off the main thread.
 
 /// A player Launch can read and control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Player {
     Music,
     Spotify,
+    /// music.youtube.com in a browser tab.
+    YouTubeMusic,
 }
 
+/// The players that answer Apple Events and post change notifications.
 pub const PLAYERS: [Player; 2] = [Player::Music, Player::Spotify];
 
+/// Browsers whose tabs are searched for YouTube Music, with the name shown on the card.
+const BROWSERS: [(&str, &str); 8] = [
+    ("app.zen-browser.zen", "Zen"),
+    ("org.mozilla.firefox", "Firefox"),
+    ("com.google.Chrome", "Chrome"),
+    ("com.brave.Browser", "Brave"),
+    ("com.apple.Safari", "Safari"),
+    ("company.thebrowser.Browser", "Arc"),
+    ("com.microsoft.edgemac", "Edge"),
+    ("com.vivaldi.Vivaldi", "Vivaldi"),
+];
+
 impl Player {
-    pub fn bundle_id(self) -> &'static str {
+    /// The app answering Apple Events (`None` for a browser tab).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn bundle_id(self) -> Option<&'static str> {
         match self {
-            Player::Music => "com.apple.Music",
-            Player::Spotify => "com.spotify.client",
+            Player::Music => Some("com.apple.Music"),
+            Player::Spotify => Some("com.spotify.client"),
+            Player::YouTubeMusic => None,
         }
     }
 
@@ -28,30 +53,33 @@ impl Player {
         match self {
             Player::Music => "Music",
             Player::Spotify => "Spotify",
+            Player::YouTubeMusic => "YouTube Music",
         }
     }
 
     /// The distributed notification the player posts when its track or state changes.
-    pub fn changed_notification(self) -> &'static str {
+    pub fn changed_notification(self) -> Option<&'static str> {
         match self {
-            Player::Music => "com.apple.Music.playerInfo",
-            Player::Spotify => "com.spotify.client.PlaybackStateChanged",
+            Player::Music => Some("com.apple.Music.playerInfo"),
+            Player::Spotify => Some("com.spotify.client.PlaybackStateChanged"),
+            Player::YouTubeMusic => None,
         }
     }
 
     /// Event class of the player's own commands (`next track`, `playpause`, …).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn command_class(self) -> [u8; 4] {
         match self {
-            Player::Music => *b"hook",
             Player::Spotify => *b"spfy",
+            Player::Music | Player::YouTubeMusic => *b"hook",
         }
     }
 
     /// Music reports a track's duration in seconds, Spotify in milliseconds.
     fn duration_secs(self, raw: f64) -> f64 {
         match self {
-            Player::Music => raw,
             Player::Spotify => raw / 1000.0,
+            Player::Music | Player::YouTubeMusic => raw,
         }
     }
 }
@@ -88,6 +116,11 @@ pub struct Track {
     pub position: f64,
     /// Stable per track, to fetch artwork only when the track changes.
     pub id: String,
+    /// The browser a YouTube Music tab is in.
+    pub via: Option<&'static str>,
+    /// Whether `playing`, `position` and `duration` are real. A browser tab only gives its
+    /// title, so the card shows a combined play/pause button and no time.
+    pub exact: bool,
 }
 
 /// What asking the players found.
@@ -100,8 +133,9 @@ pub enum Lookup {
     NotPermitted(Player),
 }
 
-/// Which of the players' answers to show: the one playing, else the one that last changed,
-/// else the first with a track. A permission problem shows only when nothing else can.
+/// Which of the players' answers to show: one that is playing, else a YouTube Music tab (its
+/// state is unknown), else the player that last changed, else the first with a track. A
+/// permission problem shows only when nothing else can.
 pub fn choose(answers: Vec<Lookup>, recent: Option<Player>) -> Lookup {
     let mut tracks: Vec<Track> = Vec::new();
     let mut blocked = None;
@@ -115,6 +149,7 @@ pub fn choose(answers: Vec<Lookup>, recent: Option<Player>) -> Lookup {
     let pick = tracks
         .iter()
         .position(|t| t.playing)
+        .or_else(|| tracks.iter().position(|t| !t.exact))
         .or_else(|| tracks.iter().position(|t| Some(t.player) == recent))
         .or(if tracks.is_empty() { None } else { Some(0) });
     match (pick, blocked) {
@@ -129,10 +164,59 @@ pub fn lookup(recent: Option<Player>) -> Lookup {
     if cfg!(test) || rune::is_headless() {
         return Lookup::Nothing;
     }
-    choose(
-        PLAYERS.iter().map(|&p| platform::lookup(p)).collect(),
-        recent,
-    )
+    let mut answers: Vec<Lookup> = PLAYERS.iter().map(|&p| platform::lookup(p)).collect();
+    answers.push(youtube_music_tab());
+    choose(answers, recent)
+}
+
+/// The first YouTube Music tab in a running browser.
+fn youtube_music_tab() -> Lookup {
+    for (bundle_id, browser) in BROWSERS {
+        for pid in platform::pids(bundle_id) {
+            let found = launch_macos_ffi::tab_titles(pid)
+                .iter()
+                .find_map(|t| parse_youtube_music(t));
+            if let Some((title, artist)) = found {
+                return Lookup::Track(Track {
+                    player: Player::YouTubeMusic,
+                    playing: false,
+                    id: format!("{title}\u{1f}{artist}"),
+                    title,
+                    artist,
+                    album: String::new(),
+                    duration: 0.0,
+                    position: 0.0,
+                    via: Some(browser),
+                    exact: false,
+                });
+            }
+        }
+    }
+    Lookup::Nothing
+}
+
+/// The song (and artist, when the title has one) in a YouTube Music tab title such as
+/// `"Song - YouTube Music"` or `"Song • Artist - YouTube Music"`. `None` for other tabs and for
+/// YouTube Music pages with nothing loaded (the title is just `"YouTube Music"`).
+pub fn parse_youtube_music(title: &str) -> Option<(String, String)> {
+    // Some browsers prefix a tab that plays sound.
+    let title = title.trim().trim_start_matches(['▶', '🔊', '🔈']).trim();
+    let rest = [
+        " - YouTube Music",
+        " – YouTube Music",
+        " — YouTube Music",
+        " | YouTube Music",
+    ]
+    .iter()
+    .find_map(|suffix| title.strip_suffix(suffix))?
+    .trim();
+    if rest.is_empty() || rest == "YouTube Music" {
+        return None;
+    }
+    Some(match rest.split_once(" • ") {
+        Some((song, artist)) => (song.trim().to_owned(), artist.trim().to_owned()),
+        None => (rest.to_owned(), String::new()),
+    })
 }
 
 /// Sends a transport command to `player`.
@@ -140,7 +224,10 @@ pub fn control(player: Player, control: Control) {
     if cfg!(test) || rune::is_headless() {
         return;
     }
-    platform::control(player, control);
+    match player {
+        Player::YouTubeMusic => platform::media_key(control),
+        _ => platform::control(player, control),
+    }
 }
 
 /// The current track's artwork as straight RGBA, at most `max_px` on its longer side. Only
@@ -168,8 +255,9 @@ fn decode_artwork(bytes: &[u8], max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(target_os = "macos")]
 mod platform {
     use objc2::rc::{Retained, autoreleasepool};
-    use objc2_app_kit::NSRunningApplication;
-    use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventSendOptions, NSString};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSRunningApplication};
+    use objc2_core_graphics::{CGEvent, CGEventTapLocation};
+    use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventSendOptions, NSPoint, NSString};
 
     use super::{Control, Lookup, Player, Track};
     use crate::system_cmd::four_cc;
@@ -179,11 +267,58 @@ mod platform {
     /// How long to wait for a player; the first call also waits for the permission prompt.
     const TIMEOUT_SECS: f64 = 60.0;
 
+    /// Process ids of the running apps with `bundle_id`.
+    pub(super) fn pids(bundle_id: &str) -> Vec<i32> {
+        autoreleasepool(|_| {
+            NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+                bundle_id,
+            ))
+            .iter()
+            .filter(|app| !app.isTerminated())
+            .map(|app| app.processIdentifier())
+            .filter(|&pid| pid > 0)
+            .collect()
+        })
+    }
+
     fn running(player: Player) -> bool {
-        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &NSString::from_str(player.bundle_id()),
-        );
-        apps.iter().any(|app| !app.isTerminated())
+        player.bundle_id().is_some_and(|id| !pids(id).is_empty())
+    }
+
+    /// `NX_KEYTYPE_PLAY`, and the `NX_KEYTYPE_REWIND` / `NX_KEYTYPE_FAST` codes the keyboard's
+    /// ⏮ / ⏭ keys send.
+    fn media_key_code(control: Control) -> isize {
+        match control {
+            Control::PlayPause => 16,
+            Control::Next => 19,
+            Control::Previous => 20,
+        }
+    }
+
+    /// Presses and releases a media key, as the keyboard's ⏮ ⏯ ⏭ keys do. macOS delivers it to
+    /// whatever is playing (a browser tab included). Needs the Accessibility permission Launch
+    /// already uses for pasting; without it macOS drops the event.
+    pub(super) fn media_key(control: Control) {
+        let code = media_key_code(control);
+        autoreleasepool(|_| {
+            for down in [true, false] {
+                let state: isize = if down { 0xA } else { 0xB };
+                let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                    NSEventType::SystemDefined,
+                    NSPoint::new(0.0, 0.0),
+                    NSEventModifierFlags((state << 8) as usize),
+                    0.0,
+                    0,
+                    None,
+                    8, // NX_SUBTYPE_AUX_CONTROL_BUTTONS
+                    (code << 16) | (state << 8),
+                    -1,
+                );
+                if let Some(cg) = event.and_then(|e| e.CGEvent()) {
+                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cg));
+                }
+            }
+        });
     }
 
     /// `property <code> of <from>` (`from` = the application when `None`).
@@ -245,9 +380,11 @@ mod platform {
         id: [u8; 4],
         direct: Option<&NSAppleEventDescriptor>,
     ) -> Sent {
-        let target = NSAppleEventDescriptor::descriptorWithBundleIdentifier(&NSString::from_str(
-            player.bundle_id(),
-        ));
+        let Some(bundle_id) = player.bundle_id() else {
+            return Sent::Failed;
+        };
+        let target =
+            NSAppleEventDescriptor::descriptorWithBundleIdentifier(&NSString::from_str(bundle_id));
         let event = NSAppleEventDescriptor::appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID(
             four_cc(class),
             four_cc(id),
@@ -329,8 +466,8 @@ mod platform {
                 return Lookup::Nothing;
             }
             let id_code = match player {
-                Player::Music => *b"pPIS",
                 Player::Spotify => *b"ID  ",
+                Player::Music | Player::YouTubeMusic => *b"pPIS",
             };
             Lookup::Track(Track {
                 player,
@@ -341,6 +478,8 @@ mod platform {
                 position: number(player, *b"pPos", None),
                 id: text(player, id_code, &track),
                 title,
+                via: None,
+                exact: true,
             })
         })
     }
@@ -382,6 +521,12 @@ mod platform {
 
     pub(super) fn control(_player: Player, _control: Control) {}
 
+    pub(super) fn media_key(_control: Control) {}
+
+    pub(super) fn pids(_bundle_id: &str) -> Vec<i32> {
+        Vec::new()
+    }
+
     pub(super) fn artwork_bytes(_player: Player) -> Option<Vec<u8>> {
         None
     }
@@ -401,6 +546,8 @@ mod tests {
             duration: 200.0,
             position: 10.0,
             id: String::new(),
+            via: (player == Player::YouTubeMusic).then_some("Zen"),
+            exact: player != Player::YouTubeMusic,
         })
     }
 
@@ -424,6 +571,47 @@ mod tests {
             Some(Player::Spotify)
         );
         assert_eq!(picked(&choose(paused(), None)), Some(Player::Music));
+    }
+
+    #[test]
+    fn a_youtube_music_tab_beats_paused_players_but_not_playing_ones() {
+        let tab = || track(Player::YouTubeMusic, false);
+        assert_eq!(
+            picked(&choose(
+                vec![track(Player::Music, false), tab()],
+                Some(Player::Music)
+            )),
+            Some(Player::YouTubeMusic)
+        );
+        assert_eq!(
+            picked(&choose(vec![track(Player::Music, true), tab()], None)),
+            Some(Player::Music)
+        );
+    }
+
+    #[test]
+    fn youtube_music_tab_titles() {
+        let parse = parse_youtube_music;
+        assert_eq!(
+            parse("Weightless - YouTube Music"),
+            Some(("Weightless".into(), String::new()))
+        );
+        assert_eq!(
+            parse("▶ Song Name • The Artist - YouTube Music"),
+            Some(("Song Name".into(), "The Artist".into()))
+        );
+        // A song title with its own dash stays whole.
+        assert_eq!(
+            parse("Clair de Lune - Remastered - YouTube Music"),
+            Some(("Clair de Lune - Remastered".into(), String::new()))
+        );
+        assert_eq!(parse("YouTube Music"), None, "home page, nothing loaded");
+        assert_eq!(
+            parse("Some video - YouTube"),
+            None,
+            "plain YouTube isn't the player"
+        );
+        assert_eq!(parse("Inbox (3) - Gmail"), None);
     }
 
     #[test]

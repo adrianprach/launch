@@ -1,11 +1,14 @@
+pub mod ai;
 pub mod notch;
 pub mod raycast_import;
 pub mod release;
 pub mod theme_file;
 
+pub use ai::{AiProviderPreset, AiSettings, DEFAULT_AI_RETENTION_DAYS, DEFAULT_AI_SYSTEM_PROMPT};
 pub use notch::{
-    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchDisplays, NotchItem,
-    NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget, NotchWithoutNotch,
+    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchColorVariant,
+    NotchDisplays, NotchItem, NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget,
+    NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
 
@@ -261,6 +264,18 @@ pub enum Action {
     KillProcess,
     /// Show running apps with live CPU and memory use.
     SystemMonitor,
+    /// Show listening ports, port forwards and connections.
+    OpenPorts,
+    /// Open the dictionary screen.
+    Define,
+    /// Open My Schedule (Calendar.app events for the next week).
+    MySchedule,
+    /// Open the Emoji & Symbols picker.
+    SearchEmoji,
+    /// Open Quick AI chat.
+    QuickAi,
+    /// Browse saved Quick AI conversations.
+    SearchAiChats,
     SystemCommand(SystemCommand),
 }
 
@@ -310,6 +325,8 @@ pub enum AnswerKind {
     Duration,
     TimeZone,
     CalendarMonth,
+    /// A dictionary entry (`define serendipity`).
+    Definition,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -372,6 +389,24 @@ pub struct AnswerCard {
     pub copy_value: String,
     pub alt_copy_value: Option<String>,
     pub calendar: Option<CalendarPreview>,
+    /// The dictionary card's details, for `AnswerKind::Definition`.
+    pub definition: Option<DefinitionPreview>,
+}
+
+/// What a dictionary answer card shows. `definition` is `None` when the dictionary had no
+/// entry for `term`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefinitionPreview {
+    /// What was looked up, as typed.
+    pub term: String,
+    /// The entry's word (`run` for `ran`).
+    pub headword: String,
+    pub pronunciation: Option<String>,
+    pub part_of_speech: Option<String>,
+    pub definition: Option<String>,
+    pub example: Option<String>,
+    /// Further senses in the full entry.
+    pub more: usize,
 }
 
 pub trait SyncSearchProvider: Send + Sync {
@@ -767,6 +802,9 @@ pub struct UserPrefs {
     pub search_sensitivity: SearchSensitivity,
     pub show_suggestions: bool,
     pub answer_cards: bool,
+    /// Currency conversion in the calculator, from ECB's daily rates. The only feature
+    /// that downloads anything: one small file per ECB working day, when you convert.
+    pub currency_conversion: bool,
     pub week_start: WeekStart,
     pub time_format: TimeFormat,
     // Caffeinate
@@ -775,6 +813,8 @@ pub struct UserPrefs {
     pub caffeinate_shortcut: String,
     // Virtual notch
     pub notch: NotchSettings,
+    // Quick AI
+    pub ai: AiSettings,
 }
 
 impl UserPrefs {
@@ -818,12 +858,14 @@ impl Default for UserPrefs {
             search_sensitivity: SearchSensitivity::Medium,
             show_suggestions: true,
             answer_cards: true,
+            currency_conversion: false,
             week_start: WeekStart::Monday,
             time_format: TimeFormat::H24,
             caffeinate_default_duration: CaffeinateDuration::Indefinite,
             caffeinate_keep_display_awake: true,
             caffeinate_shortcut: String::new(),
             notch: NotchSettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -984,6 +1026,8 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .unwrap_or(defaults.search_sensitivity);
     let show_suggestions = json_bool(obj, "show_suggestions").unwrap_or(defaults.show_suggestions);
     let answer_cards = json_bool(obj, "answer_cards").unwrap_or(defaults.answer_cards);
+    let currency_conversion =
+        json_bool(obj, "currency_conversion").unwrap_or(defaults.currency_conversion);
     let week_start = json_str(obj, "week_start")
         .and_then(WeekStart::from_id)
         .unwrap_or(defaults.week_start);
@@ -1018,6 +1062,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
             Some(notch)
         })
         .unwrap_or(defaults.notch);
+    let ai = obj
+        .get("ai")
+        .and_then(|v| serde_json::from_value::<AiSettings>(v.clone()).ok())
+        .map(AiSettings::sanitized)
+        .unwrap_or(defaults.ai);
 
     UserPrefs {
         theme,
@@ -1052,12 +1101,14 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         search_sensitivity,
         show_suggestions,
         answer_cards,
+        currency_conversion,
         week_start,
         time_format,
         caffeinate_default_duration,
         caffeinate_keep_display_awake,
         caffeinate_shortcut,
         notch,
+        ai,
     }
 }
 
@@ -1099,12 +1150,14 @@ struct SettingsFile<'a> {
     search_sensitivity: SearchSensitivity,
     show_suggestions: bool,
     answer_cards: bool,
+    currency_conversion: bool,
     week_start: WeekStart,
     time_format: TimeFormat,
     caffeinate_default_duration: &'a str,
     caffeinate_keep_display_awake: bool,
     caffeinate_shortcut: &'a str,
     notch: &'a NotchSettings,
+    ai: &'a AiSettings,
 }
 
 /// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
@@ -1152,12 +1205,14 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         search_sensitivity: prefs.search_sensitivity,
         show_suggestions: prefs.show_suggestions,
         answer_cards: prefs.answer_cards,
+        currency_conversion: prefs.currency_conversion,
         week_start: prefs.week_start,
         time_format: prefs.time_format,
         caffeinate_default_duration: prefs.caffeinate_default_duration.id(),
         caffeinate_keep_display_awake: prefs.caffeinate_keep_display_awake,
         caffeinate_shortcut: &prefs.caffeinate_shortcut,
         notch: &prefs.notch,
+        ai: &prefs.ai,
     };
     let mut body = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
     body.push('\n');
@@ -1402,6 +1457,7 @@ mod prefs_tests {
             search_sensitivity: SearchSensitivity::High,
             show_suggestions: false,
             answer_cards: false,
+            currency_conversion: true,
             week_start: WeekStart::Sunday,
             time_format: TimeFormat::H12,
             caffeinate_default_duration: CaffeinateDuration::Hours2,
@@ -1412,8 +1468,10 @@ mod prefs_tests {
                 open_on: NotchOpenOn::Click,
                 show_snippets: true,
                 without_notch: NotchWithoutNotch::Hide,
+                color_variant: NotchColorVariant::Tinted,
                 ..NotchSettings::default()
             },
+            ai: AiSettings::default(),
         };
 
         save_prefs(&dir, &prefs).unwrap();
@@ -1503,6 +1561,7 @@ mod prefs_tests {
         assert_eq!(loaded.search_sensitivity, SearchSensitivity::Medium);
         assert!(loaded.show_suggestions);
         assert!(loaded.answer_cards);
+        assert!(!loaded.currency_conversion);
         assert_eq!(loaded.week_start, WeekStart::Monday);
         assert_eq!(loaded.time_format, TimeFormat::H24);
         assert_eq!(
@@ -1853,6 +1912,32 @@ mod prefs_tests {
         cal.first_weekday_mon0 = 5; // Saturday
         cal.week_start = WeekStart::Sunday;
         assert_eq!(cal.first_weekday_col0(), 6);
+    }
+
+    #[test]
+    fn save_and_load_round_trips_ai_prefs() {
+        let dir = temp_dir("ai-prefs");
+        let mut prefs = UserPrefs::default();
+        assert!(!prefs.ai.enabled);
+        prefs.ai = AiSettings {
+            enabled: true,
+            provider: AiProviderPreset::OpenRouter,
+            base_url: "https://openrouter.ai/api/v1/".to_owned(),
+            model: "  anthropic/claude-sonnet-4 ".to_owned(),
+            system_prompt: "Be brief.".to_owned(),
+            save_history: false,
+            retention_days: 7,
+        };
+        save_prefs(&dir, &prefs).unwrap();
+        let loaded = load_prefs(&dir);
+        assert!(loaded.ai.enabled);
+        assert_eq!(loaded.ai.provider, AiProviderPreset::OpenRouter);
+        assert_eq!(loaded.ai.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(loaded.ai.model, "anthropic/claude-sonnet-4");
+        assert_eq!(loaded.ai.system_prompt, "Be brief.");
+        assert!(!loaded.ai.save_history);
+        assert_eq!(loaded.ai.retention_days, 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

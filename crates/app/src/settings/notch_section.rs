@@ -2,17 +2,17 @@
 //! and which events it shows.
 
 use launch_core::{
-    NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition, NotchSettings, NotchTile,
-    NotchWidget, NotchWithoutNotch,
+    NotchAlignment, NotchColorVariant, NotchDisplays, NotchOpenOn, NotchPosition, NotchSettings,
+    NotchTile, NotchWidget, NotchWithoutNotch,
 };
-use rune::{El, TextStyle, Tx, row, text};
+use rune::{Color, El, TextStyle, Tx, el, row, text};
 
 use super::{
     SettingsState, group, persist_settings_prefs, segmented_control, setting_row, settings_card,
     toggle_switch,
 };
 use crate::shortcut_ui::render_shortcut_recorder_hug;
-use crate::theme::Palette;
+use crate::theme::{Palette, rgb_to_color};
 
 pub(super) const KEYWORDS: &[&str] = &[
     "notch",
@@ -44,10 +44,19 @@ pub(super) const KEYWORDS: &[&str] = &[
     "spotify",
     "now playing",
     "player",
+    "color",
+    "colour",
+    "variant",
+    "style",
+    "tint",
+    "tinted",
+    "theme",
+    "appearance",
 ];
 
 pub(super) const ROW_LABELS: &[&str] = &[
     "Show virtual notch",
+    "Colour variant",
     "Show on",
     "Position",
     "Edge alignment",
@@ -102,6 +111,12 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         NotchPosition::Left | NotchPosition::Right => ["Upper", "Centre", "Lower"],
         NotchPosition::Top | NotchPosition::Bottom => ["Left", "Centre", "Right"],
     };
+    let color_hint = match n.color_variant {
+        NotchColorVariant::Black => "Pure black — blends into the hardware camera notch",
+        NotchColorVariant::Theme => "Matches your active theme's background and surfaces",
+        NotchColorVariant::Tinted => "Active theme softly washed with your accent colour",
+        NotchColorVariant::Accent => "Bold shell in your active theme's accent colour",
+    };
 
     let main_card = settings_card(
         "notch-main-card",
@@ -120,6 +135,13 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                     },
                 ),
                 true,
+                p,
+            ),
+            setting_row(
+                "Colour variant",
+                Some(color_hint.to_owned()),
+                color_variant_control(n.color_variant, on, p),
+                on,
                 p,
             ),
             setting_row(
@@ -224,6 +246,9 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                     p,
                     |st: &mut SettingsState| &mut st.notch_recorder,
                     |st: &mut SettingsState, next, _tx| {
+                        if let Some(sc) = next {
+                            super::check_shortcut_collision(st, super::ShortcutSlot::Notch, sc)?;
+                        }
                         st.notch.rebind_shortcut(&st.launcher, next)?;
                         let canonical = next.map(ToString::to_string).unwrap_or_default();
                         update_notch(st, |n| n.shortcut = canonical);
@@ -336,6 +361,7 @@ fn widget_hint(widget: NotchWidget) -> &'static str {
         NotchWidget::NowPlaying => {
             "What Music or Spotify is playing, with previous, play/pause and next"
         }
+        NotchWidget::Schedule => "Upcoming Calendar events; opens My Schedule",
         NotchWidget::Sound => "Volume and mute; display brightness needs BetterDisplay running",
         NotchWidget::QuickLaunch => "Open Clipboard, Snippets, Notes or Quicklinks",
         NotchWidget::LastCopied => "Your newest clipboard item, pasted on click",
@@ -346,6 +372,7 @@ fn widget_key(widget: NotchWidget) -> &'static str {
     match widget {
         NotchWidget::Caffeinate => "caffeinate",
         NotchWidget::NowPlaying => "now-playing",
+        NotchWidget::Schedule => "schedule",
         NotchWidget::Sound => "sound",
         NotchWidget::QuickLaunch => "quick-launch",
         NotchWidget::LastCopied => "last-copied",
@@ -522,4 +549,70 @@ fn arrow_button(
     } else {
         btn.dim(0.45)
     }
+}
+
+/// Segmented control for the notch colour variant, each option paired with a live swatch
+/// derived from the active theme.
+fn color_variant_control(active: NotchColorVariant, enabled: bool, p: &Palette) -> El {
+    let mut bar = row()
+        .key("notch-color-variant")
+        .h(28.0)
+        .padding(2.0)
+        .gap(2.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.bg)
+        .border(1.0, p.border);
+
+    for (idx, variant) in NotchColorVariant::ALL.iter().copied().enumerate() {
+        let is_active = variant == active;
+        let swatch_color = rgb_to_color(p.derived.derive_notch(variant).shell);
+        let swatch = el()
+            .size(8.0, 8.0)
+            .radius(4.0)
+            .fill(swatch_color)
+            .border(1.0, p.border);
+        let swatch = if enabled { swatch } else { swatch.dim(0.45) };
+
+        let mut seg = row()
+            .key(format!("notch-color-variant-{idx}"))
+            .role("button")
+            .label(variant.label())
+            .focusable(enabled)
+            .disabled(!enabled)
+            .h(22.0)
+            .px(8.0)
+            .gap(5.0)
+            .center()
+            .radius(5.0)
+            .fill(if is_active {
+                if enabled { p.hover } else { p.badge_bg }
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(swatch)
+            .child(
+                text(variant.label())
+                    .font(TextStyle::new(
+                        12.0,
+                        if is_active && enabled { 600.0 } else { 400.0 },
+                    ))
+                    .color(if is_active && enabled {
+                        p.text
+                    } else {
+                        p.text_muted
+                    }),
+            );
+        if enabled {
+            seg = seg
+                .hover(p.hover)
+                .on_press_tx(move |st: &mut SettingsState, _| {
+                    st.ui.open_dropdown = None;
+                    update_notch(st, |n| n.color_variant = variant);
+                });
+        }
+        bar = bar.child(seg);
+    }
+
+    bar
 }

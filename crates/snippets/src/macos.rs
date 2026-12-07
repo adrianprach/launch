@@ -7,6 +7,7 @@ pub enum ExpansionStatus {
     Paused,
     Active,
     NeedsInputMonitoring,
+    NeedsAccessibility,
 }
 
 impl ExpansionStatus {
@@ -15,7 +16,9 @@ impl ExpansionStatus {
             ExpansionStatus::IdleNoKeywords => "[EXP: IDLE]",
             ExpansionStatus::Paused => "[EXP: PAUSED]",
             ExpansionStatus::Active => "[EXP: ON]",
-            ExpansionStatus::NeedsInputMonitoring => "[EXP: ACCESS]",
+            ExpansionStatus::NeedsInputMonitoring | ExpansionStatus::NeedsAccessibility => {
+                "[EXP: ACCESS]"
+            }
         }
     }
 }
@@ -39,7 +42,8 @@ mod imp {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
-        NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSRunningApplication,
+        NSApplicationActivationOptions, NSPasteboard, NSPasteboardItem, NSPasteboardWriting,
+        NSRunningApplication, NSWorkspace,
     };
     use objc2_core_graphics::{
         CGPreflightListenEventAccess, CGPreflightPostEventAccess, CGRequestListenEventAccess,
@@ -68,6 +72,62 @@ mod imp {
 
     pub fn request_post_event_access() -> bool {
         CGRequestPostEventAccess()
+    }
+
+    pub fn frontmost_external_app_pid() -> Option<i32> {
+        autoreleasepool(|_| {
+            let own_pid = NSRunningApplication::currentApplication().processIdentifier();
+            let front = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            if front.isTerminated() {
+                return None;
+            }
+            let pid = front.processIdentifier();
+            (pid != own_pid).then_some(pid)
+        })
+    }
+
+    pub fn activate_app_and_wait(target_pid: Option<i32>) {
+        // Give Rune's Host::close() a moment to order out the floating panel first.
+        std::thread::sleep(Duration::from_millis(40));
+
+        let (self_active, cur_front) = autoreleasepool(|_| {
+            (
+                NSRunningApplication::currentApplication().isActive(),
+                frontmost_external_app_pid(),
+            )
+        });
+
+        if self_active || (target_pid.is_some() && cur_front != target_pid) {
+            let wait_pid = autoreleasepool(|_| {
+                let mut wait_pid = None;
+                if let Some(pid) = target_pid
+                    && let Some(app) =
+                        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    && !app.isTerminated()
+                    && app.activateWithOptions(NSApplicationActivationOptions::empty())
+                {
+                    wait_pid = Some(pid);
+                }
+                if wait_pid.is_none() && self_active {
+                    let _ = NSRunningApplication::currentApplication().hide();
+                }
+                wait_pid
+            });
+
+            for _ in 0..15 {
+                let ready = autoreleasepool(|_| {
+                    !NSRunningApplication::currentApplication().isActive()
+                        && (wait_pid.is_none() || frontmost_external_app_pid() == wait_pid)
+                });
+                if ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn read_clipboard_text() -> Option<String> {
@@ -167,13 +227,19 @@ mod imp {
         })
     }
 
-    fn post_tagged_key(source: &CGEventSource, keycode: u16, flags: CGEventFlags) {
-        for keydown in [true, false] {
-            if let Ok(ev) = CGEvent::new_keyboard_event(source.clone(), keycode, keydown) {
-                ev.set_flags(flags);
-                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, LAUNCH_EVENT_TAG);
-                ev.post(CGEventTapLocation::HID);
-            }
+    fn post_tagged_key(source: &CGEventSource, keycode: u16, flags: CGEventFlags, hold_ms: u64) {
+        if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), keycode, true) {
+            down.set_flags(flags);
+            down.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, LAUNCH_EVENT_TAG);
+            down.post(CGEventTapLocation::Session);
+        }
+        if hold_ms > 0 {
+            std::thread::sleep(Duration::from_millis(hold_ms));
+        }
+        if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), keycode, false) {
+            up.set_flags(flags);
+            up.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, LAUNCH_EVENT_TAG);
+            up.post(CGEventTapLocation::Session);
         }
     }
 
@@ -195,35 +261,62 @@ mod imp {
             return;
         }
 
-        if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+        let mut rewind_wait_ms: u64 = 0;
+        if let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) {
             if backspaces > 0 {
-                std::thread::sleep(Duration::from_millis(20));
-                for _ in 0..backspaces {
-                    post_tagged_key(&source, KeyCode::DELETE, CGEventFlags::CGEventFlagNull);
+                std::thread::sleep(Duration::from_millis(30));
+                for i in 0..backspaces {
+                    post_tagged_key(&source, KeyCode::DELETE, CGEventFlags::CGEventFlagNull, 3);
+                    if i + 1 < backspaces {
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(35));
             }
 
-            post_tagged_key(&source, KeyCode::ANSI_V, CGEventFlags::CGEventFlagCommand);
-            std::thread::sleep(Duration::from_millis(55));
+            post_tagged_key(
+                &source,
+                KeyCode::ANSI_V,
+                CGEventFlags::CGEventFlagCommand,
+                10,
+            );
 
-            for _ in 0..rendered.cursor_rewind_chars {
-                post_tagged_key(&source, KeyCode::LEFT_ARROW, CGEventFlags::CGEventFlagNull);
+            if rendered.cursor_rewind_chars > 0 {
+                std::thread::sleep(Duration::from_millis(80));
+                rewind_wait_ms += 80;
+                for i in 0..rendered.cursor_rewind_chars {
+                    post_tagged_key(
+                        &source,
+                        KeyCode::LEFT_ARROW,
+                        CGEventFlags::CGEventFlagNull,
+                        3,
+                    );
+                    rewind_wait_ms += 3;
+                    if i + 1 < rendered.cursor_rewind_chars {
+                        std::thread::sleep(Duration::from_millis(2));
+                        rewind_wait_ms += 2;
+                    }
+                }
             }
         }
 
-        std::thread::sleep(Duration::from_millis(180));
+        let pre_restore_ms = 350_u64.saturating_sub(rewind_wait_ms).max(200);
+        std::thread::sleep(Duration::from_millis(pre_restore_ms));
         if let Some(snapshot) = &snapshot {
             restore_pasteboard(snapshot);
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 
-    pub fn paste_rendered_delayed(rendered: RenderedSnippet, restore_clipboard: bool) {
+    pub fn paste_rendered_delayed(
+        rendered: RenderedSnippet,
+        restore_clipboard: bool,
+        target_pid: Option<i32>,
+    ) {
         let _ = std::thread::Builder::new()
             .name("launch-snippet-paste".to_owned())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(90));
+                activate_app_and_wait(target_pid);
                 expand_and_inject(rendered, 0, restore_clipboard);
             });
     }
@@ -334,9 +427,11 @@ mod imp {
     pub struct KeywordExpander {
         table: Arc<RwLock<KeywordTable>>,
         options: Arc<RwLock<(SnippetExpandTrigger, bool)>>,
+        suppressed: Arc<AtomicBool>,
         status: ExpansionStatus,
         stop_flag: Option<Arc<AtomicBool>>,
         runloop: Option<Arc<Mutex<Option<CFRunLoop>>>>,
+        input_tx: Option<mpsc::Sender<KeyInput>>,
         tap_thread: Option<JoinHandle<()>>,
         worker_thread: Option<JoinHandle<()>>,
     }
@@ -352,9 +447,11 @@ mod imp {
             Self {
                 table: Arc::new(RwLock::new(KeywordTable::default())),
                 options: Arc::new(RwLock::new((SnippetExpandTrigger::AfterDelimiter, true))),
+                suppressed: Arc::new(AtomicBool::new(false)),
                 status: ExpansionStatus::IdleNoKeywords,
                 stop_flag: None,
                 runloop: None,
+                input_tx: None,
                 tap_thread: None,
                 worker_thread: None,
             }
@@ -364,8 +461,22 @@ mod imp {
             self.status
         }
 
+        pub fn set_suppressed(&self, suppressed: bool) {
+            let was = self.suppressed.swap(suppressed, Ordering::AcqRel);
+            if suppressed
+                && !was
+                && let Some(tx) = &self.input_tx
+            {
+                let _ = tx.send(KeyInput::Reset);
+            }
+        }
+
         pub fn is_running(&self) -> bool {
-            self.tap_thread.is_some()
+            self.tap_thread.as_ref().is_some_and(|h| !h.is_finished())
+                && self
+                    .worker_thread
+                    .as_ref()
+                    .is_some_and(|h| !h.is_finished())
         }
 
         pub fn sync(
@@ -397,19 +508,31 @@ mod imp {
                 return;
             }
 
-            if self.tap_thread.is_some() {
+            if !has_input_monitoring_access() {
+                self.stop();
+                self.status = ExpansionStatus::NeedsInputMonitoring;
+                return;
+            }
+
+            if !has_post_event_access() {
+                self.stop();
+                self.status = ExpansionStatus::NeedsAccessibility;
+                return;
+            }
+
+            if self.is_running() {
                 self.status = ExpansionStatus::Active;
                 return;
             }
 
-            if !has_input_monitoring_access() {
-                self.status = ExpansionStatus::NeedsInputMonitoring;
-                return;
+            if self.tap_thread.is_some() || self.worker_thread.is_some() {
+                self.stop();
             }
 
             let stop_flag = Arc::new(AtomicBool::new(false));
             let runloop_slot: Arc<Mutex<Option<CFRunLoop>>> = Arc::new(Mutex::new(None));
             let (tx, rx) = mpsc::channel::<KeyInput>();
+            let tx_for_store = tx.clone();
             let table_for_worker = Arc::clone(&self.table);
             let options_for_worker = Arc::clone(&self.options);
 
@@ -431,6 +554,9 @@ mod imp {
                         let Some(hit) = matched else {
                             continue;
                         };
+                        if !has_post_event_access() {
+                            continue;
+                        }
                         let now = ZonedDateTime::now();
                         let clipboard = read_clipboard_text();
                         let ctx = TemplateContext {
@@ -451,19 +577,22 @@ mod imp {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
             let stop_tap = Arc::clone(&stop_flag);
             let rl_tap = Arc::clone(&runloop_slot);
+            let suppressed_for_tap = Arc::clone(&self.suppressed);
 
             let tap = std::thread::Builder::new()
                 .name("launch-snippet-tap".to_owned())
                 .spawn(move || {
                     let mut ready_once = Some(ready_tx);
+                    let mut consecutive_errs = 0u32;
                     while !stop_tap.load(Ordering::Acquire) {
                         let tx_cb = tx.clone();
                         let stop_cb = Arc::clone(&stop_tap);
+                        let suppressed_cb = Arc::clone(&suppressed_for_tap);
                         let rl_inner = Arc::clone(&rl_tap);
                         let stop_inner = Arc::clone(&stop_tap);
                         let mut notified = false;
                         let res = CGEventTap::with_enabled(
-                            CGEventTapLocation::HID,
+                            CGEventTapLocation::Session,
                             CGEventTapPlacement::HeadInsertEventTap,
                             CGEventTapOptions::ListenOnly,
                             vec![
@@ -497,7 +626,11 @@ mod imp {
                                 {
                                     return CallbackResult::Keep;
                                 }
-                                if NSRunningApplication::currentApplication().isActive() {
+                                if suppressed_cb.load(Ordering::Acquire)
+                                    || autoreleasepool(|_| {
+                                        NSRunningApplication::currentApplication().isActive()
+                                    })
+                                {
                                     return CallbackResult::Keep;
                                 }
                                 let keycode = ev
@@ -528,9 +661,22 @@ mod imp {
                         if res.is_err() {
                             if !notified && let Some(ch) = ready_once.take() {
                                 let _ = ch.send(false);
+                                break;
                             }
-                            break;
+                            consecutive_errs += 1;
+                            if consecutive_errs > 5 {
+                                break;
+                            }
+                            const BACKOFF_MS: [u64; 5] = [100, 250, 500, 1_000, 2_000];
+                            let delay = BACKOFF_MS[(consecutive_errs as usize - 1).min(4)];
+                            let mut elapsed = 0;
+                            while elapsed < delay && !stop_tap.load(Ordering::Acquire) {
+                                std::thread::sleep(Duration::from_millis(50));
+                                elapsed += 50;
+                            }
+                            continue;
                         }
+                        consecutive_errs = 0;
                         if !stop_tap.load(Ordering::Acquire) {
                             std::thread::sleep(Duration::from_millis(50));
                         }
@@ -538,7 +684,8 @@ mod imp {
                 });
 
             let Ok(tap_handle) = tap else {
-                drop(worker_handle);
+                drop(tx_for_store);
+                let _ = worker_handle.join();
                 self.status = ExpansionStatus::NeedsInputMonitoring;
                 return;
             };
@@ -548,6 +695,7 @@ mod imp {
                 .unwrap_or(false);
             if !started {
                 stop_flag.store(true, Ordering::Release);
+                drop(tx_for_store);
                 let _ = tap_handle.join();
                 let _ = worker_handle.join();
                 self.status = ExpansionStatus::NeedsInputMonitoring;
@@ -556,12 +704,14 @@ mod imp {
 
             self.stop_flag = Some(stop_flag);
             self.runloop = Some(runloop_slot);
+            self.input_tx = Some(tx_for_store);
             self.tap_thread = Some(tap_handle);
             self.worker_thread = Some(worker_handle);
             self.status = ExpansionStatus::Active;
         }
 
         pub fn stop(&mut self) {
+            self.input_tx = None;
             if let Some(flag) = self.stop_flag.take() {
                 flag.store(true, Ordering::Release);
             }
@@ -616,6 +766,12 @@ mod imp {
         false
     }
 
+    pub fn frontmost_external_app_pid() -> Option<i32> {
+        None
+    }
+
+    pub fn activate_app_and_wait(_target_pid: Option<i32>) {}
+
     pub fn read_clipboard_text() -> Option<String> {
         None
     }
@@ -628,7 +784,12 @@ mod imp {
         false
     }
 
-    pub fn paste_rendered_delayed(_rendered: RenderedSnippet, _restore_clipboard: bool) {}
+    pub fn paste_rendered_delayed(
+        _rendered: RenderedSnippet,
+        _restore_clipboard: bool,
+        _target_pid: Option<i32>,
+    ) {
+    }
 
     #[derive(Default)]
     pub struct KeywordExpander {
@@ -643,6 +804,8 @@ mod imp {
         pub fn status(&self) -> ExpansionStatus {
             self.status
         }
+
+        pub fn set_suppressed(&self, _suppressed: bool) {}
 
         pub fn is_running(&self) -> bool {
             false
@@ -671,7 +834,8 @@ mod imp {
 }
 
 pub use imp::{
-    KeywordExpander, has_input_monitoring_access, has_post_event_access, paste_rendered_delayed,
+    KeywordExpander, activate_app_and_wait, frontmost_external_app_pid,
+    has_input_monitoring_access, has_post_event_access, paste_rendered_delayed,
     read_clipboard_text, request_input_monitoring_access, request_post_event_access,
     write_expanded_to_pasteboard,
 };

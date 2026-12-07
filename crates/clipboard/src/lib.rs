@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub use filter::{has_concealed_marker, is_blacklisted, normalize_capture};
 pub use macos::{
-    ClipboardWatcher, current_change_count, post_cmd_v_delayed, write_gif_to_pasteboard,
+    ClipboardWatcher, current_change_count, post_cmd_v_delayed, write_files_to_pasteboard,
+    write_gif_to_pasteboard, write_png_to_pasteboard, write_text_to_pasteboard,
 };
 pub use store::ClipboardStore;
 
@@ -745,5 +746,13 @@ mod tests {
             &cfg.app_blacklist
         ));
         assert!(!is_blacklisted(None, &cfg.app_blacklist));
+    }
+
+    #[test]
+    fn watcher_suppress_change_count_updates_without_starting_os_thread() {
+        let watcher = ClipboardWatcher::new();
+        assert!(!watcher.is_running());
+        watcher.suppress_change_count(42);
+        assert!(!watcher.is_running());
     }
 }

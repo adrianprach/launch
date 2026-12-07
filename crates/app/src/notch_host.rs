@@ -14,9 +14,12 @@ use rune::{
 };
 
 use crate::notch::{
-    Anchor, CafSnapshot, CommandSink, NotchCommand, NotchState, SlotPlacement, Toast, ToastKind,
-    notch_view,
+    Anchor, CafSnapshot, CommandSink, NotchCommand, NotchState, ScheduleAccess, ScheduleSnap,
+    SlotPlacement, Toast, ToastKind, notch_view,
 };
+use crate::schedule_view;
+use crate::url_open;
+use launch_quicklinks::OpenTarget;
 
 /// Overlays made at startup. Rune can't add overlays later, so displays plugged in afterwards
 /// reuse spare slots.
@@ -132,12 +135,15 @@ pub fn assign_slots(
 struct Inner {
     slots: Mutex<Vec<OverlayHandle<NotchState>>>,
     settings: Mutex<NotchSettings>,
-    shortcut: Mutex<Option<rune::ShortcutId>>,
+    shortcut: Mutex<Option<(rune::Shortcut, rune::ShortcutId)>>,
     player: PlayerLink,
+    schedule: ScheduleLink,
 }
 
 /// Longer side of the artwork handed to the notch, in pixels (48 pt at 2×, with headroom).
 const ARTWORK_PX: u32 = 160;
+/// Days of Calendar events the Schedule widget asks EventKit for.
+const SCHEDULE_AGENDA_DAYS: i64 = 7;
 
 /// Now-playing bookkeeping shared by the lookup thread and the observers.
 #[derive(Default)]
@@ -152,6 +158,15 @@ struct PlayerLink {
     art_key: Mutex<Option<(crate::now_playing::Player, String, String)>>,
     /// The artwork, shared with every slot.
     artwork: rune::Pixels,
+}
+
+/// Schedule bookkeeping: last EventKit fetch, shared by the refresh thread and open-event.
+#[derive(Default)]
+struct ScheduleLink {
+    busy: AtomicBool,
+    again: AtomicBool,
+    /// Full EventKit rows for the last snapshot (so OpenScheduleEvent can deep-link).
+    events: Mutex<Vec<launch_macos_ffi::CalendarEvent>>,
 }
 
 /// Cloneable, thread-safe handle the launcher, Settings and Caffeinate use to drive the notch.
@@ -175,6 +190,7 @@ impl NotchLink {
                 settings: Mutex::new(settings),
                 shortcut: Mutex::new(None),
                 player: PlayerLink::default(),
+                schedule: ScheduleLink::default(),
             }),
         }
     }
@@ -244,6 +260,9 @@ impl NotchLink {
                     .name("launch-now-playing".to_owned())
                     .spawn(move || crate::now_playing::control(player, control));
             }
+            NotchCommand::RefreshSchedule => link.refresh_schedule(),
+            NotchCommand::RequestCalendarAccess => link.request_calendar_access(),
+            NotchCommand::OpenScheduleEvent(i) => link.open_schedule_event(i),
             other => rest(other),
         })
     }
@@ -326,6 +345,110 @@ impl NotchLink {
         self.broadcast(|s, _| s.on_player_changed());
     }
 
+    /// Asks EventKit for the next few days of events on a background thread.
+    fn refresh_schedule(&self) {
+        let schedule = &self.inner.schedule;
+        if schedule.busy.swap(true, Ordering::AcqRel) {
+            schedule.again.store(true, Ordering::Release);
+            return;
+        }
+        let link = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("launch-schedule".to_owned())
+            .spawn(move || {
+                let schedule = &link.inner.schedule;
+                loop {
+                    schedule.again.store(false, Ordering::Release);
+                    link.look_up_schedule();
+                    if schedule.again.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    schedule.busy.store(false, Ordering::Release);
+                    if !schedule.again.load(Ordering::Acquire)
+                        || schedule.busy.swap(true, Ordering::AcqRel)
+                    {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            schedule.busy.store(false, Ordering::Release);
+        }
+    }
+
+    fn look_up_schedule(&self) {
+        use launch_macos_ffi::{CalendarAccess, calendar_access, calendar_events};
+        let access = match calendar_access() {
+            CalendarAccess::Full => ScheduleAccess::Ready,
+            CalendarAccess::NotDetermined => ScheduleAccess::NeedPrompt,
+            _ => ScheduleAccess::Denied,
+        };
+        let now = launch_clipboard::now_unix_secs();
+        let mut events = if access == ScheduleAccess::Ready {
+            let start = jiff::Timestamp::from_second(now)
+                .ok()
+                .map(|ts| {
+                    let z = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+                    z.start_of_day()
+                        .map(|d| d.timestamp().as_second())
+                        .unwrap_or(now)
+                })
+                .unwrap_or(now);
+            let end = start + SCHEDULE_AGENDA_DAYS * 24 * 60 * 60;
+            calendar_events(start, end)
+        } else {
+            Vec::new()
+        };
+        // Keep the same upcoming slice the widget shows, so OpenScheduleEvent indexes match.
+        events.retain(|e| e.end_unix > now || e.all_day);
+        events.sort_by_key(|e| (e.start_unix, e.title.clone()));
+        events.truncate(crate::notch::SCHEDULE_MAX_EVENTS);
+        *self
+            .inner
+            .schedule
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = events.clone();
+        let events = Arc::new(events);
+        self.broadcast(move |s, tx| {
+            let snap = ScheduleSnap::from_events(access, (*events).clone(), now, s.time_24h);
+            s.set_schedule(snap, tx);
+        });
+    }
+
+    fn request_calendar_access(&self) {
+        let link = self.clone();
+        launch_macos_ffi::request_calendar_access(move |ok| {
+            if ok {
+                link.refresh_schedule();
+            } else {
+                link.broadcast(|s, tx| {
+                    s.set_schedule(
+                        ScheduleSnap {
+                            access: ScheduleAccess::Denied,
+                            events: Vec::new(),
+                        },
+                        tx,
+                    );
+                });
+            }
+        });
+    }
+
+    fn open_schedule_event(&self, index: u8) {
+        let events = self
+            .inner
+            .schedule
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(ev) = events.get(index as usize) else {
+            return;
+        };
+        let url = schedule_view::event_open_url(ev);
+        let _ = url_open::open(&OpenTarget::Url(url), None);
+    }
+
     fn broadcast(&self, f: impl Fn(&mut NotchState, &mut Tx) + Send + Sync + 'static) {
         let f = Arc::new(f);
         for handle in self.handles() {
@@ -399,34 +522,13 @@ impl NotchLink {
         launcher: &rune::AppHandle<crate::Launcher>,
         next: Option<&rune::Shortcut>,
     ) -> Result<(), String> {
-        let tolerate = |err: &rune::ShortcutError| {
-            matches!(err, rune::ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
-        };
-        let new_id = match next {
-            Some(sc) => match launcher.register_shortcut(sc.clone(), toggle_from_launcher) {
-                Ok(id) => Some(id),
-                Err(err) if tolerate(&err) => None,
-                Err(err) => return Err(format!("Could not register {sc}: {err}")),
-            },
-            None => None,
-        };
-        let mut guard = self
-            .inner
-            .shortcut
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = guard.take()
-            && let Err(err) = launcher.unregister_shortcut(old)
-            && !tolerate(&err)
-        {
-            if let Some(id) = new_id {
-                let _ = launcher.unregister_shortcut(id);
-            }
-            *guard = Some(old);
-            return Err("Could not release the previous notch shortcut.".to_owned());
-        }
-        *guard = new_id;
-        Ok(())
+        crate::shortcut_ui::rebind_shortcut_slot(
+            launcher,
+            &self.inner.shortcut,
+            next,
+            toggle_from_launcher,
+            "Could not release the previous notch shortcut.",
+        )
     }
 
     /// Re-reads the screens (main thread only; off it, nothing changes) and re-places slots.
@@ -441,7 +543,11 @@ impl NotchLink {
         for (handle, assignment) in handles.iter().zip(assignments) {
             let settings = settings.clone();
             handle.update(move |s, tx| {
+                let color_changed = s.settings.color_variant != settings.color_variant;
                 s.settings = settings;
+                if color_changed {
+                    tx.color_motion(rune::tok::motion::CALM);
+                }
                 let placement = assignment.map(|a| a.placement);
                 if s.placement != placement {
                     // A new display: drop the old frame so the shape re-enters there.
@@ -503,7 +609,11 @@ pub fn install<S: 'static>(
     data_dir: &std::path::Path,
     commands: CommandSink,
 ) {
-    let palette = crate::theme::bundled_palette(prefs.theme.as_str(), prefs.accent_slot);
+    let palette = crate::theme::bundled_palette_with_icons(
+        prefs.theme.as_str(),
+        prefs.accent_slot,
+        prefs.icon_theme,
+    );
     let commands = link.media_sink(commands);
     let mut handles = Vec::with_capacity(SLOTS);
     for slot in 0..SLOTS {
@@ -569,9 +679,12 @@ pub fn install<S: 'static>(
             on_space.refresh_displays();
         }));
         for player in crate::now_playing::PLAYERS {
+            let Some(name) = player.changed_notification() else {
+                continue;
+            };
             let on_change = link.clone();
             o.extend(launch_macos_ffi::on_distributed_notification(
-                player.changed_notification(),
+                name,
                 move |_| on_change.on_player_changed(player),
             ));
         }

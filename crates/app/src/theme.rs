@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use launch_core::theme_file::{
-    DerivedPalette, GhosttyTheme, GhosttyThemeSpec, Rgb, parse_ghostty_config_theme,
+    DerivedNotchPalette, DerivedPalette, GhosttyTheme, GhosttyThemeSpec, Rgb,
+    parse_ghostty_config_theme,
 };
-use launch_core::{IconTheme, ThemeRef, ThemeSource, UserPrefs};
+use launch_core::{IconTheme, NotchColorVariant, ThemeRef, ThemeSource, UserPrefs};
 use rune::color::srgb_decode;
 use rune::{Color, Family};
 
@@ -43,6 +44,89 @@ pub struct Palette {
     pub tile_fg: [Color; 6],
     pub raw_tiles: [Color; 6],
     pub icon_theme: IconTheme,
+    pub derived: DerivedPalette,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotchColors {
+    pub shell: Color,
+    pub shell_border: Option<Color>,
+    pub card: Color,
+    pub card_hover: Color,
+    pub subtle_row: Color,
+    pub subtle_row_hover: Color,
+    pub row_hover: Color,
+    pub chip_bg: Color,
+    pub chip_active_bg: Color,
+    pub chip_active_fg: Color,
+    pub control_bg: Color,
+    pub track_inactive_bg: Color,
+    pub toggle_off_bg: Color,
+    pub toggle_on_bg: Color,
+    pub toggle_on_knob: Color,
+    pub toggle_off_knob: Color,
+    pub keycap_bg: Color,
+    pub art_bg: Color,
+    pub text: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_faint: Color,
+    pub icon: Color,
+    pub focus_ring: Color,
+    pub slider_fill: Color,
+    pub progress_fill: Color,
+    pub caffeinate: Color,
+    pub danger: Color,
+    pub success: Color,
+    pub grabber: Color,
+    pub grabber_hover: Color,
+    pub tiles: [Color; 6],
+    pub tile_fg: [Color; 6],
+}
+
+impl NotchColors {
+    pub fn from_derived(d: DerivedNotchPalette) -> Self {
+        Self {
+            shell: rgb_to_color(d.shell),
+            shell_border: d.shell_border.map(rgb_to_color),
+            card: rgb_to_color(d.card),
+            card_hover: rgb_to_color(d.card_hover),
+            subtle_row: rgb_to_color(d.subtle_row),
+            subtle_row_hover: rgb_to_color(d.subtle_row_hover),
+            row_hover: rgb_to_color(d.row_hover),
+            chip_bg: rgb_to_color(d.chip_bg),
+            chip_active_bg: rgb_to_color(d.chip_active_bg),
+            chip_active_fg: rgb_to_color(d.chip_active_fg),
+            control_bg: rgb_to_color(d.control_bg),
+            track_inactive_bg: rgb_to_color(d.track_inactive_bg),
+            toggle_off_bg: rgb_to_color(d.toggle_off_bg),
+            toggle_on_bg: rgb_to_color(d.toggle_on_bg),
+            toggle_on_knob: rgb_to_color(d.toggle_on_knob),
+            toggle_off_knob: rgb_to_color(d.toggle_off_knob),
+            keycap_bg: rgb_to_color(d.keycap_bg),
+            art_bg: rgb_to_color(d.art_bg),
+            text: rgb_to_color(d.text),
+            text_secondary: rgb_to_color(d.text_secondary),
+            text_muted: rgb_to_color(d.text_muted),
+            text_faint: rgb_to_color(d.text_faint),
+            icon: rgb_to_color(d.icon),
+            focus_ring: rgb_to_color(d.focus_ring),
+            slider_fill: rgb_to_color(d.slider_fill),
+            progress_fill: rgb_to_color(d.progress_fill),
+            caffeinate: rgb_to_color(d.caffeinate),
+            danger: rgb_to_color(d.danger),
+            success: rgb_to_color(d.success),
+            grabber: rgb_to_color(d.grabber),
+            grabber_hover: rgb_to_color(d.grabber_hover),
+            tiles: d.tiles.map(rgb_to_color),
+            tile_fg: d.tile_fg.map(rgb_to_color),
+        }
+    }
+
+    pub fn tile_pair(&self, idx: usize) -> (Color, Color) {
+        let i = idx % self.tiles.len();
+        (self.tiles[i], self.tile_fg[i])
+    }
 }
 
 pub fn rgb_to_color(rgb: Rgb) -> Color {
@@ -76,6 +160,7 @@ impl Palette {
             tile_fg: d.tile_fg.map(rgb_to_color),
             raw_tiles: d.raw_tiles.map(rgb_to_color),
             icon_theme: d.icon_theme,
+            derived: d,
         }
     }
 
@@ -137,6 +222,71 @@ impl Palette {
                     a: 0.90,
                 },
             ),
+        }
+    }
+
+    /// Resolved colour tokens for the virtual notch according to `variant`.
+    pub fn notch_colors(&self, variant: NotchColorVariant) -> NotchColors {
+        match variant {
+            NotchColorVariant::Black => {
+                let black = Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                };
+                let white = |a: f32| Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a,
+                };
+                let mut tiles = [black; 6];
+                let mut tile_fg = [black; 6];
+                for i in 0..6 {
+                    let (bg, fg) = self.notch_tile_pair(i);
+                    tiles[i] = bg;
+                    tile_fg[i] = fg;
+                }
+                NotchColors {
+                    shell: black,
+                    shell_border: None,
+                    card: white(0.07),
+                    card_hover: white(0.12),
+                    subtle_row: white(0.05),
+                    subtle_row_hover: white(0.10),
+                    row_hover: white(0.08),
+                    chip_bg: white(0.08),
+                    chip_active_bg: self.warning,
+                    chip_active_fg: black,
+                    control_bg: white(0.14),
+                    track_inactive_bg: white(0.07),
+                    toggle_off_bg: white(0.18),
+                    toggle_on_bg: self.warning,
+                    toggle_on_knob: white(0.95),
+                    toggle_off_knob: white(0.95),
+                    keycap_bg: white(0.12),
+                    art_bg: white(0.10),
+                    text: white(0.94),
+                    text_secondary: white(0.75),
+                    text_muted: white(0.55),
+                    text_faint: white(0.45),
+                    icon: white(0.85),
+                    focus_ring: self.accent,
+                    slider_fill: white(0.90),
+                    progress_fill: white(0.75),
+                    caffeinate: self.warning,
+                    danger: self.danger,
+                    success: self.success,
+                    grabber: white(0.30),
+                    grabber_hover: white(0.65),
+                    tiles,
+                    tile_fg,
+                }
+            }
+            NotchColorVariant::Theme | NotchColorVariant::Tinted | NotchColorVariant::Accent => {
+                NotchColors::from_derived(self.derived.derive_notch(variant))
+            }
         }
     }
 }

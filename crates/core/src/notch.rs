@@ -51,6 +51,49 @@ pub enum NotchWithoutNotch {
     Hide,
 }
 
+/// Colour variant for the virtual notch, derived from the active theme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchColorVariant {
+    #[default]
+    Black,
+    Theme,
+    Tinted,
+    Accent,
+}
+
+impl NotchColorVariant {
+    pub const ALL: [NotchColorVariant; 4] = [Self::Black, Self::Theme, Self::Tinted, Self::Accent];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Black => "black",
+            Self::Theme => "theme",
+            Self::Tinted => "tinted",
+            Self::Accent => "accent",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "black" => Some(Self::Black),
+            "theme" => Some(Self::Theme),
+            "tinted" => Some(Self::Tinted),
+            "accent" => Some(Self::Accent),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Black => "Black",
+            Self::Theme => "Theme",
+            Self::Tinted => "Tinted",
+            Self::Accent => "Accent",
+        }
+    }
+}
+
 pub const DEFAULT_NOTCH_SHORTCUT: &str = "alt+shift+space";
 
 /// A section of the expanded panel. People pick which ones it keeps and in what order.
@@ -61,6 +104,8 @@ pub enum NotchWidget {
     Caffeinate,
     /// The track Music or Spotify is playing, with artwork and transport buttons.
     NowPlaying,
+    /// Upcoming Calendar.app events for the next few hours / days.
+    Schedule,
     /// Volume and (through BetterDisplay) display brightness sliders.
     Sound,
     /// The quick-launch tiles.
@@ -70,9 +115,10 @@ pub enum NotchWidget {
 }
 
 /// Every widget, in the default order.
-pub const NOTCH_WIDGETS: [NotchWidget; 5] = [
+pub const NOTCH_WIDGETS: [NotchWidget; 6] = [
     NotchWidget::Caffeinate,
     NotchWidget::NowPlaying,
+    NotchWidget::Schedule,
     NotchWidget::Sound,
     NotchWidget::QuickLaunch,
     NotchWidget::LastCopied,
@@ -83,6 +129,7 @@ impl NotchWidget {
         match self {
             NotchWidget::Caffeinate => "Caffeinate controls",
             NotchWidget::NowPlaying => "Now playing",
+            NotchWidget::Schedule => "Schedule",
             NotchWidget::Sound => "Sound and brightness",
             NotchWidget::QuickLaunch => "Quick launch tiles",
             NotchWidget::LastCopied => "Last copied",
@@ -154,6 +201,25 @@ where
         .collect())
 }
 
+/// Reads an enum or value, falling back to `Default::default()` when encountering an unknown
+/// variant from a newer Launch version or hand-edited file.
+fn known_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value<T> {
+        Known(T),
+        Unknown(serde::de::IgnoredAny),
+    }
+    Ok(match Value::<T>::deserialize(d)? {
+        Value::Known(v) => v,
+        Value::Unknown(_) => T::default(),
+    })
+}
+
 fn defaults<T: Copy>(all: &[T]) -> Vec<NotchItem<T>> {
     all.iter()
         .map(|&item| NotchItem { item, shown: true })
@@ -208,6 +274,9 @@ pub struct NotchSettings {
     #[serde(deserialize_with = "known_items")]
     pub tiles: Vec<NotchItem<NotchTile>>,
     pub without_notch: NotchWithoutNotch,
+    /// Colour variant derived from the active theme.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub color_variant: NotchColorVariant,
 }
 
 impl Default for NotchSettings {
@@ -225,6 +294,7 @@ impl Default for NotchSettings {
             widgets: defaults(&NOTCH_WIDGETS),
             tiles: defaults(&NOTCH_TILES),
             without_notch: NotchWithoutNotch::FloatingPill,
+            color_variant: NotchColorVariant::Black,
         }
     }
 }
@@ -302,6 +372,7 @@ mod tests {
         assert_eq!(s.panel_tiles(), NOTCH_TILES.to_vec());
         assert_eq!(s.shortcut, DEFAULT_NOTCH_SHORTCUT);
         assert_eq!(s.without_notch, NotchWithoutNotch::FloatingPill);
+        assert_eq!(s.color_variant, NotchColorVariant::Black);
     }
 
     #[test]
@@ -311,6 +382,7 @@ mod tests {
             position: NotchPosition::Left,
             alignment: NotchAlignment::End,
             without_notch: NotchWithoutNotch::EdgeBar,
+            color_variant: NotchColorVariant::Tinted,
             ..Default::default()
         };
         let json = serde_json::to_string(&s).expect("json");
@@ -319,11 +391,20 @@ mod tests {
                 && json.contains("\"left\"")
                 && json.contains("\"end\"")
                 && json.contains("\"edge_bar\"")
+                && json.contains("\"tinted\"")
         );
         assert_eq!(
             serde_json::from_str::<NotchSettings>(&json).expect("parse"),
             s
         );
+    }
+
+    #[test]
+    fn unknown_color_variant_falls_back_to_default() {
+        let s: NotchSettings =
+            serde_json::from_str(r#"{"enabled":false,"color_variant":"glass"}"#).expect("parse");
+        assert!(!s.enabled);
+        assert_eq!(s.color_variant, NotchColorVariant::Black);
     }
 
     #[test]
@@ -337,12 +418,13 @@ mod tests {
             s.panel_widgets(),
             vec![
                 NotchWidget::Caffeinate,
+                NotchWidget::Schedule,
                 NotchWidget::LastCopied,
                 NotchWidget::QuickLaunch
             ]
         );
         // Hidden widgets keep their place in the order.
-        assert_eq!(s.widget_list()[2].item, NotchWidget::Sound);
+        assert_eq!(s.widget_list()[3].item, NotchWidget::Sound);
         assert!(!s.move_widget(NotchWidget::Caffeinate, -1), "already first");
 
         s.set_tile_shown(NotchTile::Notes, false);
@@ -370,7 +452,8 @@ mod tests {
                 NotchWidget::LastCopied,
                 NotchWidget::Caffeinate,
                 NotchWidget::NowPlaying,
-                NotchWidget::QuickLaunch
+                NotchWidget::Schedule,
+                NotchWidget::QuickLaunch,
             ]
         );
         // Entries from a newer version are skipped, not fatal.

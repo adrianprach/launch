@@ -31,7 +31,7 @@ use crate::theme::{
     list_available_themes,
 };
 
-const RETENTION_OPTIONS: &[(u32, &str)] = &[
+pub(super) const RETENTION_OPTIONS: &[(u32, &str)] = &[
     (1, "1 day"),
     (7, "7 days"),
     (30, "30 days"),
@@ -89,6 +89,7 @@ pub enum SettingsSection {
     Snippets,
     Quicklinks,
     Notes,
+    Ai,
     Notch,
     Caffeinate,
     Commands,
@@ -97,13 +98,14 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 11] = [
+    pub const ALL: [SettingsSection; 12] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
         SettingsSection::Snippets,
         SettingsSection::Quicklinks,
         SettingsSection::Notes,
+        SettingsSection::Ai,
         SettingsSection::Notch,
         SettingsSection::Caffeinate,
         SettingsSection::Commands,
@@ -119,6 +121,7 @@ impl SettingsSection {
             SettingsSection::Snippets => "settings-nav-snippets",
             SettingsSection::Quicklinks => "settings-nav-quicklinks",
             SettingsSection::Notes => "settings-nav-notes",
+            SettingsSection::Ai => "settings-nav-ai",
             SettingsSection::Notch => "settings-nav-notch",
             SettingsSection::Caffeinate => "settings-nav-caffeinate",
             SettingsSection::Commands => "settings-nav-commands",
@@ -135,6 +138,7 @@ impl SettingsSection {
             SettingsSection::Snippets => "Snippets",
             SettingsSection::Quicklinks => "Quicklinks",
             SettingsSection::Notes => "Notes",
+            SettingsSection::Ai => "Quick AI",
             SettingsSection::Notch => "Notch",
             SettingsSection::Caffeinate => "Caffeinate",
             SettingsSection::Commands => "Commands",
@@ -155,6 +159,9 @@ impl SettingsSection {
                 "Saved URL templates, web search bangs and default search engine."
             }
             SettingsSection::Notes => "Floating sticky notes, toggle hotkey and local storage.",
+            SettingsSection::Ai => {
+                "OpenAI-compatible endpoint, model selection and local chat history."
+            }
             SettingsSection::Notch => "Live status around the camera, toasts and the quick panel.",
             SettingsSection::Caffeinate => {
                 "Keep your Mac awake without a background helper. State resets when Launch quits."
@@ -175,6 +182,7 @@ impl SettingsSection {
             SettingsSection::Snippets => 4,
             SettingsSection::Quicklinks => crate::quicklinks_view::QUICKLINKS_TILE,
             SettingsSection::Notes => crate::notes_view::NOTES_TILE,
+            SettingsSection::Ai => crate::ai_view::AI_TILE,
             SettingsSection::Notch => 3,
             SettingsSection::Caffeinate => crate::caffeinate_view::CAFFEINATE_TILE,
             SettingsSection::Commands => 3,
@@ -191,6 +199,7 @@ impl SettingsSection {
             SettingsSection::Snippets => Glyph::Code,
             SettingsSection::Quicklinks => Glyph::Link,
             SettingsSection::Notes => Glyph::TextLines,
+            SettingsSection::Ai => Glyph::Sparkle,
             SettingsSection::Notch => Glyph::Notch,
             SettingsSection::Caffeinate => Glyph::Cup,
             SettingsSection::Commands => Glyph::Terminal,
@@ -285,6 +294,7 @@ impl SettingsSection {
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
             ],
+            SettingsSection::Ai => ai_section::KEYWORDS,
             SettingsSection::Notch => notch_section::KEYWORDS,
             SettingsSection::Caffeinate => &[
                 "caffeinate",
@@ -384,6 +394,7 @@ impl SettingsSection {
                 "Location",
                 "Saved notes",
             ],
+            SettingsSection::Ai => ai_section::ROW_LABELS,
             SettingsSection::Notch => notch_section::ROW_LABELS,
             SettingsSection::Caffeinate => &[
                 "Toggle Caffeinate hotkey",
@@ -561,7 +572,7 @@ fn resolve_app_info(bundle_id: &str) -> AppInfo {
 }
 
 /// Replaces the user's home directory prefix with `~` for display.
-fn abbreviate_home(path: &std::path::Path) -> String {
+pub(super) fn abbreviate_home(path: &std::path::Path) -> String {
     let shown = path.display().to_string();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
         && !home.as_os_str().is_empty()
@@ -585,6 +596,9 @@ pub enum SettingsDropdown {
     PopToRoot,
     DefaultSearchEngine,
     CaffeinateDuration,
+    AiProvider,
+    AiRetention,
+    AiFetchedModels,
 }
 
 #[derive(Default)]
@@ -679,8 +693,12 @@ impl Default for SettingsUiState {
     }
 }
 
+#[path = "settings/ai_section.rs"]
+mod ai_section;
 #[path = "settings/notch_section.rs"]
 mod notch_section;
+
+pub use ai_section::AiSettingsUi;
 
 pub struct SettingsState {
     pub app_count: usize,
@@ -711,6 +729,27 @@ pub struct SettingsState {
     /// Live virtual-notch overlays.
     pub notch: crate::notch_host::NotchLink,
     pub notch_recorder: ShortcutRecorderModel,
+    pub ai_store: Arc<Mutex<launch_ai::AiConversationStore>>,
+    pub ai_revision: Arc<AtomicU64>,
+    pub ai_ui: AiSettingsUi,
+}
+
+impl SettingsState {
+    pub(crate) fn refresh_permissions(&mut self) {
+        self.post_access_granted = has_post_event_access();
+        self.input_access_granted = has_input_monitoring_access();
+        self.launcher.update(|launcher, _| {
+            launcher.sync_keyword_expander();
+        });
+    }
+}
+
+fn open_privacy_pane(pane: &str) {
+    if cfg!(test) || rune::is_headless() {
+        return;
+    }
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+    let _ = crate::url_open::open(&launch_quicklinks::OpenTarget::Url(url), None);
 }
 
 fn sync_quicklinks_to_launcher(st: &mut SettingsState) {
@@ -734,7 +773,7 @@ fn persist_settings_prefs(st: &SettingsState) {
     }
 }
 
-fn sync_prefs_and_launcher(st: &mut SettingsState, tx: &mut Tx) {
+pub(super) fn sync_prefs_and_launcher(st: &mut SettingsState, tx: &mut Tx) {
     persist_settings_prefs(st);
     tx.color_motion(tok::motion::CALM);
     let prefs_copy = st.prefs.clone();
@@ -776,7 +815,7 @@ fn sync_prefs_and_rescan(st: &mut SettingsState, tx: &mut Tx) {
 }
 
 /// Opens the launcher at the user's chosen window position.
-fn open_launcher_at_pref_position(st: &SettingsState) {
+pub(super) fn open_launcher_at_pref_position(st: &SettingsState) {
     let (target, placement) =
         crate::launcher_placement_for(st.prefs.window_position, crate::LAUNCHER_HEIGHT);
     st.launcher.place(target, placement);
@@ -819,9 +858,11 @@ fn add_search_path(prefs: &mut UserPrefs, path: PathBuf) -> bool {
 
 /// Which hotkey a recorder is rebinding, so collision checks skip the slot itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShortcutSlot<'a> {
+pub(super) enum ShortcutSlot<'a> {
     App(AppShortcutSlot),
     Command(&'a str),
+    Notes,
+    Notch,
 }
 
 /// Whether the stored accelerator `raw` names the same chord as `next`.
@@ -840,7 +881,7 @@ fn builtin_command_title(id: &str) -> &str {
         .map_or(id, |meta| meta.title)
 }
 
-fn check_shortcut_collision(
+pub(super) fn check_shortcut_collision(
     st: &SettingsState,
     slot: ShortcutSlot<'_>,
     next: &Shortcut,
@@ -872,6 +913,15 @@ fn check_shortcut_collision(
         if slot != ShortcutSlot::App(app_slot) && same_shortcut(raw, next) {
             return Err(format!("{caps} is already used by {owner}."));
         }
+    }
+    if slot != ShortcutSlot::Notes
+        && let Some(notes) = &st.notes
+        && same_shortcut(&notes.settings().shortcut, next)
+    {
+        return Err(format!("{caps} is already used by Notes."));
+    }
+    if slot != ShortcutSlot::Notch && same_shortcut(&st.prefs.notch.shortcut, next) {
+        return Err(format!("{caps} is already used by Virtual Notch."));
     }
     for (cmd_id, pref) in &st.prefs.commands {
         if !pref.enabled || slot == ShortcutSlot::Command(cmd_id.as_str()) {
@@ -1014,12 +1064,12 @@ fn section_label(title: &'static str, p: &Palette) -> El {
 }
 
 /// A titled settings group: a sentence-case header (12/500 `text_muted`) over its card.
-fn group(title: &'static str, card: El, p: &Palette) -> El {
+pub(super) fn group(title: &'static str, card: El, p: &Palette) -> El {
     group_with(title, None, None, card, p)
 }
 
 /// [`group`] with an optional faint hint after the title and trailing header controls.
-fn group_with(
+pub(super) fn group_with(
     title: &'static str,
     hint: Option<String>,
     trailing: Option<El>,
@@ -1055,7 +1105,7 @@ fn group_with(
         .child(card)
 }
 
-fn settings_card(key: &'static str, rows: Vec<El>, p: &Palette) -> El {
+pub(super) fn settings_card(key: &'static str, rows: Vec<El>, p: &Palette) -> El {
     let mut card = col()
         .key(key)
         .w_full()
@@ -1072,7 +1122,7 @@ fn settings_card(key: &'static str, rows: Vec<El>, p: &Palette) -> El {
     card
 }
 
-fn setting_row(
+pub(super) fn setting_row(
     label: impl Into<String>,
     hint: Option<String>,
     control: El,
@@ -1082,7 +1132,7 @@ fn setting_row(
     setting_row_styled_hint(label, hint, false, control, enabled, p)
 }
 
-fn setting_row_styled_hint(
+pub(super) fn setting_row_styled_hint(
     label: impl Into<String>,
     hint: Option<String>,
     mono_hint: bool,
@@ -1137,7 +1187,7 @@ fn setting_row_styled_hint(
     r
 }
 
-fn toggle_switch(
+pub(super) fn toggle_switch(
     key: impl Into<String>,
     a11y_label: impl Into<String>,
     on: bool,
@@ -1249,7 +1299,7 @@ fn segmented_control(
     bar
 }
 
-fn dropdown_trigger(
+pub(super) fn dropdown_trigger(
     key: &'static str,
     a11y_label: &'static str,
     value_text: String,
@@ -1337,7 +1387,7 @@ fn dropdown_chevron(color: Color) -> El {
         ))
 }
 
-fn dropdown_popover(
+pub(super) fn dropdown_popover(
     menu_key: &'static str,
     trigger_key: &'static str,
     menu_label: &'static str,
@@ -1421,7 +1471,7 @@ fn dropdown_popover(
         .child(list)
 }
 
-fn secondary_button(
+pub(super) fn secondary_button(
     key: impl Into<String>,
     label: impl Into<String>,
     destructive: bool,
@@ -1463,7 +1513,7 @@ fn secondary_button(
 }
 
 /// Compact 24pt secondary button for group headers and list rows.
-fn small_button(
+pub(super) fn small_button(
     key: impl Into<String>,
     label: impl Into<String>,
     p: &Palette,
@@ -1531,7 +1581,7 @@ fn status_pill(label: impl Into<String>, color: Color, p: &Palette) -> El {
         )
 }
 
-fn format_retention_label(days: u32) -> String {
+pub(super) fn format_retention_label(days: u32) -> String {
     for &(value, label) in RETENTION_OPTIONS {
         if value == days {
             return label.to_owned();
@@ -2423,67 +2473,94 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     );
 
     let primary_idx = usize::from(s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste);
-    let behavior_card = settings_card(
-        "clipboard-behavior-card",
-        vec![
-            setting_row(
-                "Primary action",
-                Some("Swaps ↵ and ⇧↵ when activating a clipboard item".to_owned()),
-                segmented_control(
-                    "seg-clip-primary",
-                    &["Copy", "Paste"],
-                    primary_idx,
-                    true,
-                    p,
-                    |st, idx, tx| {
-                        st.prefs.clipboard_primary = if idx == 1 {
-                            ClipboardPrimaryAction::Paste
-                        } else {
-                            ClipboardPrimaryAction::Copy
-                        };
-                        sync_prefs_and_launcher(st, tx);
-                    },
-                ),
+    let mut behavior_rows = vec![
+        setting_row(
+            "Primary action",
+            Some("Swaps ↵ and ⇧↵ when activating a clipboard item".to_owned()),
+            segmented_control(
+                "seg-clip-primary",
+                &["Copy", "Paste"],
+                primary_idx,
                 true,
                 p,
+                |st, idx, tx| {
+                    st.prefs.clipboard_primary = if idx == 1 {
+                        ClipboardPrimaryAction::Paste
+                    } else {
+                        ClipboardPrimaryAction::Copy
+                    };
+                    sync_prefs_and_launcher(st, tx);
+                },
             ),
-            setting_row(
+            true,
+            p,
+        ),
+        setting_row(
+            "Move item to top after use",
+            Some("Bring recently pasted entries back to the top".to_owned()),
+            toggle_switch(
+                "toggle-clip-bump",
                 "Move item to top after use",
-                Some("Bring recently pasted entries back to the top".to_owned()),
-                toggle_switch(
-                    "toggle-clip-bump",
-                    "Move item to top after use",
-                    s.prefs.clipboard_bump_on_use,
-                    true,
-                    p,
-                    |st, tx| {
-                        st.prefs.clipboard_bump_on_use = !st.prefs.clipboard_bump_on_use;
-                        sync_prefs_and_launcher(st, tx);
-                    },
-                ),
+                s.prefs.clipboard_bump_on_use,
                 true,
                 p,
+                |st, tx| {
+                    st.prefs.clipboard_bump_on_use = !st.prefs.clipboard_bump_on_use;
+                    sync_prefs_and_launcher(st, tx);
+                },
             ),
-            setting_row(
+            true,
+            p,
+        ),
+        setting_row(
+            "Skip concealed & transient items",
+            Some("Ignore password managers and temporary pasteboard entries".to_owned()),
+            toggle_switch(
+                "toggle-clip-concealed",
                 "Skip concealed & transient items",
-                Some("Ignore password managers and temporary pasteboard entries".to_owned()),
-                toggle_switch(
-                    "toggle-clip-concealed",
-                    "Skip concealed & transient items",
-                    s.prefs.clipboard_skip_concealed,
-                    true,
-                    p,
-                    |st, tx| {
-                        st.prefs.clipboard_skip_concealed = !st.prefs.clipboard_skip_concealed;
-                        update_clipboard_store_config(st, tx);
-                    },
-                ),
+                s.prefs.clipboard_skip_concealed,
                 true,
                 p,
+                |st, tx| {
+                    st.prefs.clipboard_skip_concealed = !st.prefs.clipboard_skip_concealed;
+                    update_clipboard_store_config(st, tx);
+                },
             ),
-        ],
-        p,
-    );
+            true,
+            p,
+        ),
+    ];
+    if !s.post_access_granted && s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste {
+        behavior_rows.push(setting_row(
+            "Paste permission",
+            Some(
+                "Accessibility is required to paste into other apps (remove & re-add Launch after updates)".to_owned(),
+            ),
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(status_pill("Needs Accessibility", p.warning, p))
+                .child(secondary_button(
+                    "grant-clipboard-access",
+                    "Grant Access",
+                    false,
+                    true,
+                    p,
+                    |st, _| {
+                        let post_ok =
+                            request_post_event_access() || has_post_event_access();
+                        st.post_access_granted = post_ok;
+                        if !post_ok {
+                            open_privacy_pane("Privacy_Accessibility");
+                        }
+                        st.launcher.update(|l, _| l.sync_keyword_expander());
+                    },
+                )),
+            true,
+            p,
+        ));
+    }
+    let behavior_card = settings_card("clipboard-behavior-card", behavior_rows, p);
 
     let mut blacklist_rows: Vec<El> = Vec::new();
     if s.prefs.clipboard_blacklist.is_empty() {
@@ -2695,16 +2772,64 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         )
     };
 
-    let (status_label, status_color) = match s.expansion_status {
-        ExpansionStatus::Active => ("Active", p.success),
-        ExpansionStatus::Paused => ("Paused", p.text_muted),
-        ExpansionStatus::IdleNoKeywords => ("Idle", p.text_muted),
-        ExpansionStatus::NeedsInputMonitoring => ("Needs Input Monitoring", p.warning),
+    let needs_both = s.prefs.snippets_expansion_enabled
+        && snip_kw > 0
+        && !s.input_access_granted
+        && !s.post_access_granted;
+    let (status_label, status_color) = if needs_both {
+        ("Needs Permissions", p.warning)
+    } else {
+        match s.expansion_status {
+            ExpansionStatus::Active => ("Active", p.success),
+            ExpansionStatus::Paused => ("Paused", p.text_muted),
+            ExpansionStatus::IdleNoKeywords => ("Idle", p.text_muted),
+            ExpansionStatus::NeedsInputMonitoring => ("Needs Input Monitoring", p.warning),
+            ExpansionStatus::NeedsAccessibility => ("Needs Accessibility", p.warning),
+        }
     };
 
     let access_needed = !s.post_access_granted
         || (snip_kw > 0 && !s.input_access_granted)
-        || s.expansion_status == ExpansionStatus::NeedsInputMonitoring;
+        || matches!(
+            s.expansion_status,
+            ExpansionStatus::NeedsInputMonitoring | ExpansionStatus::NeedsAccessibility
+        );
+
+    let counts_summary = format!(
+        "{snip_total} {} · {snip_kw} {} · {snip_sc} {}",
+        if snip_total == 1 {
+            "snippet"
+        } else {
+            "snippets"
+        },
+        if snip_kw == 1 { "keyword" } else { "keywords" },
+        if snip_sc == 1 {
+            "shortcut"
+        } else {
+            "shortcuts"
+        },
+    );
+    let status_subtitle = if access_needed {
+        let mut missing = Vec::new();
+        if (snip_kw > 0 && !s.input_access_granted)
+            || s.expansion_status == ExpansionStatus::NeedsInputMonitoring
+        {
+            missing.push("Input Monitoring");
+        }
+        if !s.post_access_granted || s.expansion_status == ExpansionStatus::NeedsAccessibility {
+            missing.push("Accessibility");
+        }
+        if missing.is_empty() {
+            counts_summary
+        } else {
+            format!(
+                "{counts_summary} · Missing {} (remove & re-add Launch in System Settings after updates)",
+                missing.join(" & ")
+            )
+        }
+    } else {
+        counts_summary
+    };
 
     let mut status_controls = row()
         .gap(8.0)
@@ -2732,10 +2857,28 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             true,
             p,
             |st, _| {
-                let input_ok = request_input_monitoring_access() || has_input_monitoring_access();
-                let post_ok = request_post_event_access() || has_post_event_access();
-                st.input_access_granted = input_ok;
-                st.post_access_granted = post_ok;
+                let input_ok = if st.input_access_granted {
+                    true
+                } else {
+                    request_input_monitoring_access() || has_input_monitoring_access()
+                };
+                let post_ok = if st.post_access_granted {
+                    true
+                } else {
+                    request_post_event_access() || has_post_event_access()
+                };
+                let snip_kw = st
+                    .snippet_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keyword_count();
+                st.input_access_granted = has_input_monitoring_access() || input_ok;
+                st.post_access_granted = has_post_event_access() || post_ok;
+                if snip_kw > 0 && !st.input_access_granted {
+                    open_privacy_pane("Privacy_ListenEvent");
+                } else if !st.post_access_granted {
+                    open_privacy_pane("Privacy_Accessibility");
+                }
                 st.launcher.update(|launcher, _| {
                     launcher.sync_keyword_expander();
                 });
@@ -2785,20 +2928,7 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Expansion status",
-                Some(format!(
-                    "{snip_total} {} · {snip_kw} {} · {snip_sc} {}",
-                    if snip_total == 1 {
-                        "snippet"
-                    } else {
-                        "snippets"
-                    },
-                    if snip_kw == 1 { "keyword" } else { "keywords" },
-                    if snip_sc == 1 {
-                        "shortcut"
-                    } else {
-                        "shortcuts"
-                    },
-                )),
+                Some(status_subtitle),
                 status_controls,
                 true,
                 p,
@@ -2893,7 +3023,7 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ]
 }
 
-fn compact_input_box(width: f32, p: &Palette, input: El) -> El {
+pub(super) fn compact_input_box(width: f32, p: &Palette, input: El) -> El {
     row()
         .w(width)
         .h(28.0)
@@ -3188,6 +3318,28 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 true,
                 p,
             ),
+            setting_row(
+                "Currency conversion",
+                Some(
+                    "Convert currencies in the calculator (100 usd to eur). Downloads ECB's \
+                     daily rates when you convert, at most once per working day; offline it \
+                     uses the last saved rates."
+                        .to_owned(),
+                ),
+                toggle_switch(
+                    "toggle-currency-conversion",
+                    "Currency conversion",
+                    s.prefs.currency_conversion,
+                    s.prefs.answer_cards,
+                    p,
+                    |st, tx| {
+                        st.prefs.currency_conversion = !st.prefs.currency_conversion;
+                        sync_prefs_and_refresh_items(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
         ],
         p,
     );
@@ -3385,15 +3537,30 @@ fn finalize_raycast_apply(
     old_commands: &std::collections::BTreeMap<String, launch_core::CommandPref>,
     tx: &mut Tx,
 ) {
-    st.launcher_recorder = ShortcutRecorderModel::from_accel(&st.prefs.launcher_shortcut);
-    st.clipboard_recorder = ShortcutRecorderModel::from_accel(&st.prefs.clipboard_shortcut);
-    st.snippets_recorder = ShortcutRecorderModel::from_accel(&st.prefs.snippets_shortcut);
+    if st.prefs.launcher_shortcut != old_launcher {
+        st.launcher_recorder = ShortcutRecorderModel::from_accel(&st.prefs.launcher_shortcut);
+    }
+    if st.prefs.clipboard_shortcut != old_clipboard {
+        st.clipboard_recorder = ShortcutRecorderModel::from_accel(&st.prefs.clipboard_shortcut);
+    }
+    if st.prefs.snippets_shortcut != old_snippets {
+        st.snippets_recorder = ShortcutRecorderModel::from_accel(&st.prefs.snippets_shortcut);
+    }
     if let Some(notes) = &st.notes {
         let settings = notes.settings();
-        st.notes_recorder = ShortcutRecorderModel::from_accel(&settings.shortcut);
+        if old_notes != Some(settings.shortcut.as_str()) {
+            st.notes_recorder = ShortcutRecorderModel::from_accel(&settings.shortcut);
+        }
         notes.apply_settings(settings);
     }
-    st.ui.command_recorders.clear();
+    for (cmd_id, pref) in &st.prefs.commands {
+        let prev = old_commands.get(cmd_id);
+        let prev_hk = prev.map_or("", |p| p.hotkey.as_str());
+        let prev_en = prev.is_none_or(|p| p.enabled);
+        if prev_hk != pref.hotkey || prev_en != pref.enabled {
+            st.ui.command_recorders.remove(cmd_id);
+        }
+    }
     st.ui.command_alias_edits.clear();
 
     rebind_imported_shortcuts(
@@ -3479,7 +3646,7 @@ fn start_raycast_import_from_paths(st: &mut SettingsState, paths: Vec<PathBuf>, 
 }
 
 fn rebind_imported_shortcuts(
-    st: &SettingsState,
+    st: &mut SettingsState,
     old_launcher: &str,
     old_clipboard: &str,
     old_snippets: &str,
@@ -3494,6 +3661,8 @@ fn rebind_imported_shortcuts(
             t.parse::<Shortcut>().ok()
         }
     };
+    let mut slot_errors: Vec<(AppShortcutSlot, String)> = Vec::new();
+    let mut command_errors: Vec<(String, String, String)> = Vec::new();
     {
         let mut reg = st
             .shortcut_registry
@@ -3518,7 +3687,9 @@ fn rebind_imported_shortcuts(
         ] {
             if old != new {
                 let sc = parse_opt(new);
-                let _ = reg.rebind_app_slot(&st.launcher, slot, sc.as_ref());
+                if let Err(err) = reg.rebind_app_slot(&st.launcher, slot, sc.as_ref()) {
+                    slot_errors.push((slot, err));
+                }
             }
         }
         for (cmd_id, pref) in &st.prefs.commands {
@@ -3528,18 +3699,42 @@ fn rebind_imported_shortcuts(
             if prev_hk != pref.hotkey || prev_en != pref.enabled {
                 if pref.enabled {
                     let sc = parse_opt(&pref.hotkey);
-                    let _ = reg.rebind_command(&st.launcher, cmd_id, sc.as_ref());
+                    if let Err(err) = reg.rebind_command(&st.launcher, cmd_id, sc.as_ref()) {
+                        command_errors.push((cmd_id.clone(), pref.hotkey.clone(), err));
+                    }
                 } else {
                     reg.unregister_command(&st.launcher, cmd_id);
                 }
             }
         }
     }
+    for (slot, err) in slot_errors {
+        let rec = match slot {
+            AppShortcutSlot::Launcher => &mut st.launcher_recorder,
+            AppShortcutSlot::Clipboard => &mut st.clipboard_recorder,
+            AppShortcutSlot::Snippets => &mut st.snippets_recorder,
+            AppShortcutSlot::Caffeinate => &mut st.caffeinate_recorder,
+        };
+        rec.error = Some(err);
+        rec.unregistered = true;
+    }
+    for (cmd_id, hotkey, err) in command_errors {
+        let rec = st
+            .ui
+            .command_recorders
+            .entry(cmd_id)
+            .or_insert_with(|| ShortcutRecorderModel::from_accel(&hotkey));
+        rec.error = Some(err);
+        rec.unregistered = true;
+    }
     if let Some(notes) = &st.notes {
         let new_notes = notes.settings().shortcut;
         if old_notes != Some(new_notes.as_str()) {
             let sc = parse_opt(&new_notes);
-            let _ = notes.rebind_shortcut(sc.as_ref());
+            if let Err(err) = notes.rebind_shortcut(sc.as_ref()) {
+                st.notes_recorder.error = Some(err);
+                st.notes_recorder.unregistered = true;
+            }
         }
     }
 }
@@ -3842,6 +4037,7 @@ fn render_open_dropdown(
                 },
             ))
         }
+        (SettingsSection::Ai, _) => ai_section::render_ai_dropdown(s, p),
         _ => None,
     }
 }
@@ -3888,6 +4084,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Snippets => render_snippets_section(s, &p),
         SettingsSection::Quicklinks => render_quicklinks_section(s, &p),
         SettingsSection::Notes => render_notes_section(s, &p),
+        SettingsSection::Ai => ai_section::render_ai_section(s, &p),
         SettingsSection::Notch => notch_section::render_notch_section(s, &p),
         SettingsSection::Caffeinate => render_caffeinate_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
@@ -4602,6 +4799,8 @@ fn update_notes_settings(st: &mut SettingsState, f: impl FnOnce(&mut launch_note
         let mut settings = link.settings();
         f(&mut settings);
         link.apply_settings(settings);
+        st.notch
+            .set_tile_hotkeys(crate::notch_tile_hotkeys(&st.prefs, link));
     }
 }
 
@@ -4649,6 +4848,9 @@ fn render_notes_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                         let Some(link) = st.notes.clone() else {
                             return Err("The notes window is not running.".to_owned());
                         };
+                        if let Some(sc) = next {
+                            check_shortcut_collision(st, ShortcutSlot::Notes, sc)?;
+                        }
                         link.rebind_shortcut(next)?;
                         let canonical = next.map(ToString::to_string).unwrap_or_default();
                         update_notes_settings(st, |n| n.shortcut = canonical);
@@ -4886,7 +5088,7 @@ mod tests {
     use launch_clipboard::ClipboardConfig;
     use launch_core::load_prefs;
     use rune::accesskit::{Action, ActionData, Toggled};
-    use rune::{App, AppSpec, Env, Runtime};
+    use rune::{App, AppSpec, Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 
     struct Harness {
         rt: Runtime<SettingsState>,
@@ -4951,6 +5153,11 @@ mod tests {
                 expansion_status: ExpansionStatus::IdleNoKeywords,
                 post_access_granted: true,
                 input_access_granted: true,
+                ai_store: Arc::new(Mutex::new(launch_ai::AiConversationStore::in_memory(
+                    Vec::new(),
+                ))),
+                ai_revision: Arc::new(AtomicU64::new(1)),
+                ai_ui: AiSettingsUi::default(),
             };
             let mut rt = Runtime::new(
                 state,
@@ -5026,6 +5233,7 @@ mod tests {
                 Glyph::Code,
                 Glyph::Link,
                 Glyph::TextLines,
+                Glyph::Sparkle,
                 Glyph::Notch,
                 Glyph::Cup,
                 Glyph::Terminal,
@@ -5416,6 +5624,7 @@ mod tests {
                 "Snippets",
                 "Quicklinks",
                 "Notes",
+                "Quick AI",
                 "Notch",
                 "Caffeinate",
                 "Commands",
@@ -5990,6 +6199,34 @@ mod tests {
     }
 
     #[test]
+    fn notch_color_variant_persists_and_is_searchable() {
+        use launch_core::NotchColorVariant;
+
+        let mut h = Harness::new("notch-color-variant");
+        h.open_section(SettingsSection::Notch);
+        assert_eq!(
+            h.rt.state.prefs.notch.color_variant,
+            NotchColorVariant::Black
+        );
+
+        for (idx, expected) in [
+            (1, NotchColorVariant::Theme),
+            (2, NotchColorVariant::Tinted),
+            (3, NotchColorVariant::Accent),
+            (0, NotchColorVariant::Black),
+        ] {
+            h.click(&format!("notch-color-variant-{idx}"));
+            assert_eq!(h.rt.state.prefs.notch.color_variant, expected);
+            assert_eq!(h.saved().notch.color_variant, expected);
+        }
+
+        let hits = search_settings("colour variant");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].section, SettingsSection::Notch);
+        assert_eq!(hits[0].rows[0].1, "row-colour-variant");
+    }
+
+    #[test]
     fn multi_file_raycast_import_and_drop_files() {
         let mut h = Harness::new("multi-drop");
         let ql_path = h.dir.join("quicklinks.json");
@@ -6066,5 +6303,349 @@ mod tests {
             h.rt.state.ui.raycast_import_status,
             Some((_, false))
         ));
+    }
+
+    #[test]
+    fn notes_and_notch_shortcut_recording_persistence_and_collisions() {
+        let mut h = Harness::new("notes-notch-shortcuts");
+        let notes_app = crate::notes_view::build_notes_app();
+        let notes_store = Arc::new(Mutex::new(launch_notes::NoteStore::open(h.dir.clone())));
+        let notes_link = crate::notes_view::NotesLink {
+            store: Arc::clone(&notes_store),
+            handle: notes_app.handle(),
+            shortcut_id: Arc::new(Mutex::new(None)),
+        };
+        let initial_notes = notes_link.settings().shortcut;
+        h.rt.state.notes_recorder = ShortcutRecorderModel::from_accel(&initial_notes);
+        h.rt.state.notes = Some(notes_link);
+        h.frame();
+
+        h.open_section(SettingsSection::Notes);
+        assert!(h.has_key("shortcut-notes"));
+
+        let record_ctrl_shift_n = |h: &mut Harness| {
+            let (x, y) = h.rt.find("shortcut-notes").expect("shortcut-notes bounds");
+            h.rt.pointer_down(x, y);
+            h.rt.pointer_up(x, y);
+            h.frame();
+            assert!(h.rt.state.notes_recorder.recording);
+
+            let ctrl_shift = Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            };
+            h.rt.physical_input(PhysicalInput::Key {
+                key: PhysicalKeyCode::KeyN,
+                mods: ctrl_shift,
+                consumed_mods: Mods::default(),
+                pressed: true,
+                repeat: false,
+                text: None,
+            });
+            h.frame();
+            h.rt.physical_input(PhysicalInput::Key {
+                key: PhysicalKeyCode::KeyN,
+                mods: ctrl_shift,
+                consumed_mods: Mods::default(),
+                pressed: false,
+                repeat: false,
+                text: None,
+            });
+            h.frame();
+        };
+
+        // Record Ctrl+Shift+N and verify it persists to notes.json.
+        record_ctrl_shift_n(&mut h);
+        assert!(!h.rt.state.notes_recorder.recording);
+        assert!(h.rt.state.notes_recorder.error.is_none());
+        assert_eq!(h.rt.state.notes_recorder.canonical(), "ctrl+shift+n");
+        assert_eq!(
+            launch_notes::NoteStore::open(h.dir.clone())
+                .settings()
+                .shortcut,
+            "ctrl+shift+n"
+        );
+
+        // Re-recording the exact same chord (both registered and unregistered) succeeds directly
+        // without switching to another key first.
+        record_ctrl_shift_n(&mut h);
+        assert!(!h.rt.state.notes_recorder.recording);
+        assert!(h.rt.state.notes_recorder.error.is_none());
+        assert_eq!(h.rt.state.notes_recorder.canonical(), "ctrl+shift+n");
+
+        h.rt.state.notes_recorder.unregistered = true;
+        h.rt.state.notes_recorder.error = Some("stale error".to_owned());
+        h.frame();
+        record_ctrl_shift_n(&mut h);
+        assert!(!h.rt.state.notes_recorder.recording);
+        assert!(!h.rt.state.notes_recorder.unregistered);
+        assert!(h.rt.state.notes_recorder.error.is_none());
+        assert_eq!(h.rt.state.notes_recorder.canonical(), "ctrl+shift+n");
+
+        // Collision checks cover Notes and Virtual Notch across slots.
+        let notes_sc: Shortcut = "ctrl+shift+n".parse().expect("notes accel");
+        let notch_sc: Shortcut =
+            h.rt.state
+                .prefs
+                .notch
+                .shortcut
+                .parse()
+                .expect("notch accel");
+        let launcher_sc: Shortcut =
+            h.rt.state
+                .prefs
+                .launcher_shortcut
+                .parse()
+                .expect("launcher accel");
+
+        let err = check_shortcut_collision(
+            &h.rt.state,
+            ShortcutSlot::App(AppShortcutSlot::Launcher),
+            &notes_sc,
+        )
+        .expect_err("notes shortcut collides with launcher");
+        assert!(err.contains("Notes"), "{err}");
+        assert!(check_shortcut_collision(&h.rt.state, ShortcutSlot::Notch, &notes_sc).is_err());
+        assert!(
+            check_shortcut_collision(
+                &h.rt.state,
+                ShortcutSlot::Command("builtin:clipboard"),
+                &notes_sc,
+            )
+            .is_err()
+        );
+        assert!(check_shortcut_collision(&h.rt.state, ShortcutSlot::Notes, &notes_sc).is_ok());
+
+        let err = check_shortcut_collision(&h.rt.state, ShortcutSlot::Notes, &notch_sc)
+            .expect_err("notch shortcut collides with notes");
+        assert!(err.contains("Virtual Notch"), "{err}");
+        assert!(
+            check_shortcut_collision(
+                &h.rt.state,
+                ShortcutSlot::App(AppShortcutSlot::Launcher),
+                &notch_sc,
+            )
+            .is_err()
+        );
+        assert!(check_shortcut_collision(&h.rt.state, ShortcutSlot::Notch, &notch_sc).is_ok());
+
+        assert!(check_shortcut_collision(&h.rt.state, ShortcutSlot::Notes, &launcher_sc).is_err());
+
+        // Recording a colliding shortcut in the Notes recorder rejects it and preserves disk state.
+        let (x, y) = h.rt.find("shortcut-notes").expect("shortcut-notes bounds");
+        h.rt.pointer_down(x, y);
+        h.rt.pointer_up(x, y);
+        h.frame();
+        let alt_mods = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        h.rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Space,
+            mods: alt_mods,
+            consumed_mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+        });
+        h.frame();
+        assert!(h.rt.state.notes_recorder.recording);
+        assert!(h.rt.state.notes_recorder.error.is_some());
+        assert_eq!(
+            launch_notes::NoteStore::open(h.dir.clone())
+                .settings()
+                .shortcut,
+            "ctrl+shift+n"
+        );
+    }
+
+    #[test]
+    fn ai_section_provider_key_retention_and_search() {
+        let mut h = Harness::new("ai");
+
+        let or_hits = search_settings("openrouter");
+        assert!(
+            or_hits.iter().any(|hit| hit.section == SettingsSection::Ai),
+            "expected `openrouter` to find Quick AI settings"
+        );
+        let ai_hits = search_settings("quick ai");
+        assert_eq!(ai_hits[0].section, SettingsSection::Ai);
+
+        h.open_section(SettingsSection::Ai);
+        assert!(!h.rt.state.prefs.ai.enabled);
+
+        h.click("toggle-ai-enabled");
+        assert!(h.rt.state.prefs.ai.enabled);
+        assert!(
+            h.saved().ai.enabled,
+            "ai.enabled persisted to settings.json"
+        );
+
+        h.click("toggle-ai-save-history");
+        assert!(!h.rt.state.prefs.ai.save_history);
+        h.click("toggle-ai-save-history");
+        assert!(h.rt.state.prefs.ai.save_history);
+
+        // Select OpenRouter via provider dropdown.
+        h.click("dropdown-ai-provider");
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::AiProvider)
+        );
+        h.click("menu-ai-provider-opt-1");
+        assert_eq!(
+            h.rt.state.prefs.ai.provider,
+            launch_core::AiProviderPreset::OpenRouter
+        );
+        assert_eq!(
+            h.rt.state.prefs.ai.base_url,
+            launch_core::AiProviderPreset::OpenRouter.default_base_url()
+        );
+        assert_eq!(
+            h.rt.state.prefs.ai.model,
+            launch_core::AiProviderPreset::OpenRouter.default_model()
+        );
+
+        // Enter API key -> persisted in <data_dir>/ai_key with 0600 perms, absent from settings.json.
+        assert!(h.rt.accessibility_action(
+            "input-ai-api-key",
+            Action::SetValue,
+            Some(ActionData::Value("sk-secret-test-key".into())),
+        ));
+        h.frame();
+        assert_eq!(launch_ai::load_api_key(&h.dir), "sk-secret-test-key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(h.dir.join("ai_key"))
+                .expect("ai_key metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let settings_raw =
+            std::fs::read_to_string(h.dir.join("settings.json")).expect("read settings.json");
+        assert!(
+            !settings_raw.contains("sk-secret-test-key"),
+            "API key must never be written to settings.json"
+        );
+
+        // Clear API key button wipes ai_key.
+        h.click("ai-clear-key");
+        assert!(!launch_ai::has_api_key(&h.dir));
+        assert!(!h.rt.state.ai_ui.key_present);
+
+        // Seed conversations of mixed ages/pins and test 7-day retention + Clear Unpinned.
+        let now = launch_ai::now_unix_secs();
+        *h.rt.state.ai_store.lock().unwrap() = launch_ai::AiConversationStore::in_memory(vec![
+            launch_ai::AiConversation {
+                id: "old-pinned".to_owned(),
+                title: "Pinned old".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                pinned: true,
+                turns: vec![launch_ai::AiTurn {
+                    prompt: "Old pinned".to_owned(),
+                    response: "Kept".to_owned(),
+                    model: "gpt-4o-mini".to_owned(),
+                    error: None,
+                    created_at_secs: now - 20 * 86_400,
+                }],
+                created_at_secs: now - 20 * 86_400,
+                updated_at_secs: now - 20 * 86_400,
+            },
+            launch_ai::AiConversation {
+                id: "old-unpinned".to_owned(),
+                title: "Old unpinned".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                pinned: false,
+                turns: vec![launch_ai::AiTurn {
+                    prompt: "Old unpinned".to_owned(),
+                    response: "Pruned".to_owned(),
+                    model: "gpt-4o-mini".to_owned(),
+                    error: None,
+                    created_at_secs: now - 20 * 86_400,
+                }],
+                created_at_secs: now - 20 * 86_400,
+                updated_at_secs: now - 20 * 86_400,
+            },
+            launch_ai::AiConversation {
+                id: "recent-unpinned".to_owned(),
+                title: "Recent unpinned".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                pinned: false,
+                turns: vec![launch_ai::AiTurn {
+                    prompt: "Recent".to_owned(),
+                    response: "Kept for now".to_owned(),
+                    model: "gpt-4o-mini".to_owned(),
+                    error: None,
+                    created_at_secs: now - 3_600,
+                }],
+                created_at_secs: now - 3_600,
+                updated_at_secs: now - 3_600,
+            },
+        ]);
+        h.frame();
+
+        h.click("dropdown-ai-retention");
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::AiRetention)
+        );
+        // RETENTION_OPTIONS index 1 is 7 days.
+        h.click("menu-ai-retention-opt-1");
+        assert_eq!(h.rt.state.prefs.ai.retention_days, 7);
+        {
+            let store = h.rt.state.ai_store.lock().unwrap();
+            assert_eq!(store.len(), 2);
+            assert!(store.get("old-pinned").is_some(), "pinned never expires");
+            assert!(store.get("old-unpinned").is_none(), "old unpinned pruned");
+            assert!(store.get("recent-unpinned").is_some());
+        }
+
+        h.click("ai-clear-unpinned");
+        {
+            let store = h.rt.state.ai_store.lock().unwrap();
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.pinned_count(), 1);
+            assert!(store.get("old-pinned").is_some());
+        }
+    }
+
+    #[test]
+    fn snippets_section_shows_accessibility_status_and_grant_button() {
+        let mut h = Harness::new("snip-access");
+        h.open_section(SettingsSection::Snippets);
+        assert!(!h.has_key("grant-snippet-access"));
+
+        h.rt.state.post_access_granted = false;
+        h.rt.state.expansion_status = ExpansionStatus::NeedsAccessibility;
+        h.frame();
+
+        assert!(h.has_key("grant-snippet-access"));
+        let tree = h.rt.accessibility_tree();
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.label() == Some("Needs Accessibility") || n.value() == Some("Needs Accessibility")
+            }),
+            "expected Needs Accessibility status pill in snippets settings"
+        );
+    }
+
+    #[test]
+    fn clipboard_section_shows_grant_button_only_when_paste_lacks_accessibility() {
+        let mut h = Harness::new("clip-access");
+        h.open_section(SettingsSection::Clipboard);
+        assert!(!h.has_key("grant-clipboard-access"));
+
+        h.rt.state.post_access_granted = false;
+        h.rt.state.prefs.clipboard_primary = ClipboardPrimaryAction::Paste;
+        h.frame();
+        assert!(h.has_key("grant-clipboard-access"));
+
+        h.rt.state.prefs.clipboard_primary = ClipboardPrimaryAction::Copy;
+        h.frame();
+        assert!(!h.has_key("grant-clipboard-access"));
     }
 }

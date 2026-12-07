@@ -13,6 +13,7 @@ tooling = ["rune/tooling"]
 
 [dependencies]
 launch-core = { workspace = true }
+launch-ai = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
 launch-search = { workspace = true }
@@ -30,6 +31,7 @@ block2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-app-kit = { workspace = true }
+objc2-core-graphics = { workspace = true }
 
 [lints]
 workspace = true

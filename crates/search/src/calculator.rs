@@ -1,6 +1,10 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use launch_core::{AnswerCard, AnswerKind};
+
+use crate::currency;
 
 const EVAL_BUDGET: Duration = Duration::from_millis(5);
 const MAX_OUTPUT_LEN: usize = 120;
@@ -16,6 +20,11 @@ impl fend_core::Interrupt for DeadlineInterrupt {
 }
 
 pub fn evaluate(query: &str) -> Option<AnswerCard> {
+    evaluate_with(query, currency::snapshot())
+}
+
+/// Evaluates with explicit currency state (`None` = currency conversion off).
+pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Option<AnswerCard> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
@@ -28,6 +37,18 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
 
     let mut ctx = fend_core::Context::new();
     ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
+    let used_currency = Arc::new(AtomicBool::new(false));
+    let (fx_date, fx_offline) = match fx {
+        Some(fx) => {
+            let date = fx.rates.as_ref().map(|r| r.date());
+            ctx.set_exchange_rate_handler_v2(currency::Handler {
+                rates: fx.rates,
+                used: Arc::clone(&used_currency),
+            });
+            (date, fx.offline)
+        }
+        None => (None, false),
+    };
     let interrupt = DeadlineInterrupt {
         deadline: Instant::now() + EVAL_BUDGET,
     };
@@ -46,6 +67,10 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
         || raw.eq_ignore_ascii_case(&normalized)
     {
         return None;
+    }
+
+    if used_currency.load(Ordering::Relaxed) {
+        return currency_card(trimmed, raw, fx_date?, fx_offline);
     }
 
     let kind = classify_kind(&normalized);
@@ -80,6 +105,37 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
         secondary,
         copy_value,
         alt_copy_value,
+        definition: None,
+        calendar: None,
+    })
+}
+
+fn currency_card(
+    input: &str,
+    raw: &str,
+    date: jiff::civil::Date,
+    offline: bool,
+) -> Option<AnswerCard> {
+    let primary = currency::tidy_amount(raw).unwrap_or_else(|| raw.to_owned());
+    let copy_value = primary
+        .split_once(' ')
+        .map_or(primary.as_str(), |(n, _)| n)
+        .to_owned();
+    let day = date.strftime("%-d %b %Y");
+    let source = if offline {
+        format!("ECB rates · {day} (last saved, offline)")
+    } else {
+        format!("ECB rates · {day}")
+    };
+    Some(AnswerCard {
+        kind: AnswerKind::Unit,
+        badge: "FX",
+        input_echo: input.to_owned(),
+        alt_copy_value: Some(primary.clone()),
+        primary,
+        secondary: format!("{source} · Enter copies value"),
+        copy_value,
+        definition: None,
         calendar: None,
     })
 }

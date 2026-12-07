@@ -1,18 +1,25 @@
+mod ai_view;
 mod answer_card;
 mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
+mod currency_rates;
+mod dictionary_view;
+mod emoji_view;
 mod icons;
 mod notch;
 mod notch_host;
 mod notes_view;
 mod now_playing;
 mod platform_dialogs;
+mod ports;
+mod ports_view;
 mod process_view;
 mod processes;
 mod quicklinks_view;
 mod raycast_import;
+mod schedule_view;
 mod settings;
 mod shortcut_ui;
 mod snippets_view;
@@ -32,9 +39,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use jiff::ZonedDateTime;
+use launch_ai::AiConversationStore;
 use launch_clipboard::{
     ClipboardConfig, ClipboardFilter, ClipboardItem, ClipboardKind, ClipboardStore,
-    ClipboardWatcher, now_unix_secs, post_cmd_v_delayed, write_gif_to_pasteboard,
+    ClipboardWatcher, current_change_count, now_unix_secs, post_cmd_v_delayed,
+    write_files_to_pasteboard, write_gif_to_pasteboard, write_png_to_pasteboard,
+    write_text_to_pasteboard,
 };
 use launch_core::{
     Action, AnswerCard, AnswerKind, ClipboardOpGuard, ClipboardPrimaryAction, DataDir, IconRef,
@@ -46,9 +56,9 @@ use launch_quicklinks::{OpenTarget, QuicklinkStore, resolve_target};
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
-    TemplateContext, extract_arguments, has_input_monitoring_access, has_post_event_access,
-    parse_tags_csv, paste_rendered_delayed, read_clipboard_text, render_template,
-    request_post_event_access, sample_snippets, write_expanded_to_pasteboard,
+    TemplateContext, extract_arguments, frontmost_external_app_pid, has_input_monitoring_access,
+    has_post_event_access, parse_tags_csv, paste_rendered_delayed, read_clipboard_text,
+    render_template, request_post_event_access, sample_snippets, write_expanded_to_pasteboard,
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::tok;
@@ -60,10 +70,15 @@ use rune::{
     WindowSpec, col, el, row, spacer, text, text_input,
 };
 
+use ai_view::{AI_TILE, AiSubview, AiUi};
 use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
 use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
+use dictionary_view::DictionaryUi;
+use emoji_view::EmojiUi;
+use ports_view::PortsUi;
 use process_view::{ProcessSort, ProcessUi};
 use quicklinks_view::{QuicklinksLink, QuicklinksUi};
+use schedule_view::ScheduleUi;
 use settings::{SettingsSection, SettingsState, SettingsUiState, settings_view};
 use shortcut_ui::{AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, format_shortcut_hint};
 use snippets_view::{SnippetArgPrompt, SnippetEditorState, SnippetSubview};
@@ -176,6 +191,48 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: process_view::MONITOR_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:open-ports",
+        title: "Open Ports",
+        subtitle: "Listening ports, port forwards & connections",
+        glyph: icons::Glyph::Globe,
+        tile_idx: ports_view::PORTS_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:define-word",
+        title: "Define Word",
+        subtitle: "Look up meanings, usage & origins",
+        glyph: icons::Glyph::Book,
+        tile_idx: dictionary_view::DICTIONARY_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:my-schedule",
+        title: "My Schedule",
+        subtitle: "Upcoming events from Calendar",
+        glyph: icons::Glyph::Calendar,
+        tile_idx: schedule_view::SCHEDULE_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:emoji",
+        title: "Search Emoji & Symbols",
+        subtitle: "Search, browse, copy & paste emojis and symbols",
+        glyph: icons::Glyph::Smile,
+        tile_idx: emoji_view::EMOJI_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:quick-ai",
+        title: "Quick AI",
+        subtitle: "Ask an AI model and stream the answer",
+        glyph: icons::Glyph::Sparkle,
+        tile_idx: AI_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:search-ai-chats",
+        title: "Search AI Chats",
+        subtitle: "Browse, resume & pin saved AI conversations",
+        glyph: icons::Glyph::Sparkle,
+        tile_idx: AI_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:kill-process",
         title: "Kill Process",
         subtitle: "Quit or force quit a running app",
@@ -271,6 +328,11 @@ pub(crate) enum LauncherMode {
     Quicklinks,
     Caffeinate,
     Processes,
+    Ports,
+    Dictionary,
+    Schedule,
+    Emoji,
+    QuickAi,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -344,6 +406,7 @@ pub struct Launcher {
     icon_lru: RefCell<ImageLru<PathBuf>>,
     clip_image_lru: RefCell<ImageLru<PathBuf>>,
     search: Latest<SearchOutput>,
+    fx: currency_rates::FxRates,
     use_latest: bool,
     fixed_now: Option<ZonedDateTime>,
     prefs: UserPrefs,
@@ -393,6 +456,13 @@ pub struct Launcher {
     pub(crate) caffeine: CaffeinateLink,
     pub(crate) caff: CaffeinateUi,
     pub(crate) procs: ProcessUi,
+    pub(crate) ports: PortsUi,
+    pub(crate) dict: DictionaryUi,
+    pub(crate) schedule: ScheduleUi,
+    pub(crate) emoji: EmojiUi,
+    pub(crate) ai: AiUi,
+    pub(crate) ai_revision: Arc<AtomicU64>,
+    seen_ai_revision: u64,
     seen_caffeine_revision: u64,
     pub(crate) caff_top: Option<SearchItem>,
     /// Virtual notch overlays: toasts, Caffeinate status, panel hotkey.
@@ -404,6 +474,8 @@ pub struct Launcher {
     pub(crate) dragging_out: bool,
     /// Deferred focus-loss hide requested while `dragging_out` was active.
     pub(crate) close_after_drag: bool,
+    /// PID of the last frontmost external app observed before or while Launch opened.
+    pub(crate) last_active_app_pid: Option<i32>,
 }
 
 fn builtin_command_items(
@@ -571,6 +643,90 @@ fn builtin_command_items(
                 ],
                 Action::SystemMonitor,
                 "M",
+            ),
+            "builtin:open-ports" => (
+                vec![
+                    "ports".to_owned(),
+                    "open ports".to_owned(),
+                    "listening".to_owned(),
+                    "network".to_owned(),
+                    "localhost".to_owned(),
+                    "port forwarding".to_owned(),
+                    "tunnel".to_owned(),
+                    "lsof".to_owned(),
+                    "netstat".to_owned(),
+                ],
+                Action::OpenPorts,
+                "P",
+            ),
+            "builtin:define-word" => (
+                vec![
+                    "define".to_owned(),
+                    "define word".to_owned(),
+                    "dictionary".to_owned(),
+                    "definition".to_owned(),
+                    "meaning".to_owned(),
+                    "lookup".to_owned(),
+                    "look up".to_owned(),
+                    "dict".to_owned(),
+                ],
+                Action::Define,
+                "D",
+            ),
+            "builtin:my-schedule" => (
+                vec![
+                    "schedule".to_owned(),
+                    "my schedule".to_owned(),
+                    "agenda".to_owned(),
+                    "calendar".to_owned(),
+                    "events".to_owned(),
+                    "meetings".to_owned(),
+                    "upcoming".to_owned(),
+                ],
+                Action::MySchedule,
+                "S",
+            ),
+            "builtin:emoji" => (
+                vec![
+                    "emoji".to_owned(),
+                    "emojis".to_owned(),
+                    "symbol".to_owned(),
+                    "symbols".to_owned(),
+                    "smiley".to_owned(),
+                    "smilies".to_owned(),
+                    "emoticon".to_owned(),
+                    "unicode".to_owned(),
+                    "picker".to_owned(),
+                    "character".to_owned(),
+                    "glyph".to_owned(),
+                ],
+                Action::SearchEmoji,
+                "E",
+            ),
+            "builtin:quick-ai" => (
+                vec![
+                    "ai".to_owned(),
+                    "quick ai".to_owned(),
+                    "ask ai".to_owned(),
+                    "chat".to_owned(),
+                    "llm".to_owned(),
+                    "gpt".to_owned(),
+                    "prompt".to_owned(),
+                ],
+                Action::QuickAi,
+                "A",
+            ),
+            "builtin:search-ai-chats" => (
+                vec![
+                    "ai".to_owned(),
+                    "chats".to_owned(),
+                    "conversations".to_owned(),
+                    "history".to_owned(),
+                    "pinned".to_owned(),
+                    "ask ai".to_owned(),
+                ],
+                Action::SearchAiChats,
+                "H",
             ),
             "builtin:kill-process" => (
                 vec![
@@ -840,7 +996,7 @@ pub(crate) fn snippet_paste_on_enter(s: &Launcher, shift: bool) -> bool {
 
 /// Whether a synthetic ⌘V will reach the active app. Without post-event access macOS drops it
 /// silently, so this asks for it (a system prompt the first time) and the caller copies instead.
-fn can_post_paste() -> bool {
+pub(crate) fn can_post_paste() -> bool {
     has_post_event_access() || {
         let _ = request_post_event_access();
         false
@@ -865,6 +1021,8 @@ impl Launcher {
         notes: notes_view::NotesLink,
         ql_link: QuicklinksLink,
         caffeine: CaffeinateLink,
+        ai_store: Arc<Mutex<AiConversationStore>>,
+        ai_revision: Arc<AtomicU64>,
     ) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
@@ -899,6 +1057,7 @@ impl Launcher {
         let seen_snip_rev = snippet_revision.load(Ordering::Acquire);
         let seen_ql_rev = ql_link.revision();
         let seen_caff_rev = caffeine.revision();
+        let seen_ai_rev = ai_revision.load(Ordering::Acquire);
         Self {
             mode: LauncherMode::Root,
             query,
@@ -915,6 +1074,7 @@ impl Launcher {
             icon_lru: RefCell::new(ImageLru::new(ICON_LRU_CAP)),
             clip_image_lru: RefCell::new(ImageLru::new(CLIP_IMAGE_LRU_CAP)),
             search: Latest::default(),
+            fx: currency_rates::FxRates::default(),
             use_latest: false,
             fixed_now: None,
             prefs,
@@ -961,6 +1121,13 @@ impl Launcher {
             caffeine,
             caff: CaffeinateUi::default(),
             procs: ProcessUi::default(),
+            ports: PortsUi::default(),
+            dict: DictionaryUi::default(),
+            schedule: ScheduleUi::default(),
+            emoji: EmojiUi::default(),
+            ai: AiUi::new(ai_store),
+            ai_revision,
+            seen_ai_revision: seen_ai_rev,
             seen_caffeine_revision: seen_caff_rev,
             caff_top: None,
             notch: notch_host::NotchLink::default(),
@@ -968,6 +1135,35 @@ impl Launcher {
             web_bottom: Vec::new(),
             dragging_out: false,
             close_after_drag: false,
+            last_active_app_pid: None,
+        }
+    }
+
+    pub(crate) fn capture_active_app(&mut self) {
+        if !cfg!(test)
+            && !rune::is_headless()
+            && let Some(pid) = frontmost_external_app_pid()
+        {
+            self.last_active_app_pid = Some(pid);
+        }
+    }
+
+    pub(crate) fn paste_target_pid(&self) -> Option<i32> {
+        if cfg!(test) || rune::is_headless() {
+            None
+        } else {
+            frontmost_external_app_pid().or(self.last_active_app_pid)
+        }
+    }
+
+    pub(crate) fn ensure_post_paste_access(&self) -> bool {
+        if can_post_paste() {
+            true
+        } else {
+            self.settings.update(|st, _| {
+                st.post_access_granted = false;
+            });
+            false
         }
     }
 
@@ -1108,6 +1304,44 @@ impl Launcher {
                     tx.focus_when_shown("proc-query", false);
                 }
             }
+            LauncherMode::Ports => {
+                self.ports.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("ports-query", false);
+                }
+            }
+            LauncherMode::Dictionary => {
+                self.dict.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("dict-query", false);
+                }
+            }
+            LauncherMode::Schedule => {
+                self.schedule.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("schedule-query", false);
+                }
+            }
+            LauncherMode::Emoji => {
+                self.emoji.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("emoji-query", false);
+                }
+            }
+            LauncherMode::QuickAi => match self.ai.subview {
+                AiSubview::Chat => {
+                    self.ai.input.focused = true;
+                    if let Some(tx) = tx {
+                        tx.focus_when_shown("ai-input", false);
+                    }
+                }
+                AiSubview::History => {
+                    self.ai.history_query.focused = true;
+                    if let Some(tx) = tx {
+                        tx.focus_when_shown("ai-history-query", false);
+                    }
+                }
+            },
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1147,6 +1381,10 @@ impl Launcher {
             self.caff.query.clear();
             self.caff.picked = 0;
             self.procs.reset();
+            self.ports.reset();
+            self.dict.reset();
+            self.emoji.reset_view();
+            self.ai.reset_view();
             self.query.clear();
             self.search.cancel();
             self.clear_all_field_focus();
@@ -1160,6 +1398,8 @@ impl Launcher {
             if self.mode == LauncherMode::Processes {
                 // Apps may have launched or quit while the panel was hidden.
                 self.resume_process_sampling(tx.as_deref_mut());
+            } else if self.mode == LauncherMode::Ports {
+                self.resume_ports_scan(tx.as_deref_mut());
             }
             self.refocus_active_input(tx.as_deref_mut());
             if let Some(tx) = tx {
@@ -1304,6 +1544,32 @@ impl Launcher {
                 self.procs.query.focused = true;
                 Some("proc-query")
             }
+            LauncherMode::Ports => {
+                self.ports.query.focused = true;
+                Some("ports-query")
+            }
+            LauncherMode::Dictionary => {
+                self.dict.query.focused = true;
+                Some("dict-query")
+            }
+            LauncherMode::Schedule => {
+                self.schedule.query.focused = true;
+                Some("schedule-query")
+            }
+            LauncherMode::Emoji => {
+                self.emoji.query.focused = true;
+                Some("emoji-query")
+            }
+            LauncherMode::QuickAi => match self.ai.subview {
+                AiSubview::Chat => {
+                    self.ai.input.focused = true;
+                    Some("ai-input")
+                }
+                AiSubview::History => {
+                    self.ai.history_query.focused = true;
+                    Some("ai-history-query")
+                }
+            },
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1337,12 +1603,16 @@ impl Launcher {
             || self.prefs.snippets_expand_trigger != prefs.snippets_expand_trigger
             || self.prefs.snippets_restore_clipboard != prefs.snippets_restore_clipboard;
         let commands_changed = self.prefs.commands != prefs.commands;
+        let ai_retention_changed = self.prefs.ai.retention_days != prefs.ai.retention_days;
         let search_or_cal_changed = self.prefs.search_sensitivity != prefs.search_sensitivity
             || self.prefs.show_suggestions != prefs.show_suggestions
             || self.prefs.answer_cards != prefs.answer_cards
+            || self.prefs.currency_conversion != prefs.currency_conversion
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
+        self.fx
+            .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
         tx.color_motion(tok::motion::CALM);
         self.caffeine.set_keep_display(
             self.prefs.caffeinate_keep_display_awake,
@@ -1362,6 +1632,20 @@ impl Launcher {
             cfg.skip_concealed = self.prefs.clipboard_skip_concealed;
             cfg.app_blacklist = self.prefs.clipboard_blacklist.clone();
             store.update_config(cfg, now_unix_secs());
+        }
+        if ai_retention_changed {
+            let now = self.current_now_secs();
+            let removed = self
+                .ai
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_retention_days(self.prefs.ai.retention_days, now);
+            if removed > 0 {
+                self.ai_revision.fetch_add(1, Ordering::AcqRel);
+            }
+            self.seen_ai_revision = self.ai_revision.load(Ordering::Acquire);
+            self.recompute_ai_history_filter();
         }
         if clip_enabled_changed && !rune::is_headless() {
             if self.prefs.clipboard_enabled {
@@ -1413,6 +1697,7 @@ impl Launcher {
         if !self.prefs.command_pref(command_id).enabled {
             return;
         }
+        self.capture_active_app();
         match command_id {
             "builtin:clipboard" => {
                 self.recheck_theme_on_show();
@@ -1474,6 +1759,27 @@ impl Launcher {
             }
             "builtin:decaffeinate" => {
                 self.stop_caffeinate(tx);
+            }
+            "builtin:emoji" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_emoji_mode(Some(tx));
+                self.place_launcher();
+                self.me.open();
+            }
+            "builtin:quick-ai" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_ai_mode(None, Some(tx));
+                self.place_launcher();
+                self.me.open();
+            }
+            "builtin:search-ai-chats" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_ai_history_mode(Some(tx));
+                self.place_launcher();
+                self.me.open();
             }
             "system:log-out" => {
                 let _ = system_cmd::run(SystemCommand::LogOut, false);
@@ -1619,6 +1925,10 @@ impl Launcher {
         self.ql.clear_focus();
         self.caff.clear_focus();
         self.procs.query.focused = false;
+        self.ports.query.focused = false;
+        self.dict.query.focused = false;
+        self.emoji.query.focused = false;
+        self.ai.clear_focus();
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -1787,20 +2097,31 @@ impl Launcher {
     fn check_app_shortcut_conflict(&self, sc: &Shortcut) -> Option<String> {
         let canon = sc.to_string();
         let caps = sc.keycaps().join("");
-        if self.prefs.launcher_shortcut == canon {
+        let matches = |raw: &str| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty()
+                && (trimmed == canon || trimmed.parse::<Shortcut>().is_ok_and(|other| &other == sc))
+        };
+        if matches(&self.prefs.launcher_shortcut) {
             return Some(format!("{caps} is already used by Open Launcher."));
         }
-        if self.prefs.clipboard_shortcut == canon {
+        if matches(&self.prefs.clipboard_shortcut) {
             return Some(format!("{caps} is already used by Clipboard History."));
         }
-        if self.prefs.snippets_shortcut == canon {
+        if matches(&self.prefs.snippets_shortcut) {
             return Some(format!("{caps} is already used by Snippets."));
         }
-        if self.prefs.caffeinate_shortcut == canon {
+        if matches(&self.prefs.caffeinate_shortcut) {
             return Some(format!("{caps} is already used by Toggle Caffeinate."));
         }
+        if matches(&self.notes.settings().shortcut) {
+            return Some(format!("{caps} is already used by Notes."));
+        }
+        if matches(&self.prefs.notch.shortcut) {
+            return Some(format!("{caps} is already used by Virtual Notch."));
+        }
         for (cmd_id, pref) in &self.prefs.commands {
-            if pref.enabled && pref.hotkey == canon {
+            if pref.enabled && matches(&pref.hotkey) {
                 let label = BUILTIN_COMMANDS
                     .iter()
                     .find(|m| m.id == cmd_id)
@@ -1891,6 +2212,7 @@ impl Launcher {
     }
 
     pub(crate) fn trigger_snippet_by_shortcut(&mut self, id: &str, tx: &mut Tx) {
+        self.capture_active_app();
         let snippet = {
             let store = self.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
             store.get_by_id(id).cloned()
@@ -1980,10 +2302,11 @@ impl Launcher {
         self.snippet_revision.fetch_add(1, Ordering::AcqRel);
         self.on_snippets_changed();
 
-        if paste && !cfg!(test) && !rune::is_headless() && can_post_paste() {
+        let target_pid = self.paste_target_pid();
+        if paste && !cfg!(test) && !rune::is_headless() && self.ensure_post_paste_access() {
             let restore = self.prefs.snippets_restore_clipboard;
             reset_and_close(self, tx);
-            paste_rendered_delayed(rendered, restore);
+            paste_rendered_delayed(rendered, restore, target_pid);
         } else {
             if let Some(html) = &rendered.html
                 && !cfg!(test)
@@ -2071,6 +2394,7 @@ impl Launcher {
 
     fn register_startup_shortcuts(&mut self) {
         let mut init_errors: HashMap<AppShortcutSlot, String> = HashMap::new();
+        let mut command_errors: HashMap<String, String> = HashMap::new();
         {
             let mut reg = self
                 .shortcut_registry
@@ -2124,13 +2448,29 @@ impl Launcher {
                     continue;
                 }
                 let raw = pref.hotkey.trim();
-                if let Ok(sc) = raw.parse::<Shortcut>() {
-                    let _ = reg.rebind_command(&self.me, cmd_id, Some(&sc));
+                if let Ok(sc) = raw.parse::<Shortcut>()
+                    && let Err(err) = reg.rebind_command(&self.me, cmd_id, Some(&sc))
+                {
+                    command_errors.insert(cmd_id.clone(), err);
                 }
             }
         }
 
-        if !init_errors.is_empty() {
+        let notes_error = notes_view::register_startup_shortcut(&self.notes).err();
+        let notch_error = self
+            .prefs
+            .notch
+            .shortcut
+            .trim()
+            .parse::<Shortcut>()
+            .ok()
+            .and_then(|sc| self.notch.rebind_shortcut(&self.me, Some(&sc)).err());
+
+        if !init_errors.is_empty()
+            || !command_errors.is_empty()
+            || notes_error.is_some()
+            || notch_error.is_some()
+        {
             self.settings.update(move |st, _| {
                 if let Some(err) = init_errors.remove(&AppShortcutSlot::Launcher) {
                     st.launcher_recorder.error = Some(err);
@@ -2147,6 +2487,24 @@ impl Launcher {
                 if let Some(err) = init_errors.remove(&AppShortcutSlot::Caffeinate) {
                     st.caffeinate_recorder.error = Some(err);
                     st.caffeinate_recorder.unregistered = true;
+                }
+                if let Some(err) = notes_error {
+                    st.notes_recorder.error = Some(err);
+                    st.notes_recorder.unregistered = true;
+                }
+                if let Some(err) = notch_error {
+                    st.notch_recorder.error = Some(err);
+                    st.notch_recorder.unregistered = true;
+                }
+                for (cmd_id, err) in command_errors {
+                    let init = st.prefs.command_pref(&cmd_id).hotkey;
+                    let rec = st
+                        .ui
+                        .command_recorders
+                        .entry(cmd_id)
+                        .or_insert_with(|| ShortcutRecorderModel::from_accel(&init));
+                    rec.error = Some(err);
+                    rec.unregistered = true;
                 }
             });
         }
@@ -2529,9 +2887,16 @@ impl Launcher {
     fn setup(&mut self, waker: Waker) {
         self.icon_cache = Some(ImageCache::new(waker.clone()));
         self.search.set_waker(waker.clone());
+        self.fx.set_waker(waker.clone());
+        self.dict.set_waker(waker.clone());
+        self.schedule.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
+        self.fx
+            .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
+        // Real dictionary offline; headless scenes install a sample lookup themselves.
         if self.use_latest {
+            launch_search::dictionary::set_lookup(Some(launch_macos_ffi::dictionary_definition));
             if self.prefs.clipboard_enabled {
                 self.start_watcher_if_ready();
             }
@@ -2600,6 +2965,7 @@ impl Launcher {
         } else {
             None
         };
+        self.fx.after_evaluate(&now, self.use_latest);
         self.refresh_caff_top();
         self.refresh_web_rows();
         self.filtered = if self.query.text.trim().is_empty() {
@@ -2854,9 +3220,11 @@ pub(crate) fn launcher_placement_for(
 
 pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() {
+        s.keyword_expander.set_suppressed(false);
         s.last_hidden_at = Some(Instant::now());
         s.me.hide();
     } else {
+        s.capture_active_app();
         s.prepare_reopen_at(Instant::now(), Some(tx));
         s.place_launcher();
         s.me.open();
@@ -2865,9 +3233,11 @@ pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
 
 pub(crate) fn open_clipboard_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() && s.mode == LauncherMode::Clipboard {
+        s.keyword_expander.set_suppressed(false);
         s.last_hidden_at = Some(Instant::now());
         s.me.hide();
     } else {
+        s.capture_active_app();
         s.recheck_theme_on_show();
         s.last_hidden_at = None;
         s.enter_clipboard_mode(Some(tx));
@@ -2878,9 +3248,11 @@ pub(crate) fn open_clipboard_launcher(s: &mut Launcher, tx: &mut Tx) {
 
 pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() && s.mode == LauncherMode::Snippets {
+        s.keyword_expander.set_suppressed(false);
         s.last_hidden_at = Some(Instant::now());
         s.me.hide();
     } else {
+        s.capture_active_app();
         s.recheck_theme_on_show();
         s.last_hidden_at = None;
         s.enter_snippets_mode(Some(tx));
@@ -2932,6 +3304,7 @@ pub(crate) fn notch_tile_hotkeys(prefs: &UserPrefs, notes: &notes_view::NotesLin
 
 /// Opens the launcher on one of the notch's quick-launch views.
 fn open_launcher_for(s: &mut Launcher, tx: &mut Tx, target: notch::QuickTarget) {
+    s.capture_active_app();
     s.recheck_theme_on_show();
     s.last_hidden_at = None;
     match target {
@@ -2957,7 +3330,10 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                 | notch::NotchCommand::SetMuted(_)
                 | notch::NotchCommand::SetBrightness { .. }
                 | notch::NotchCommand::RefreshNowPlaying
-                | notch::NotchCommand::Player(..) => {}
+                | notch::NotchCommand::Player(..)
+                | notch::NotchCommand::RefreshSchedule
+                | notch::NotchCommand::RequestCalendarAccess
+                | notch::NotchCommand::OpenScheduleEvent(_) => {}
                 notch::NotchCommand::ToggleCaffeinate => {
                     s.caffeine.toggle(
                         s.prefs.caffeinate_default_duration,
@@ -2980,6 +3356,11 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                     s.on_caffeinate_changed();
                 }
                 notch::NotchCommand::Open(target) => open_launcher_for(s, tx, target),
+                notch::NotchCommand::OpenMySchedule => {
+                    s.enter_schedule_mode(Some(tx));
+                    s.place_launcher();
+                    s.me.open();
+                }
                 notch::NotchCommand::PasteLastCopied => {
                     paste_newest_clipboard(s, tx);
                 }
@@ -2992,7 +3373,8 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
     s.toggle_caffeinate(tx);
 }
 
-fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
+pub(crate) fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
+    s.keyword_expander.set_suppressed(false);
     s.action_panel.close();
     s.clip_zoom = false;
     s.sync_window_size(tx);
@@ -3003,7 +3385,19 @@ fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.caff.query.clear();
     s.caff.picked = 0;
     s.procs.reset();
-    if s.mode == LauncherMode::Processes {
+    s.ports.reset();
+    s.dict.reset();
+    s.emoji.reset_view();
+    s.ai.cancel_stream();
+    if matches!(
+        s.mode,
+        LauncherMode::Processes
+            | LauncherMode::Ports
+            | LauncherMode::Dictionary
+            | LauncherMode::Schedule
+            | LauncherMode::Emoji
+            | LauncherMode::QuickAi
+    ) {
         s.mode = LauncherMode::Root;
     }
     s.exit_snippets_mode(Some(tx));
@@ -3036,6 +3430,14 @@ fn copy_answer(s: &mut Launcher, tx: &mut Tx, alt: bool) -> bool {
 
 fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
     if s.answer.is_some() && s.picked == 0 {
+        if !alt
+            && s.answer
+                .as_ref()
+                .is_some_and(|c| c.kind == AnswerKind::Definition)
+        {
+            s.open_answer_definition(tx);
+            return;
+        }
         copy_answer(s, tx, alt);
         return;
     }
@@ -3158,6 +3560,30 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.record_recent(&item.id.0);
             s.enter_process_mode(ProcessSort::Name, Some(tx));
         }
+        Some(Action::OpenPorts) => {
+            s.record_recent(&item.id.0);
+            s.enter_ports_mode(Some(tx));
+        }
+        Some(Action::Define) => {
+            s.record_recent(&item.id.0);
+            s.enter_dictionary_mode(None, Some(tx));
+        }
+        Some(Action::MySchedule) => {
+            s.record_recent(&item.id.0);
+            s.enter_schedule_mode(Some(tx));
+        }
+        Some(Action::SearchEmoji) => {
+            s.record_recent(&item.id.0);
+            s.enter_emoji_mode(Some(tx));
+        }
+        Some(Action::QuickAi) => {
+            s.record_recent(&item.id.0);
+            s.enter_ai_mode(None, Some(tx));
+        }
+        Some(Action::SearchAiChats) => {
+            s.record_recent(&item.id.0);
+            s.enter_ai_history_mode(Some(tx));
+        }
         Some(Action::SystemMonitor) => {
             s.record_recent(&item.id.0);
             s.enter_process_mode(ProcessSort::Cpu, Some(tx));
@@ -3223,6 +3649,8 @@ fn copy_or_paste_clipboard_item(
     item: ClipboardItem,
     paste: bool,
 ) -> bool {
+    let target_pid = s.paste_target_pid();
+    let will_paste = paste && !cfg!(test) && !rune::is_headless() && s.ensure_post_paste_access();
     let (abs_image_path, touched) = {
         let mut store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
         let path = store.resolve_image_path(&item);
@@ -3238,37 +3666,67 @@ fn copy_or_paste_clipboard_item(
     }
     s.watcher.suppress_fingerprint(&item.fingerprint);
 
-    match item.kind {
-        ClipboardKind::Text | ClipboardKind::Link => {
-            tx.copy(item.content.clone());
-        }
-        ClipboardKind::File => {
-            tx.copy_rich(ClipboardContent::new(&item.content).with_files(item.file_paths()));
-        }
-        ClipboardKind::Image => {
-            let mut wrote = false;
-            if let Some(path) = abs_image_path
-                && let Ok(bytes) = std::fs::read(&path)
-            {
-                let is_gif = path.extension().is_some_and(|e| e == "gif");
-                if is_gif && !cfg!(test) && !rune::is_headless() {
-                    let _guard = ClipboardOpGuard::acquire();
-                    wrote = write_gif_to_pasteboard(&path, &bytes, None);
-                } else if let Some(clip_img) = ClipboardImage::from_png(bytes) {
-                    tx.copy_rich(ClipboardContent::default().with_image(clip_img));
-                    wrote = true;
+    if will_paste {
+        let _guard = ClipboardOpGuard::acquire();
+        let wrote = match item.kind {
+            ClipboardKind::Text | ClipboardKind::Link => write_text_to_pasteboard(&item.content),
+            ClipboardKind::File => write_files_to_pasteboard(&item.file_paths(), &item.content),
+            ClipboardKind::Image => {
+                let mut img_wrote = false;
+                if let Some(path) = abs_image_path
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    let is_gif = path.extension().is_some_and(|e| e == "gif");
+                    img_wrote = if is_gif {
+                        write_gif_to_pasteboard(&path, &bytes, None)
+                    } else {
+                        write_png_to_pasteboard(&bytes)
+                    };
+                }
+                if img_wrote {
+                    true
+                } else {
+                    write_text_to_pasteboard(&item.preview)
                 }
             }
-            if !wrote {
-                tx.copy(item.preview.clone());
+        };
+        if wrote {
+            s.watcher.suppress_change_count(current_change_count());
+        } else {
+            tx.copy(item.content.clone());
+        }
+    } else {
+        match item.kind {
+            ClipboardKind::Text | ClipboardKind::Link => {
+                tx.copy(item.content.clone());
+            }
+            ClipboardKind::File => {
+                tx.copy_rich(ClipboardContent::new(&item.content).with_files(item.file_paths()));
+            }
+            ClipboardKind::Image => {
+                let mut wrote = false;
+                if let Some(path) = abs_image_path
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    let is_gif = path.extension().is_some_and(|e| e == "gif");
+                    if is_gif && !cfg!(test) && !rune::is_headless() {
+                        let _guard = ClipboardOpGuard::acquire();
+                        wrote = write_gif_to_pasteboard(&path, &bytes, None);
+                    } else if let Some(clip_img) = ClipboardImage::from_png(bytes) {
+                        tx.copy_rich(ClipboardContent::default().with_image(clip_img));
+                        wrote = true;
+                    }
+                }
+                if !wrote {
+                    tx.copy(item.preview.clone());
+                }
             }
         }
     }
 
     reset_and_close(s, tx);
-    // The item is already on the clipboard, so without paste access it stays copied.
-    if paste && !cfg!(test) && !rune::is_headless() && can_post_paste() {
-        post_cmd_v_delayed();
+    if will_paste {
+        post_cmd_v_delayed(target_pid);
     }
     true
 }
@@ -3543,8 +4001,29 @@ pub(crate) fn render_action_bar(
     scale: f32,
     p: &Palette,
 ) -> El {
+    render_action_bar_with_icon(None, context, primary_label, primary_press, scale, p)
+}
+
+pub(crate) fn render_action_bar_with_icon(
+    leading: Option<El>,
+    context: impl Into<String>,
+    primary_label: &str,
+    primary_press: impl Fn(&mut Launcher, &mut Tx) + 'static,
+    scale: f32,
+    p: &Palette,
+) -> El {
     let primary_label_owned = primary_label.to_owned();
     let footer_h = (40.0 * scale).round();
+    let mut left = row().min_w(0.0).grow(1.0).shrink().gap(8.0).center_y();
+    if let Some(icon) = leading {
+        left = left.child(icon);
+    }
+    left = left.child(
+        text(context.into())
+            .font(TextStyle::new(12.0 * scale, 400.0))
+            .color(p.text_muted)
+            .truncate(),
+    );
     col()
         .w_full()
         .child(el().h(1.0).w_full().fill(p.separator))
@@ -3557,13 +4036,7 @@ pub(crate) fn render_action_bar(
                 .gap(10.0)
                 .center_y()
                 .fill(p.surface)
-                .child(
-                    text(context.into())
-                        .font(TextStyle::new(12.0 * scale, 400.0))
-                        .color(p.text_muted)
-                        .truncate(),
-                )
-                .child(spacer())
+                .child(left)
                 .child(
                     row()
                         .key("action-bar-primary")
@@ -3659,6 +4132,41 @@ enum PanelActionId {
     ProcForceQuit,
     ProcCycleSort,
     ProcReload,
+    PortOpen,
+    PortCopy,
+    PortShowInMonitor,
+    PortStop,
+    PortForceStop,
+    PortReload,
+    DictCopyDefinition,
+    DictCopyEntry,
+    DictCopyWord,
+    DictOpenApp,
+    ScheduleOpen,
+    ScheduleJoin,
+    ScheduleCopy,
+    ScheduleReload,
+    SchedulePrivacy,
+    EmojiPaste,
+    EmojiCopy,
+    EmojiCopyName,
+    EmojiCopyShortcode,
+    EmojiCopyUnicode,
+    EmojiTogglePin,
+    EmojiTogglePrimary,
+    EmojiCycleSkinTone,
+    EmojiSetSkinTone(launch_search::emoji::SkinTonePref),
+    EmojiResetFrequent,
+    AiCopyAnswer,
+    AiCopyConversation,
+    AiRetry,
+    AiStop,
+    AiTogglePin,
+    AiBrowseHistory,
+    AiNewChat,
+    AiOpenConversation,
+    AiDeleteConversation,
+    AiOpenSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -3672,6 +4180,13 @@ struct PanelActionItem {
 
 fn root_primary_action_label(s: &Launcher) -> &'static str {
     if s.answer.is_some() && s.picked == 0 {
+        if let Some(preview) = s.answer.as_ref().and_then(|c| c.definition.as_ref()) {
+            return if preview.definition.is_some() {
+                "Show Entry"
+            } else {
+                "Open in Dictionary"
+            };
+        }
         return "Copy Answer";
     }
     match s.picked_app_item().and_then(|item| item.actions.first()) {
@@ -3699,6 +4214,12 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::Decaffeinate) => "Decaffeinate",
         Some(Action::KillProcess) => "Choose App",
         Some(Action::SystemMonitor) => "Open Monitor",
+        Some(Action::OpenPorts) => "Show Ports",
+        Some(Action::Define) => "Define Word",
+        Some(Action::MySchedule) => "My Schedule",
+        Some(Action::SearchEmoji) => "Search Emoji",
+        Some(Action::QuickAi) => "Open Quick AI",
+        Some(Action::SearchAiChats) => "Browse Chats",
         Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
@@ -3711,21 +4232,56 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
             if let Some(card) = s.answer.as_ref()
                 && s.picked == 0
             {
-                actions.push(PanelActionItem {
-                    id: PanelActionId::RootCopyAnswer { alt: false },
-                    group: 0,
-                    label: "Copy Answer".to_owned(),
-                    keycaps: &["↵"],
-                    destructive: false,
-                });
-                if card.alt_copy_value.is_some() {
+                if card.kind == AnswerKind::Definition {
+                    let open_label = if card
+                        .definition
+                        .as_ref()
+                        .is_some_and(|d| d.definition.is_some())
+                    {
+                        "Show Full Entry"
+                    } else {
+                        "Open in Dictionary"
+                    };
                     actions.push(PanelActionItem {
-                        id: PanelActionId::RootCopyAnswer { alt: true },
+                        id: PanelActionId::RootExecutePicked { alt: false },
                         group: 0,
-                        label: "Copy ISO / Alt".to_owned(),
-                        keycaps: &["⇧", "↵"],
+                        label: open_label.to_owned(),
+                        keycaps: &["↵"],
                         destructive: false,
                     });
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::RootCopyAnswer { alt: false },
+                        group: 0,
+                        label: "Copy Definition".to_owned(),
+                        keycaps: &["⌘", "C"],
+                        destructive: false,
+                    });
+                    if card.alt_copy_value.is_some() {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootCopyAnswer { alt: true },
+                            group: 0,
+                            label: "Copy Full Entry".to_owned(),
+                            keycaps: &["⇧", "↵"],
+                            destructive: false,
+                        });
+                    }
+                } else {
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::RootCopyAnswer { alt: false },
+                        group: 0,
+                        label: "Copy Answer".to_owned(),
+                        keycaps: &["↵"],
+                        destructive: false,
+                    });
+                    if card.alt_copy_value.is_some() {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootCopyAnswer { alt: true },
+                            group: 0,
+                            label: "Copy ISO / Alt".to_owned(),
+                            keycaps: &["⇧", "↵"],
+                            destructive: false,
+                        });
+                    }
                 }
                 actions.push(PanelActionItem {
                     id: PanelActionId::CycleTheme,
@@ -4149,6 +4705,11 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         },
         LauncherMode::Caffeinate => caffeinate_view::caffeinate_panel_actions(s),
         LauncherMode::Processes => process_view::process_panel_actions(s),
+        LauncherMode::Ports => ports_view::ports_panel_actions(s),
+        LauncherMode::Dictionary => dictionary_view::dictionary_panel_actions(s),
+        LauncherMode::Schedule => schedule_view::schedule_panel_actions(s),
+        LauncherMode::Emoji => emoji_view::emoji_panel_actions(s),
+        LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
     }
 }
 
@@ -4280,6 +4841,51 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::ProcCycleSort
         | PanelActionId::ProcReload) => {
             process_view::execute_process_action(s, other, tx);
+        }
+        other @ (PanelActionId::PortOpen
+        | PanelActionId::PortCopy
+        | PanelActionId::PortShowInMonitor
+        | PanelActionId::PortStop
+        | PanelActionId::PortForceStop
+        | PanelActionId::PortReload) => {
+            ports_view::execute_ports_action(s, other, tx);
+        }
+        other @ (PanelActionId::DictCopyDefinition
+        | PanelActionId::DictCopyEntry
+        | PanelActionId::DictCopyWord
+        | PanelActionId::DictOpenApp) => {
+            dictionary_view::execute_dictionary_action(s, other, tx);
+        }
+        other @ (PanelActionId::ScheduleOpen
+        | PanelActionId::ScheduleJoin
+        | PanelActionId::ScheduleCopy
+        | PanelActionId::ScheduleReload
+        | PanelActionId::SchedulePrivacy) => {
+            schedule_view::execute_schedule_action(s, other, tx);
+        }
+        other @ (PanelActionId::EmojiPaste
+        | PanelActionId::EmojiCopy
+        | PanelActionId::EmojiCopyName
+        | PanelActionId::EmojiCopyShortcode
+        | PanelActionId::EmojiCopyUnicode
+        | PanelActionId::EmojiTogglePin
+        | PanelActionId::EmojiTogglePrimary
+        | PanelActionId::EmojiCycleSkinTone
+        | PanelActionId::EmojiSetSkinTone(_)
+        | PanelActionId::EmojiResetFrequent) => {
+            emoji_view::execute_emoji_action(s, other, tx);
+        }
+        other @ (PanelActionId::AiCopyAnswer
+        | PanelActionId::AiCopyConversation
+        | PanelActionId::AiRetry
+        | PanelActionId::AiStop
+        | PanelActionId::AiTogglePin
+        | PanelActionId::AiBrowseHistory
+        | PanelActionId::AiNewChat
+        | PanelActionId::AiOpenConversation
+        | PanelActionId::AiDeleteConversation
+        | PanelActionId::AiOpenSettings) => {
+            ai_view::execute_ai_action(s, other, tx);
         }
     }
 }
@@ -4629,6 +5235,11 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Quicklinks => quicklinks_view::render_quicklinks_view(s, &p),
         LauncherMode::Caffeinate => caffeinate_view::render_caffeinate_view(s, &p),
         LauncherMode::Processes => process_view::render_process_view(s, &p),
+        LauncherMode::Ports => ports_view::render_ports_view(s, &p),
+        LauncherMode::Dictionary => dictionary_view::render_dictionary_view(s, &p),
+        LauncherMode::Schedule => schedule_view::render_schedule_view(s, &p),
+        LauncherMode::Emoji => emoji_view::render_emoji_view(s, &p),
+        LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -4658,6 +5269,17 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if quicklinks_view::handle_root_quicklink_key(s, ev, tx) {
+        return true;
+    }
+    if ev.key == Key::Tab
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && s.prefs.ai.enabled
+        && !s.query.text.trim().is_empty()
+    {
+        s.ask_ai_from_root(tx);
         return true;
     }
     if is_cmd_shift_char(ev, 't') {
@@ -4853,6 +5475,59 @@ impl Launcher {
                 }
                 false
             }
+            LauncherMode::Ports => {
+                if ports_view::handle_ports_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_port_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Dictionary => {
+                if dictionary_view::handle_dictionary_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_dictionary_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Schedule => {
+                if schedule_view::handle_schedule_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_schedule_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Emoji => {
+                if emoji_view::handle_emoji_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_emoji_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::QuickAi => {
+                if ai_view::handle_ai_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    match self.ai.subview {
+                        AiSubview::Chat => self.primary_ai_chat_action(tx),
+                        AiSubview::History => self.open_picked_ai_conversation(Some(tx)),
+                    }
+                    return true;
+                }
+                false
+            }
             LauncherMode::Root => {
                 if self.ql.prompt.is_some() {
                     if quicklinks_view::handle_prompt_key(self, None, ev, tx) {
@@ -4911,7 +5586,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         .center_y()
         .window_drag()
         .child(field);
-    if let Some(pills) = quicklinks_view::render_hint_pills(s, scale, &p) {
+    let ql_pills = quicklinks_view::render_hint_pills(s, scale, &p);
+    let has_ql_pills = ql_pills.is_some();
+    if let Some(pills) = ql_pills {
         header = header.child(pills);
     }
     if let Some(prompt) = prompt {
@@ -4925,11 +5602,37 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             | AnswerKind::Duration
             | AnswerKind::TimeZone
             | AnswerKind::CalendarMonth => "Calendar",
+            AnswerKind::Definition => "Dictionary",
         };
         header = header.child(
             text(context_tag)
                 .font(TextStyle::new(12.0 * scale, 400.0))
                 .color(p.text_faint),
+        );
+    } else if prompt.is_none()
+        && !has_ql_pills
+        && s.prefs.ai.enabled
+        && !s.query.text.trim().is_empty()
+    {
+        header = header.child(
+            row()
+                .key("root-ask-ai-hint")
+                .role("button")
+                .label("Ask AI")
+                .focusable(true)
+                .h((26.0 * scale).round())
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(p.hover)
+                .on_press_tx(|s: &mut Launcher, tx| s.ask_ai_from_root(tx))
+                .child(
+                    text("Ask AI")
+                        .font(TextStyle::new(12.5 * scale, 500.0))
+                        .color(p.text_muted),
+                )
+                .child(render_keycap("Tab", scale, &p)),
         );
     }
 
@@ -5117,6 +5820,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     let context_left = match (&s.answer, s.list_len()) {
         (Some(card), 0) => match card.kind {
             AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base => "Calculator".to_owned(),
+            AnswerKind::Definition => "Dictionary".to_owned(),
             _ => "Calendar".to_owned(),
         },
         (Some(_), n) => format!("1 answer · {n} results"),
@@ -5247,6 +5951,7 @@ fn create_tray(
         TrayEvent::Menu(id) => match id.as_str() {
             "open" => {
                 l_tray.update(|s, tx| {
+                    s.capture_active_app();
                     s.prepare_reopen_at(Instant::now(), Some(tx));
                     s.place_launcher();
                     s.me.open();
@@ -5254,6 +5959,7 @@ fn create_tray(
             }
             "clipboard" => {
                 clip_tray.update(|s, tx| {
+                    s.capture_active_app();
                     s.recheck_theme_on_show();
                     s.last_hidden_at = None;
                     s.enter_clipboard_mode(Some(tx));
@@ -5263,6 +5969,7 @@ fn create_tray(
             }
             "snippets" => {
                 snip_tray.update(|s, tx| {
+                    s.capture_active_app();
                     s.recheck_theme_on_show();
                     s.last_hidden_at = None;
                     s.enter_snippets_mode(Some(tx));
@@ -5427,6 +6134,16 @@ fn main() {
     } else {
         QuicklinkStore::open(data_dir.clone())
     });
+    let ai_store = Arc::new(Mutex::new(if headless {
+        AiConversationStore::in_memory(Vec::new())
+    } else {
+        AiConversationStore::open(
+            data_dir.clone(),
+            initial_prefs.ai.retention_days,
+            launch_ai::now_unix_secs(),
+        )
+    }));
+    let ai_revision = Arc::new(AtomicU64::new(1));
     // Real power assertions only for the interactive app; headless scenes and tests never touch them.
     let caffeine = CaffeinateLink::new(!headless);
     let notes_window: Arc<Mutex<Option<rune::WindowHandle>>> = Arc::new(Mutex::new(None));
@@ -5447,8 +6164,10 @@ fn main() {
 
         let settings_spec = AppSpec::<SettingsState> {
             setup: Some(|st, waker| {
+                st.ai_ui.set_waker(waker.clone());
                 st.ui.icon_cache = Some(ImageCache::new(waker));
             }),
+            poll: Some(|st, _, _| st.ai_ui.poll_models_fetch()),
             scenes: &[
                 ("general", |st| {
                     st.ui.section = SettingsSection::General;
@@ -5502,6 +6221,20 @@ fn main() {
                             launch_notes::NoteStore::in_memory(launch_notes::sample_notes());
                     }
                 }),
+                ("ai", |st| {
+                    st.ui.section = SettingsSection::Ai;
+                    st.prefs.ai.enabled = true;
+                    *st.ai_store.lock().unwrap_or_else(|e| e.into_inner()) =
+                        AiConversationStore::in_memory(launch_ai::sample_conversations(
+                            notes_view::SCENE_NOW_SECS,
+                        ));
+                    st.ai_ui.base_url = rune::TextEdit::new(&st.prefs.ai.base_url);
+                    st.ai_ui.model = rune::TextEdit::new(&st.prefs.ai.model);
+                    st.ai_ui.api_key = rune::TextEdit::new("sk-launch-demo-key").secure();
+                    st.ai_ui.system_prompt = rune::TextEdit::new(&st.prefs.ai.system_prompt);
+                    st.ai_ui.key_present = true;
+                    st.ai_ui.loaded = true;
+                }),
                 ("commands", |st| {
                     st.ui.section = SettingsSection::Commands;
                 }),
@@ -5539,6 +6272,12 @@ fn main() {
                     s.picked = 0;
                     tx.instant();
                     changed = true;
+                    let now = s.current_now();
+                    s.fx.after_evaluate(&now, s.use_latest);
+                }
+                let now = s.current_now();
+                if s.fx.take_landed(&s.data_dir, &now) && !s.query.text.trim().is_empty() {
+                    s.request_filter();
                 }
                 let clip_rev = s.clipboard_revision.load(Ordering::Acquire);
                 if clip_rev != s.seen_clipboard_revision {
@@ -5582,7 +6321,18 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
-                if s.poll_process_usage(tx) {
+                let ai_rev = s.ai_revision.load(Ordering::Acquire);
+                if ai_rev != s.seen_ai_revision {
+                    s.seen_ai_revision = ai_rev;
+                    s.recompute_ai_history_filter();
+                    tx.instant();
+                    changed = true;
+                }
+                if s.poll_process_usage(tx)
+                    || s.poll_ports(tx)
+                    || s.poll_dictionary()
+                    || s.poll_schedule(tx)
+                {
                     tx.instant();
                     changed = true;
                 }
@@ -5626,6 +6376,17 @@ fn main() {
                 ("unit", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "10 km in miles", false);
+                }),
+                ("currency", |s| {
+                    // Fixed sample rates: the scene never touches the network or data folder.
+                    let sample = "<Cube time='2026-12-04'><Cube currency='USD' rate='1.0800'/>\
+                                  <Cube currency='GBP' rate='0.8400'/></Cube>";
+                    if let Some(rates) = launch_search::currency::RateTable::parse_ecb(sample) {
+                        launch_search::currency::set_enabled(true);
+                        launch_search::currency::set_rates(rates);
+                    }
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "100 usd to eur", false);
                 }),
                 ("calendar", |s| {
                     s.mode = LauncherMode::Root;
@@ -5725,6 +6486,28 @@ fn main() {
                 ),
                 ("kill-process", process_view::load_kill_process_scene),
                 ("system-monitor", process_view::load_system_monitor_scene),
+                ("open-ports", ports_view::load_ports_scene),
+                ("dictionary", dictionary_view::load_dictionary_scene),
+                ("define", |s| {
+                    // Answer-card preview (not the full Dictionary screen).
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::tokyo_night();
+                    launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+                    set_scene_query(s, "define ephemeral", false);
+                }),
+                ("schedule", schedule_view::load_schedule_scene),
+                ("emoji", emoji_view::load_emoji_scene),
+                ("emoji-search", emoji_view::load_emoji_search_scene),
+                ("root-ai-hint", |s| {
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::tokyo_night();
+                    s.prefs.ai.enabled = true;
+                    set_scene_query(s, "What is Launch Quick AI?", false);
+                    s.answer = None;
+                }),
+                ("quick-ai", ai_view::load_ai_chat_scene),
+                ("quick-ai-error", ai_view::load_ai_error_scene),
+                ("quick-ai-history", ai_view::load_ai_history_scene),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -5788,6 +6571,10 @@ fn main() {
         let l_notes = notes_link.clone();
         let s_ql = ql_link.clone();
         let l_ql = ql_link.clone();
+        let s_ai_store = Arc::clone(&ai_store);
+        let l_ai_store = ai_store;
+        let s_ai_rev = Arc::clone(&ai_revision);
+        let l_ai_rev = ai_revision;
         let s_caff = caffeine.clone();
         let l_caff = caffeine.clone();
         let s_notch = notch_link.clone();
@@ -5798,34 +6585,51 @@ fn main() {
         let n_handle = notes_handle.clone();
         let n_settings = settings_handle.clone();
 
-        let settings_app = settings_app.init(move || SettingsState {
-            app_count,
-            discovery_ms,
-            launcher: l_for_s,
-            launcher_recorder: ShortcutRecorderModel::from_accel(&s_prefs.launcher_shortcut),
-            clipboard_recorder: ShortcutRecorderModel::from_accel(&s_prefs.clipboard_shortcut),
-            snippets_recorder: ShortcutRecorderModel::from_accel(&s_prefs.snippets_shortcut),
-            caffeinate_recorder: ShortcutRecorderModel::from_accel(&s_prefs.caffeinate_shortcut),
-            caffeine: s_caff,
-            notch: s_notch,
-            notch_recorder: ShortcutRecorderModel::from_accel(&s_prefs.notch.shortcut),
-            prefs: s_prefs,
-            data_dir: s_dir,
-            persist_prefs,
-            theme_cache: RefCell::new(ThemeCache::default()),
-            ui: SettingsUiState::default(),
-            notes_recorder: ShortcutRecorderModel::from_accel(&s_notes.settings().shortcut),
-            notes: Some(s_notes),
-            quicklinks: s_ql,
-            ql_ui: settings::QuicklinksSettingsUi::default(),
-            clipboard_store: s_clip_store,
-            clipboard_revision: s_clip_rev,
-            snippet_store: s_snip_store,
-            shortcut_registry: s_reg,
-            expansion_status: ExpansionStatus::IdleNoKeywords,
-            post_access_granted: has_post_event_access(),
-            input_access_granted: has_input_monitoring_access(),
-        });
+        let s_ai_ui = if !headless {
+            settings::AiSettingsUi::from_disk(&s_prefs.ai, &s_dir)
+        } else {
+            settings::AiSettingsUi::default()
+        };
+
+        let settings_app = settings_app
+            .init(move || SettingsState {
+                app_count,
+                discovery_ms,
+                launcher: l_for_s,
+                launcher_recorder: ShortcutRecorderModel::from_accel(&s_prefs.launcher_shortcut),
+                clipboard_recorder: ShortcutRecorderModel::from_accel(&s_prefs.clipboard_shortcut),
+                snippets_recorder: ShortcutRecorderModel::from_accel(&s_prefs.snippets_shortcut),
+                caffeinate_recorder: ShortcutRecorderModel::from_accel(
+                    &s_prefs.caffeinate_shortcut,
+                ),
+                caffeine: s_caff,
+                notch: s_notch,
+                notch_recorder: ShortcutRecorderModel::from_accel(&s_prefs.notch.shortcut),
+                prefs: s_prefs,
+                data_dir: s_dir,
+                persist_prefs,
+                theme_cache: RefCell::new(ThemeCache::default()),
+                ui: SettingsUiState::default(),
+                notes_recorder: ShortcutRecorderModel::from_accel(&s_notes.settings().shortcut),
+                notes: Some(s_notes),
+                quicklinks: s_ql,
+                ql_ui: settings::QuicklinksSettingsUi::default(),
+                ai_ui: s_ai_ui,
+                ai_store: s_ai_store,
+                ai_revision: s_ai_rev,
+                clipboard_store: s_clip_store,
+                clipboard_revision: s_clip_rev,
+                snippet_store: s_snip_store,
+                shortcut_registry: s_reg,
+                expansion_status: ExpansionStatus::IdleNoKeywords,
+                post_access_granted: has_post_event_access(),
+                input_access_granted: has_input_monitoring_access(),
+            })
+            .on_focus(|st, focused, _| {
+                if focused && !cfg!(test) && !rune::is_headless() {
+                    st.refresh_permissions();
+                }
+            });
 
         let launcher_app = launcher_app
             .init(move || {
@@ -5845,14 +6649,25 @@ fn main() {
                     l_notes,
                     l_ql,
                     l_caff,
+                    l_ai_store,
+                    l_ai_rev,
                 );
                 launcher.notch = l_notch;
                 launcher
             })
             .on_focus(|s, focused, tx| {
+                s.keyword_expander.set_suppressed(focused);
                 if focused {
+                    s.capture_active_app();
                     s.close_after_drag = false;
                     s.recheck_theme_on_show();
+                    if !cfg!(test)
+                        && !rune::is_headless()
+                        && s.prefs.snippets_expansion_enabled
+                        && !s.keyword_expander.is_running()
+                    {
+                        s.sync_keyword_expander();
+                    }
                 } else if s.dragging_out {
                     s.close_after_drag = true;
                 } else {
@@ -5904,9 +6719,8 @@ fn main() {
                     }
                 });
             }));
-            notes_view::register_startup_shortcut(&notes_link);
-
-            // Virtual notch: Caffeinate status, last copied, tile hotkeys and the panel hotkey.
+            // Virtual notch: Caffeinate status, last copied and tile hotkeys (its panel hotkey is
+            // registered alongside Notes and Launcher once Rune attaches every host).
             let caff_notch = notch_link.clone();
             caffeine.subscribe(Arc::new(move |state| {
                 caff_notch.set_caffeinate(notch_snapshot(state));
@@ -5914,14 +6728,6 @@ fn main() {
             notch_link.set_caffeinate(notch_snapshot(&caffeine.state()));
             notch_link.set_last_copied(newest_clip_preview(&clipboard_store_for_notch));
             notch_link.set_tile_hotkeys(notch_tile_hotkeys(&initial_prefs, &notes_link));
-            if let Ok(sc) = initial_prefs
-                .notch
-                .shortcut
-                .trim()
-                .parse::<rune::Shortcut>()
-            {
-                let _ = notch_link.rebind_shortcut(&launcher_handle, Some(&sc));
-            }
         }
 
         let windows: Vec<AnyWindowSpec> = vec![
@@ -6015,6 +6821,8 @@ mod tests {
                 launch_quicklinks::sample_quicklinks(),
             )),
             CaffeinateLink::in_memory(),
+            Arc::new(Mutex::new(AiConversationStore::in_memory(Vec::new()))),
+            Arc::new(AtomicU64::new(1)),
         );
         state.fixed_now = Some(scene_fixed_now());
         state.query = TextEdit::new(query_text);
@@ -6294,6 +7102,9 @@ mod tests {
                 launch_quicklinks::sample_quicklinks(),
             )),
             ql_ui: settings::QuicklinksSettingsUi::default(),
+            ai_store: Arc::new(Mutex::new(AiConversationStore::in_memory(Vec::new()))),
+            ai_revision: Arc::new(AtomicU64::new(1)),
+            ai_ui: settings::AiSettingsUi::default(),
         };
         let mut s_rt = Runtime::new(
             settings_state,
@@ -6709,6 +7520,84 @@ mod tests {
         assert_eq!(clear, shortcut_ui::RecorderStep::Propose(None));
         model.finish(None, Ok(()));
         assert_eq!(model.canonical(), "");
+    }
+
+    #[test]
+    fn shortcut_recorder_reproposes_same_chord_for_rebind() {
+        let key_ev = |key: PhysicalKeyCode, mods: Mods, pressed: bool| PhysicalInput::Key {
+            key,
+            mods,
+            consumed_mods: Mods::default(),
+            pressed,
+            repeat: false,
+            text: None,
+        };
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+
+        let mut model = ShortcutRecorderModel::from_accel("ctrl+shift+n");
+        assert_eq!(model.canonical(), "ctrl+shift+n");
+        assert!(!model.unregistered);
+
+        model.begin();
+        let step = model.handle_physical(&key_ev(PhysicalKeyCode::KeyN, ctrl_shift, true));
+        let sc = match step {
+            shortcut_ui::RecorderStep::Propose(Some(sc)) => sc,
+            other => panic!("expected Propose(Some(_)), got {other:?}"),
+        };
+        assert_eq!(sc.to_string(), "ctrl+shift+n");
+        let _ = model.handle_physical(&key_ev(PhysicalKeyCode::KeyN, ctrl_shift, false));
+
+        model.finish(Some(sc.clone()), Err("conflict".to_owned()));
+        assert_eq!(model.error.as_deref(), Some("conflict"));
+        assert_eq!(model.refused.as_ref(), Some(&sc));
+        assert!(model.recording);
+
+        model.finish(Some(sc), Ok(()));
+        assert!(model.error.is_none());
+        assert!(model.refused.is_none());
+        assert!(!model.recording);
+        assert!(!model.unregistered);
+        assert_eq!(model.canonical(), "ctrl+shift+n");
+
+        model.unregistered = true;
+        model.begin();
+        let step = model.handle_physical(&key_ev(PhysicalKeyCode::KeyN, ctrl_shift, true));
+        let sc2 = match step {
+            shortcut_ui::RecorderStep::Propose(Some(sc)) => sc,
+            other => panic!("expected Propose(Some(_)), got {other:?}"),
+        };
+        assert_eq!(sc2.to_string(), "ctrl+shift+n");
+        model.finish(Some(sc2), Ok(()));
+        assert!(!model.unregistered);
+    }
+
+    #[test]
+    fn app_shortcut_conflict_checks_notes_and_notch() {
+        let mut launcher = test_launcher(apps::sample_apps(), "");
+        let mut notes_settings = launcher.notes.settings();
+        notes_settings.shortcut = "ctrl+shift+n".to_owned();
+        launcher.notes.apply_settings(notes_settings);
+        launcher.prefs.notch.shortcut = "ctrl+alt+p".to_owned();
+
+        let notes_conflict = launcher
+            .check_app_shortcut_conflict(&"ctrl+shift+n".parse().expect("notes chord"))
+            .expect("notes shortcut conflicts");
+        assert!(notes_conflict.contains("Notes"), "{notes_conflict}");
+
+        let notch_conflict = launcher
+            .check_app_shortcut_conflict(&"ctrl+alt+p".parse().expect("notch chord"))
+            .expect("notch shortcut conflicts");
+        assert!(notch_conflict.contains("Virtual Notch"), "{notch_conflict}");
+
+        assert!(
+            launcher
+                .check_app_shortcut_conflict(&"ctrl+alt+z".parse().expect("free chord"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -7450,6 +8339,147 @@ mod tests {
                 force: true
             }]
         );
+    }
+
+    #[test]
+    fn open_ports_lists_listeners_and_stops_the_process_behind_one() {
+        let _ = ports::take_requests();
+        let state = test_launcher(apps::sample_apps(), "Open Ports");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Open Ports")
+        );
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt.key(enter.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Ports);
+        assert_eq!(rt.state.ports.rows[0].address_label(), "*:3000");
+
+        // Filtering by port, then ↵ stops node (a plain process, so SIGTERM).
+        rt.state.ports.query = TextEdit::new("3000");
+        rt.state.ports.query.focused = true;
+        rt.frame(0.032);
+        rt.key(enter.clone());
+        rt.frame(0.048);
+        assert_eq!(
+            ports::take_requests(),
+            [ports::StopRequest {
+                pid: 59446,
+                force: false
+            }]
+        );
+        assert!(rt.state.ports.rows.iter().all(|r| r.pid != 59446));
+
+        // On an outgoing connection ↵ copies instead of killing the browser.
+        rt.state.ports.query = TextEdit::new("17.253");
+        rt.state.ports.query.focused = true;
+        rt.state.ports.picked = 0;
+        rt.frame(0.064);
+        rt.key(enter);
+        rt.frame(0.08);
+        assert!(ports::take_requests().is_empty());
+        assert_eq!(
+            rt.state.ports.flash.as_deref(),
+            Some("Copied 17.253.144.10:443")
+        );
+
+        // ⌘↵ force stops a listener.
+        rt.state.ports.query = TextEdit::new("ssh tunnel");
+        rt.state.ports.query.focused = true;
+        rt.state.ports.picked = 0;
+        rt.frame(0.096);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.112);
+        assert_eq!(
+            ports::take_requests(),
+            [ports::StopRequest {
+                pid: 2310,
+                force: true
+            }]
+        );
+    }
+
+    #[test]
+    fn define_word_opens_dictionary_and_looks_up_a_sample_entry() {
+        let _ = dictionary_view::take_opened();
+        // Install after the first launcher is built: a query like "Define Word" is itself a
+        // dictionary lookup (`define` + `Word`), which would steal the answer-card slot.
+        let state = test_launcher(apps::sample_apps(), "look up");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Define Word")
+        );
+        launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt.key(enter.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Dictionary);
+
+        rt.state.dict.query = TextEdit::new("ephemeral");
+        rt.state.dict.query.focused = true;
+        rt.state.look_up_dictionary_query();
+        rt.frame(0.032);
+        let entry = rt.state.dict.entry().expect("sample entry");
+        assert_eq!(entry.headword, "ephemeral");
+        assert!(entry.first_sense().is_some());
+
+        // ⌘O opens Dictionary.app with the headword, then closes the panel.
+        rt.key(KeyEvent {
+            key: Key::Text("o".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.048);
+        assert_eq!(dictionary_view::take_opened(), ["ephemeral"]);
+        assert!(!rt.state.me.is_visible());
+
+        // A `define …` answer card's ↵ opens the full entry screen.
+        launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+        let state = test_launcher(apps::sample_apps(), "define ephemeral");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.answer.as_ref().map(|a| a.kind),
+            Some(AnswerKind::Definition)
+        );
+        rt.key(enter);
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Dictionary);
+        assert_eq!(rt.state.dict.term(), "ephemeral");
+        assert!(rt.state.dict.entry().is_some());
     }
 
     #[test]
@@ -8688,5 +9718,483 @@ mod tests {
             rt.state.picked_app_item().map(|i| i.id.0.as_str()),
             Some("system:sleep")
         );
+    }
+
+    #[test]
+    fn emoji_picker_opens_navigates_grid_pins_tones_and_copies() {
+        let tmp =
+            std::env::temp_dir().join(format!("launch-app-emoji-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut state = test_launcher(apps::sample_apps(), "emoji");
+        state.data_dir = tmp.clone();
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.use_clipboard(&board);
+        let mut t = 0.0;
+        rt.frame(t);
+
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Search Emoji & Symbols")
+        );
+
+        // Enter opens Emoji mode.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Emoji);
+
+        // Type "point" into emoji search and rebuild grid.
+        rt.update(|s, _| {
+            s.emoji.query = TextEdit::new("point");
+            s.emoji.query.focused = true;
+            s.rebuild_emoji_grid(true);
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.emoji.flat_items.len() >= 10);
+        assert_eq!(rt.state.emoji.picked, 0);
+
+        // Right twice -> col 2; Down -> row 1 col 2 (index 10); Up -> row 0 col 2 (index 2).
+        for key in [Key::Right, Key::Right] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+        }
+        assert_eq!(rt.state.emoji.picked, 2);
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.emoji.picked, 10);
+
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.emoji.picked, 2);
+
+        // Select "🫵" and test skin tone cycling (⌘T) and pinning (⌘P).
+        rt.update(|s, _| {
+            let cat = launch_search::emoji::EmojiCatalog::default();
+            if let Some(target_idx) = cat.index_of("🫵")
+                && let Some(pos) = s
+                    .emoji
+                    .flat_items
+                    .iter()
+                    .position(|slot| slot.catalog_idx == target_idx)
+            {
+                s.emoji.picked = pos;
+            }
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.emoji.picked_entry().map(|e| e.id), Some("🫵"));
+
+        // ⌘T cycles skin tone -> Light ("🫵🏻").
+        rt.key(KeyEvent {
+            key: Key::Text("t".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            rt.state
+                .emoji
+                .picked_entry()
+                .map(|e| e.glyph_for(rt.state.emoji.skin_tone())),
+            Some("🫵🏻")
+        );
+
+        // ⌘P pins "🫵" and persists to <tmp>/emoji.json.
+        rt.key(KeyEvent {
+            key: Key::Text("p".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(tmp.join("emoji.json").exists());
+        let reloaded = launch_search::emoji::EmojiStore::load(&tmp);
+        assert!(reloaded.is_pinned("🫵"));
+        assert_eq!(
+            reloaded.skin_tone,
+            launch_search::emoji::SkinTonePref::Light
+        );
+
+        // Tab cycles category from All to Pinned.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            rt.state.emoji.category,
+            launch_search::emoji::EmojiCategory::Pinned
+        );
+
+        // Esc 1 clears query ("point"), Esc 2 resets category to All, Esc 3 exits to Root.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.emoji.query.text.is_empty());
+        assert_eq!(rt.state.mode, LauncherMode::Emoji);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            rt.state.emoji.category,
+            launch_search::emoji::EmojiCategory::All
+        );
+        assert_eq!(rt.state.mode, LauncherMode::Emoji);
+
+        // Re-select pinned item and copy with ⌘C -> copies "🫵🏻" and closes panel.
+        rt.key(KeyEvent {
+            key: Key::Text("c".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(board.text().as_deref().map(String::as_str), Some("🫵🏻"));
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+
+        // Esc from Emoji mode with empty query and All category exits to Root.
+        rt.update(|s, _| s.enter_emoji_mode(None));
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn root_tab_opens_quick_ai_when_enabled_and_quicklinks_keep_priority() {
+        let mut state = test_launcher(apps::sample_apps(), "explain rust lifetimes");
+        state.prefs.ai.enabled = false;
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        let mut t = 0.0;
+        rt.frame(t);
+
+        let has_hint = |rt: &Runtime<Launcher>| {
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.author_id() == Some("root-ask-ai-hint"))
+        };
+        assert!(!has_hint(&rt), "Ask AI pill stays hidden when disabled");
+
+        rt.update(|s, _| {
+            s.prefs.ai.enabled = true;
+            s.answer = None;
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(has_hint(&rt), "Ask AI [Tab] pill shows for non-empty query");
+
+        // Tab opens Quick AI and creates the turn (no network call in tests).
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::QuickAi);
+        assert_eq!(rt.state.ai.subview, AiSubview::Chat);
+        assert!(rt.state.query.text.is_empty());
+        let active = rt.state.ai.active.as_ref().expect("active conversation");
+        assert_eq!(active.turns.len(), 1);
+        assert_eq!(active.turns[0].prompt, "explain rust lifetimes");
+
+        // Return to Root and pick a parameterized quicklink: Quicklink {argument} Tab still wins.
+        rt.update(|s, tx| {
+            s.exit_ai_mode(Some(tx));
+            s.query = TextEdit::new("Rust std");
+            s.query.focused = true;
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(
+            rt.state.selected_quicklink_id().as_deref() == Some("ql-sample-docs"),
+            "expected parameterized quicklink to be selected"
+        );
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert!(
+            rt.state.ql.prompt.is_some(),
+            "Tab should enter Quicklink argument prompt before Quick AI"
+        );
+    }
+
+    #[test]
+    fn quick_ai_streaming_stop_retry_and_stale_generation() {
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.use_latest = true;
+        state.prefs.ai.enabled = false;
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        let mut t = 0.0;
+        rt.frame(t);
+
+        // Disabled error message.
+        rt.update(|s, tx| {
+            s.enter_ai_mode(Some("hello".to_owned()), Some(tx));
+        });
+        t += 0.016;
+        rt.frame(t);
+        let err = rt
+            .state
+            .ai
+            .active
+            .as_ref()
+            .and_then(|c| c.turns.last())
+            .and_then(|turn| turn.error.as_deref());
+        assert!(
+            err.is_some_and(|m| m.contains("Quick AI is off")),
+            "expected disabled error, got {err:?}"
+        );
+        assert!(!rt.state.ai.is_streaming());
+
+        // Missing API key for OpenAI preset surfaces Settings error.
+        rt.update(|s, tx| {
+            s.prefs.ai.enabled = true;
+            s.prefs.ai.provider = launch_core::AiProviderPreset::OpenAi;
+            s.new_ai_chat(Some(tx));
+            s.submit_ai_prompt("needs key".to_owned(), Some(tx));
+        });
+        t += 0.016;
+        rt.frame(t);
+        let key_err = rt
+            .state
+            .ai
+            .active
+            .as_ref()
+            .and_then(|c| c.turns.last())
+            .and_then(|turn| turn.error.as_deref());
+        assert!(
+            key_err.is_some_and(|m| m.contains("API key") && m.contains("Settings")),
+            "expected missing API key error, got {key_err:?}"
+        );
+
+        // Ollama requires no API key -> enters streaming state (generation 1), ignores stale chunks.
+        rt.update(|s, tx| {
+            s.prefs.ai.provider = launch_core::AiProviderPreset::Ollama;
+            s.prefs.ai.model = "llama3.2".to_owned();
+            s.new_ai_chat(Some(tx));
+            s.submit_ai_prompt("Summarize Rust".to_owned(), Some(tx));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.ai.is_streaming());
+
+        rt.update(|s, _| {
+            s.on_ai_delta(999, "stale chunk ".to_owned());
+            s.on_ai_delta(1, "Ownership ensures memory safety.".to_owned());
+            s.on_ai_finished(999, Err("stale failure".to_owned()));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.state.ai.is_streaming());
+        assert_eq!(
+            rt.state
+                .ai
+                .active
+                .as_ref()
+                .and_then(|c| c.turns.last())
+                .map(|turn| (turn.response.as_str(), turn.error.as_deref())),
+            Some(("Ownership ensures memory safety.", None))
+        );
+
+        rt.update(|s, _| {
+            s.on_ai_finished(1, Ok(()));
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert!(!rt.state.ai.is_streaming());
+        assert_eq!(rt.state.ai.store.lock().unwrap().len(), 1);
+
+        // Follow-up streams (generation 2), can be stopped, and retried (generation 3).
+        rt.update(|s, tx| {
+            s.submit_ai_prompt("Give an example".to_owned(), Some(tx));
+        });
+        assert!(rt.state.ai.is_streaming());
+        rt.update(|s, _| {
+            s.on_ai_delta(2, "Partial".to_owned());
+            s.stop_ai_stream();
+        });
+        assert!(!rt.state.ai.is_streaming());
+        assert_eq!(rt.state.ai.flash.as_deref(), Some("Stopped"));
+
+        rt.update(|s, tx| {
+            s.retry_last_ai_turn(Some(tx));
+        });
+        assert!(rt.state.ai.is_streaming());
+        let turns = &rt.state.ai.active.as_ref().unwrap().turns;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].prompt, "Give an example");
+        assert!(turns[1].response.is_empty());
+    }
+
+    #[test]
+    fn quick_ai_history_browse_pin_filter_resume_and_delete() {
+        let fixed_now = scene_fixed_now().timestamp().as_second();
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.prefs.ai.enabled = true;
+        *state.ai.store.lock().unwrap() =
+            AiConversationStore::in_memory(launch_ai::sample_conversations(fixed_now));
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        let mut t = 0.0;
+        rt.frame(t);
+
+        rt.update(|s, tx| s.enter_ai_history_mode(Some(tx)));
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::QuickAi);
+        assert_eq!(rt.state.ai.subview, AiSubview::History);
+        assert_eq!(rt.state.ai.history_filtered.len(), 3);
+
+        // Fuzzy search narrows to matching conversation.
+        rt.update(|s, _| {
+            s.ai.history_query = TextEdit::new("tokyo");
+            s.ai.history_query.focused = true;
+            s.recompute_ai_history_filter();
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.history_filtered.len(), 1);
+
+        // Clear search and Tab to toggle Pinned filter.
+        rt.update(|s, _| {
+            s.ai.history_query.clear();
+            s.ai.history_query.focused = true;
+            s.recompute_ai_history_filter();
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.history_filter, ai_view::AiHistoryFilter::Pinned);
+        assert_eq!(rt.state.ai.history_filtered.len(), 1);
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.history_filter, ai_view::AiHistoryFilter::All);
+        assert_eq!(rt.state.ai.history_filtered.len(), 3);
+
+        // Move down to unpinned conversation and press ⌘P to pin it.
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Text("p".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.store.lock().unwrap().pinned_count(), 2);
+
+        // Enter opens the selected conversation in Chat.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.subview, AiSubview::Chat);
+        assert!(rt.state.ai.active.is_some());
+
+        // ⌘H returns to History, and ⌘⌫ deletes the selected conversation.
+        rt.key(KeyEvent {
+            key: Key::Text("h".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.subview, AiSubview::History);
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.ai.store.lock().unwrap().len(), 2);
     }
 }

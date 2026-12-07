@@ -426,6 +426,7 @@ fn single_date_card(
         secondary,
         copy_value: long,
         alt_copy_value: Some(iso),
+        definition: None,
         calendar: build_calendar_preview_with(
             date.year(),
             date.month(),
@@ -482,6 +483,7 @@ fn range_date_card(spec: RangeCardSpec<'_>) -> AnswerCard {
         secondary: spec.secondary,
         copy_value: spec.copy_value,
         alt_copy_value: spec.alt_copy_value,
+        definition: None,
         calendar: build_calendar_preview_with(
             year,
             month,
@@ -545,6 +547,7 @@ fn eval_period_range(
                 ),
                 copy_value: primary,
                 alt_copy_value: Some(iso),
+                definition: None,
                 calendar: build_calendar_preview_with(
                     today.year(),
                     today.month(),
@@ -827,6 +830,7 @@ fn month_card(
         secondary,
         copy_value: title,
         alt_copy_value: Some(format_iso_date(first)),
+        definition: None,
         calendar: build_calendar_preview_with(first.year(), first.month(), today, None, week_start),
     }
 }
@@ -866,6 +870,7 @@ fn year_card(
         secondary: format!("{leap} · {} days · {rel}", first.days_in_year()),
         copy_value: title,
         alt_copy_value: Some(format_iso_date(first)),
+        definition: None,
         calendar: build_calendar_preview_with(year, 1, today, Some((1, 1)), week_start),
     }
 }
@@ -896,6 +901,7 @@ fn quarter_card(echo: &str, today: Date, offset: i32, week_start: WeekStart) -> 
         secondary: label,
         copy_value: title,
         alt_copy_value: Some(format_iso_date(start)),
+        definition: None,
         calendar: build_calendar_preview_with(
             start.year(),
             start.month(),
@@ -949,6 +955,7 @@ fn eval_meta_queries(
                 ),
                 copy_value: doy.to_string(),
                 alt_copy_value: Some(primary),
+                definition: None,
                 calendar: build_calendar_preview_with(
                     today.year(),
                     today.month(),
@@ -1045,6 +1052,7 @@ fn eval_unix_epoch(
             secondary: format!("Unix epoch seconds · {iso}"),
             copy_value: secs.to_string(),
             alt_copy_value: Some(iso),
+            definition: None,
             calendar: None,
         });
     }
@@ -1092,6 +1100,7 @@ fn eval_unix_epoch(
         secondary: format!("Decoded {unit_label} · UTC: {utc_iso}"),
         copy_value: local_fmt,
         alt_copy_value: Some(utc_iso),
+        definition: None,
         calendar: build_calendar_preview_with(
             local.year(),
             local.month(),
@@ -1141,6 +1150,7 @@ fn eval_world_clock(
         secondary,
         copy_value: primary,
         alt_copy_value: Some(target.strftime("%Y-%m-%d %H:%M %Z").to_string()),
+        definition: None,
         calendar: None,
     })
 }
@@ -1256,6 +1266,7 @@ fn resolved_time_card(
         secondary: parts.join(" · "),
         copy_value: primary,
         alt_copy_value: Some(alt),
+        definition: None,
         calendar: build_calendar_preview_with(
             target_date.year(),
             target_date.month(),
@@ -1808,6 +1819,7 @@ fn format_diff_card(
         secondary,
         copy_value: primary,
         alt_copy_value: Some(format_iso_date(focus)),
+        definition: None,
         calendar: build_calendar_preview_with(
             focus.year(),
             focus.month(),
