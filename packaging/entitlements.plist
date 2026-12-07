@@ -12,7 +12,9 @@
   - No camera, microphone, or calendar entitlements.
   - com.apple.security.automation.apple-events lets hardened-runtime builds send
     standard Apple Events to loginwindow and Finder for macOS system commands
-    (Log Out, Restart, Shut Down, Sleep, Empty Trash).
+    (Log Out, Restart, Shut Down, Sleep, Empty Trash), and to Music and Spotify for
+    the notch's now-playing card (read the current track and artwork; previous,
+    play/pause, next).
   - Accessibility and Input Monitoring permissions are handled by macOS TCC
     prompts directly without special entitlements.
 -->

@@ -38,11 +38,16 @@ pub enum Glyph {
     SpeakerOff,  // Notch volume, muted
     Sun,         // Notch brightness
     Activity,    // System Monitor
+    Play,        // Notch now playing
+    Pause,       // Notch now playing
+    Previous,    // Notch now playing
+    Next,        // Notch now playing
+    Music,       // Notch now playing, no artwork
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 33] = [
+    const ALL: [Glyph; 38] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -76,6 +81,11 @@ impl Glyph {
         Glyph::SpeakerOff,
         Glyph::Sun,
         Glyph::Activity,
+        Glyph::Play,
+        Glyph::Pause,
+        Glyph::Previous,
+        Glyph::Next,
+        Glyph::Music,
     ];
 }
 
@@ -368,6 +378,42 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
             LineCap::Round,
             color,
         ),
+        Glyph::Play => shape.fill_svg(
+            "M 8 5.2 C 8 4.4 8.9 3.9 9.6 4.4 L 19 10.8 \
+             C 19.6 11.2 19.6 12.8 19 13.2 L 9.6 19.6 \
+             C 8.9 20.1 8 19.6 8 18.8 Z",
+            color,
+        ),
+        Glyph::Pause => shape.fill_svg(
+            "M 6.5 5 H 9.5 C 10 5 10.5 5.5 10.5 6 V 18 C 10.5 18.5 10 19 9.5 19 \
+             H 6.5 C 6 19 5.5 18.5 5.5 18 V 6 C 5.5 5.5 6 5 6.5 5 Z \
+             M 14.5 5 H 17.5 C 18 5 18.5 5.5 18.5 6 V 18 C 18.5 18.5 18 19 17.5 19 \
+             H 14.5 C 14 19 13.5 18.5 13.5 18 V 6 C 13.5 5.5 14 5 14.5 5 Z",
+            color,
+        ),
+        Glyph::Previous => shape.fill_svg(
+            "M 12 7 C 12 6.2 11.1 5.8 10.5 6.3 L 4.3 11.2 C 3.8 11.6 3.8 12.4 4.3 12.8 \
+             L 10.5 17.7 C 11.1 18.2 12 17.8 12 17 Z \
+             M 20.5 7 C 20.5 6.2 19.6 5.8 19 6.3 L 12.8 11.2 C 12.3 11.6 12.3 12.4 12.8 12.8 \
+             L 19 17.7 C 19.6 18.2 20.5 17.8 20.5 17 Z",
+            color,
+        ),
+        Glyph::Next => shape.fill_svg(
+            "M 12 7 C 12 6.2 12.9 5.8 13.5 6.3 L 19.7 11.2 C 20.2 11.6 20.2 12.4 19.7 12.8 \
+             L 13.5 17.7 C 12.9 18.2 12 17.8 12 17 Z \
+             M 3.5 7 C 3.5 6.2 4.4 5.8 5 6.3 L 11.2 11.2 C 11.7 11.6 11.7 12.4 11.2 12.8 \
+             L 5 17.7 C 4.4 18.2 3.5 17.8 3.5 17 Z",
+            color,
+        ),
+        Glyph::Music => shape
+            .stroke_svg(
+                "M 9 17.5 V 6.2 L 19 4.2 V 15.5",
+                stroke_w,
+                LineCap::Round,
+                color,
+            )
+            .fill_svg(&circle_svg(6.8, 17.5, 2.3), color)
+            .fill_svg(&circle_svg(16.8, 15.5, 2.3), color),
         Glyph::Activity => shape.stroke_svg(
             "M 3 12 H 7 L 9.5 5 L 14.5 19 L 17 12 H 21",
             stroke_w,

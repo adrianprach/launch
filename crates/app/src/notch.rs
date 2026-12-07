@@ -10,9 +10,14 @@ use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::time::Duration;
 
-use rune::{Color, Drag, El, Key, KeyEvent, LineCap, Shape, TextStyle, Tx, col, el, row, text};
+use rune::{
+    Color, Drag, El, Key, KeyEvent, LineCap, Shape, SurfaceFit, TextStyle, Tx, col, el, row, text,
+};
+
+use launch_core::{NotchTile, NotchWidget};
 
 use crate::icons::{Glyph, render_glyph, render_tile_glyph};
+use crate::now_playing::{Control, Lookup, Player, Track};
 use crate::theme::{MONO_FAMILY, Palette};
 
 // --- Geometry (points) ------------------------------------------------------------------------
@@ -42,8 +47,15 @@ const LAST_H: f32 = 36.0;
 /// The sound and brightness row (two sliders side by side; stacked in a side drawer).
 const MEDIA_H: f32 = 30.0;
 const SECTION_GAP: f32 = 12.0;
-/// Height of the panel's content below its top padding.
+/// Height of the panel's content below its top padding with the default widgets but no sound row.
+#[cfg(test)]
 const PANEL_CONTENT_H: f32 = CARD_H + CHIPS_H + TILES_H + LAST_H + 3.0 * SECTION_GAP;
+/// The now-playing card: artwork, title and artist, and the transport buttons.
+const NOW_H: f32 = 64.0;
+/// Artwork size in points.
+const ART: f32 = 48.0;
+/// The note shown when every widget is hidden.
+const EMPTY_H: f32 = 36.0;
 
 // --- Edge taskbar / dock geometry (points) ----------------------------------------------------
 
@@ -166,12 +178,33 @@ impl QuickTarget {
         }
     }
 
+    /// Position in [`QUICK_TARGETS`]: the tile's focus id and hotkey slot.
+    fn index(self) -> usize {
+        match self {
+            QuickTarget::Clipboard => 0,
+            QuickTarget::Snippets => 1,
+            QuickTarget::Notes => 2,
+            QuickTarget::Quicklinks => 3,
+        }
+    }
+
     fn tile_index(self) -> usize {
         match self {
             QuickTarget::Clipboard => 4,
             QuickTarget::Snippets => 5,
             QuickTarget::Notes => 2,
             QuickTarget::Quicklinks => 1,
+        }
+    }
+}
+
+impl From<NotchTile> for QuickTarget {
+    fn from(tile: NotchTile) -> Self {
+        match tile {
+            NotchTile::Clipboard => QuickTarget::Clipboard,
+            NotchTile::Snippets => QuickTarget::Snippets,
+            NotchTile::Notes => QuickTarget::Notes,
+            NotchTile::Quicklinks => QuickTarget::Quicklinks,
         }
     }
 }
@@ -194,6 +227,9 @@ pub enum NotchCommand {
         display_id: u32,
         level: f32,
     },
+    /// Ask Music and Spotify what they're playing (the panel opened, or a player changed).
+    RefreshNowPlaying,
+    Player(Player, Control),
 }
 
 /// This display's brightness as far as the panel knows (it comes from BetterDisplay).
@@ -309,6 +345,15 @@ struct Anim {
     start: f64,
 }
 
+/// Total height of `heights` stacked with `gap` between them; an empty panel keeps room for
+/// its "nothing to show" note.
+fn stacked(heights: &[f32], gap: f32) -> f32 {
+    if heights.is_empty() {
+        return EMPTY_H;
+    }
+    heights.iter().sum::<f32>() + gap * (heights.len() - 1) as f32
+}
+
 /// Critically damped spring progress for `t` seconds.
 fn spring(t: f64) -> f32 {
     if t >= ANIM_SECS {
@@ -326,66 +371,77 @@ pub const FOCUS_TILE0: usize = FOCUS_DISPLAY + 1;
 pub const FOCUS_PASTE: usize = FOCUS_TILE0 + QUICK_TARGETS.len();
 pub const FOCUS_VOLUME: usize = FOCUS_PASTE + 1;
 pub const FOCUS_BRIGHTNESS: usize = FOCUS_VOLUME + 1;
-const FOCUS_COUNT: usize = FOCUS_BRIGHTNESS + 1;
-const FOCUS_ROWS: [(usize, usize); 4] = [
-    (FOCUS_TOGGLE, 1),
-    (FOCUS_CHIP0, DURATION_CHIPS.len() + 1),
-    (FOCUS_TILE0, QUICK_TARGETS.len()),
-    (FOCUS_PASTE, 1),
-];
-/// `FOCUS_ROWS` with the sound and brightness row between the chips and the tiles.
-const FOCUS_ROWS_MEDIA: [(usize, usize); 5] = [
-    (FOCUS_TOGGLE, 1),
-    (FOCUS_CHIP0, DURATION_CHIPS.len() + 1),
-    (FOCUS_VOLUME, 2),
-    (FOCUS_TILE0, QUICK_TARGETS.len()),
-    (FOCUS_PASTE, 1),
-];
-const FOCUS_ROWS_VERTICAL: [(usize, usize); 6] = [
-    (FOCUS_TOGGLE, 1),
-    (FOCUS_CHIP0, DURATION_CHIPS.len()),
-    (FOCUS_DISPLAY, 1),
-    (FOCUS_TILE0, 2),
-    (FOCUS_TILE0 + 2, 2),
-    (FOCUS_PASTE, 1),
-];
-const FOCUS_ROWS_VERTICAL_MEDIA: [(usize, usize); 8] = [
-    (FOCUS_TOGGLE, 1),
-    (FOCUS_CHIP0, DURATION_CHIPS.len()),
-    (FOCUS_DISPLAY, 1),
-    (FOCUS_VOLUME, 1),
-    (FOCUS_BRIGHTNESS, 1),
-    (FOCUS_TILE0, 2),
-    (FOCUS_TILE0 + 2, 2),
-    (FOCUS_PASTE, 1),
-];
+pub const FOCUS_PREV: usize = FOCUS_BRIGHTNESS + 1;
+pub const FOCUS_PLAY: usize = FOCUS_PREV + 1;
+pub const FOCUS_NEXT: usize = FOCUS_PLAY + 1;
 
-fn focus_row_in(rows: &[(usize, usize)], idx: usize) -> (usize, usize) {
-    for (r, (start, len)) in rows.iter().enumerate() {
-        if idx >= *start && idx < start + len {
-            return (r, idx - start);
+/// The panel's focusable controls as rows, top to bottom, for the shown widgets and tiles.
+/// Wide panels put the chips and "Display on" on one row and both sliders on one row; a side
+/// drawer stacks them and lays the tiles out two per row.
+fn focus_rows_for(settings: &NotchSettings, vertical: bool, track: bool) -> Vec<Vec<usize>> {
+    let mut rows = Vec::new();
+    for widget in settings.panel_widgets() {
+        match widget {
+            NotchWidget::NowPlaying => {
+                if track {
+                    rows.push(vec![FOCUS_PREV, FOCUS_PLAY, FOCUS_NEXT]);
+                }
+            }
+            NotchWidget::Caffeinate => {
+                rows.push(vec![FOCUS_TOGGLE]);
+                let mut chips: Vec<usize> = (FOCUS_CHIP0..FOCUS_DISPLAY).collect();
+                if vertical {
+                    rows.push(chips);
+                    rows.push(vec![FOCUS_DISPLAY]);
+                } else {
+                    chips.push(FOCUS_DISPLAY);
+                    rows.push(chips);
+                }
+            }
+            NotchWidget::Sound => {
+                if vertical {
+                    rows.push(vec![FOCUS_VOLUME]);
+                    rows.push(vec![FOCUS_BRIGHTNESS]);
+                } else {
+                    rows.push(vec![FOCUS_VOLUME, FOCUS_BRIGHTNESS]);
+                }
+            }
+            NotchWidget::QuickLaunch => {
+                let ids: Vec<usize> = settings
+                    .panel_tiles()
+                    .into_iter()
+                    .map(|t| FOCUS_TILE0 + QuickTarget::from(t).index())
+                    .collect();
+                if vertical {
+                    rows.extend(ids.chunks(2).map(<[usize]>::to_vec));
+                } else if !ids.is_empty() {
+                    rows.push(ids);
+                }
+            }
+            NotchWidget::LastCopied => rows.push(vec![FOCUS_PASTE]),
         }
     }
-    (0, 0)
+    rows
 }
 
-/// Moves keyboard focus: `dx` within a row, `dy` between rows (keeping the relative column).
+fn focus_row_in(rows: &[Vec<usize>], idx: usize) -> Option<(usize, usize)> {
+    rows.iter()
+        .enumerate()
+        .find_map(|(r, ids)| ids.iter().position(|&i| i == idx).map(|c| (r, c)))
+}
+
+/// Moves keyboard focus with the default widgets and no sound row, in a wide panel.
 #[cfg(test)]
 pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
-    move_focus_in(&FOCUS_ROWS, idx, dx, dy)
+    move_focus_for(idx, dx, dy, false, false)
 }
 
-fn focus_rows(vertical: bool, media: bool) -> &'static [(usize, usize)] {
-    match (vertical, media) {
-        (true, true) => &FOCUS_ROWS_VERTICAL_MEDIA,
-        (true, false) => &FOCUS_ROWS_VERTICAL,
-        (false, true) => &FOCUS_ROWS_MEDIA,
-        (false, false) => &FOCUS_ROWS,
-    }
-}
-
+/// Moves keyboard focus with the default widgets, `media` choosing whether the sound row shows.
+#[cfg(test)]
 fn move_focus_for(idx: usize, dx: i32, dy: i32, vertical: bool, media: bool) -> usize {
-    move_focus_in(focus_rows(vertical, media), idx, dx, dy)
+    let mut settings = NotchSettings::default();
+    settings.set_widget_shown(NotchWidget::Sound, media);
+    move_focus_in(&focus_rows_for(&settings, vertical, false), idx, dx, dy)
 }
 
 /// One slider step from `value` in direction `dir`, snapped to the step grid.
@@ -394,25 +450,43 @@ fn step_level(value: f32, dir: i32, step: f32) -> f32 {
     (snapped + dir as f32 * step).clamp(0.0, 1.0)
 }
 
-fn move_focus_in(rows: &[(usize, usize)], idx: usize, dx: i32, dy: i32) -> usize {
-    let (r, c) = focus_row_in(rows, idx);
-    let (start, len) = rows[r];
+/// Moves focus: `dx` within a row, `dy` between rows (keeping the relative column). A focus
+/// that isn't on any row (its widget was hidden) lands on the first control.
+fn move_focus_in(rows: &[Vec<usize>], idx: usize, dx: i32, dy: i32) -> usize {
+    let Some((r, c)) = focus_row_in(rows, idx) else {
+        return rows.first().map_or(idx, |r| r[0]);
+    };
+    let len = rows[r].len();
     if dy == 0 {
         let c = (c as i32 + dx).clamp(0, len as i32 - 1) as usize;
-        return start + c;
+        return rows[r][c];
     }
     let nr = (r as i32 + dy).clamp(0, rows.len() as i32 - 1) as usize;
     if nr == r {
         return idx;
     }
-    let (nstart, nlen) = rows[nr];
+    let nlen = rows[nr].len();
     let rel = if len <= 1 {
         0.0
     } else {
         c as f32 / (len - 1) as f32
     };
     let nc = (rel * (nlen.saturating_sub(1)) as f32).round() as usize;
-    nstart + nc.min(nlen - 1)
+    rows[nr][nc.min(nlen - 1)]
+}
+
+/// Tab order: every control row by row; wraps around.
+fn tab_focus(rows: &[Vec<usize>], idx: usize, back: bool) -> usize {
+    let flat: Vec<usize> = rows.iter().flatten().copied().collect();
+    if flat.is_empty() {
+        return idx;
+    }
+    let n = flat.len();
+    match flat.iter().position(|&i| i == idx) {
+        Some(at) if back => flat[(at + n - 1) % n],
+        Some(at) => flat[(at + 1) % n],
+        None => flat[0],
+    }
 }
 
 /// What the view needs to resolve the theme palette itself.
@@ -472,6 +546,12 @@ pub struct NotchState {
     /// This display's brightness, through BetterDisplay.
     pub brightness: Brightness,
     brightness_due: Option<f64>,
+    /// What Music or Spotify has loaded, and the clock it was read at.
+    pub now_playing: Lookup,
+    now_playing_at: f64,
+    /// The current track's artwork, shared by every slot and filled by `notch_host`.
+    pub artwork: rune::Pixels,
+    has_artwork: bool,
 }
 
 impl NotchState {
@@ -515,6 +595,10 @@ impl NotchState {
             muted: false,
             brightness: Brightness::Unknown,
             brightness_due: None,
+            now_playing: Lookup::Nothing,
+            now_playing_at: 0.0,
+            artwork: rune::Pixels::new(),
+            has_artwork: false,
         }
     }
 
@@ -559,20 +643,26 @@ impl NotchState {
     }
 
     fn side_panel_height(&self) -> f32 {
-        let media = if self.settings.show_media {
-            2.0 * (MEDIA_H + SIDE_GAP)
-        } else {
-            0.0
-        };
-        media
-            + PILL_PANEL_TOP
-            + CARD_H
-            + SIDE_CHIPS_H
-            + SIDE_DISPLAY_H
-            + (2.0 * SIDE_TILE_H + SIDE_TILE_GAP)
-            + LAST_H
-            + 4.0 * SIDE_GAP
-            + PANEL_BOTTOM
+        let tiles = self.settings.panel_tiles().len();
+        let heights: Vec<f32> = self
+            .settings
+            .panel_widgets()
+            .into_iter()
+            .filter_map(|w| match w {
+                NotchWidget::Caffeinate => {
+                    Some(CARD_H + SIDE_CHIPS_H + SIDE_DISPLAY_H + 2.0 * SIDE_GAP)
+                }
+                NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
+                NotchWidget::Sound => Some(2.0 * MEDIA_H + SIDE_GAP),
+                NotchWidget::QuickLaunch if tiles == 0 => None,
+                NotchWidget::QuickLaunch => {
+                    let rows = tiles.div_ceil(2) as f32;
+                    Some(rows * SIDE_TILE_H + (rows - 1.0) * SIDE_TILE_GAP)
+                }
+                NotchWidget::LastCopied => Some(LAST_H),
+            })
+            .collect();
+        PILL_PANEL_TOP + stacked(&heights, SIDE_GAP) + PANEL_BOTTOM
     }
 
     /// What the collapsed shape shows now.
@@ -600,12 +690,111 @@ impl NotchState {
         } else {
             PANEL_TOP
         };
-        let media = if self.settings.show_media {
-            MEDIA_H + SECTION_GAP
+        let tiles = self.settings.panel_tiles().len();
+        let heights: Vec<f32> = self
+            .settings
+            .panel_widgets()
+            .into_iter()
+            .filter_map(|w| match w {
+                NotchWidget::Caffeinate => Some(CARD_H + SECTION_GAP + CHIPS_H),
+                NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
+                NotchWidget::Sound => Some(MEDIA_H),
+                NotchWidget::QuickLaunch if tiles == 0 => None,
+                NotchWidget::QuickLaunch => Some(TILES_H),
+                NotchWidget::LastCopied => Some(LAST_H),
+            })
+            .collect();
+        top + stacked(&heights, SECTION_GAP) + PANEL_BOTTOM
+    }
+
+    fn focus_rows(&self) -> Vec<Vec<usize>> {
+        focus_rows_for(
+            &self.settings,
+            self.is_vertical_edge(),
+            matches!(self.now_playing, Lookup::Track(_)),
+        )
+    }
+
+    /// Whether the now-playing card takes room: a track, or a permission note to show.
+    fn has_player_card(&self) -> bool {
+        !matches!(self.now_playing, Lookup::Nothing)
+    }
+
+    fn send(&self, cmd: NotchCommand) {
+        if let Some(sink) = &self.commands {
+            sink(cmd);
+        }
+    }
+
+    /// What Music or Spotify has loaded, from `notch_host`. `clock` is when it was read, so
+    /// the elapsed time can run on while the panel is open.
+    pub fn set_now_playing(&mut self, lookup: Lookup, clock: f64, tx: &mut Tx) {
+        let resize = self.has_player_card() != !matches!(lookup, Lookup::Nothing);
+        self.now_playing = lookup;
+        self.now_playing_at = clock;
+        if self.expanded.is_some() && matches!(self.now_playing, Lookup::Track(ref t) if t.playing)
+        {
+            tx.wake_after(Duration::from_secs(1));
+        }
+        if resize {
+            self.sync(tx);
+        }
+    }
+
+    /// Whether `notch_host` has artwork for the current track in [`NotchState::artwork`].
+    pub fn set_has_artwork(&mut self, has: bool) {
+        self.has_artwork = has;
+    }
+
+    /// A player says its track or state changed: ask again if the panel is showing.
+    pub fn on_player_changed(&mut self) {
+        if self.expanded.is_some() && self.settings.shows(NotchWidget::NowPlaying) {
+            self.send(NotchCommand::RefreshNowPlaying);
+        }
+    }
+
+    /// Seconds into the track now, counting on from when it was read while it plays.
+    fn track_position(&self, t: &Track) -> f64 {
+        let run = if t.playing {
+            (self.last_clock - self.now_playing_at).max(0.0)
         } else {
             0.0
         };
-        top + PANEL_CONTENT_H + media + PANEL_BOTTOM
+        let pos = t.position + run;
+        if t.duration > 0.0 {
+            pos.min(t.duration)
+        } else {
+            pos
+        }
+    }
+
+    fn player_control(&mut self, control: Control) {
+        let Lookup::Track(t) = &mut self.now_playing else {
+            return;
+        };
+        let player = t.player;
+        if control == Control::PlayPause {
+            // Show the new state now; the player's change notification confirms it.
+            t.position = (t.position
+                + if t.playing {
+                    (self.last_clock - self.now_playing_at).max(0.0)
+                } else {
+                    0.0
+                })
+            .min(if t.duration > 0.0 {
+                t.duration
+            } else {
+                f64::MAX
+            });
+            t.playing = !t.playing;
+            self.now_playing_at = self.last_clock;
+        }
+        self.send(NotchCommand::Player(player, control));
+    }
+
+    /// Where keyboard focus starts when the panel opens: its first control.
+    fn first_focus(&self) -> usize {
+        self.focus_rows().first().map_or(FOCUS_TOGGLE, |r| r[0])
     }
 
     fn display_id(&self) -> Option<u32> {
@@ -614,7 +803,10 @@ impl NotchState {
 
     /// The panel just opened: refresh volume and ask for this display's brightness.
     fn on_opened(&mut self, clock: f64, tx: &mut Tx) {
-        if !self.settings.show_media {
+        if self.settings.shows(NotchWidget::NowPlaying) {
+            self.send(NotchCommand::RefreshNowPlaying);
+        }
+        if !self.settings.shows(NotchWidget::Sound) {
             return;
         }
         let Some(display_id) = self.display_id() else {
@@ -1031,7 +1223,7 @@ impl NotchState {
                 self.hover_due = None;
                 if self.expanded.is_none() {
                     self.expanded = Some(OpenedBy::Hover);
-                    self.focus = FOCUS_TOGGLE;
+                    self.focus = self.first_focus();
                     self.keyboard_focus = false;
                     self.on_opened(clock, tx);
                     resync = true;
@@ -1051,6 +1243,15 @@ impl NotchState {
             } else {
                 tx.wake_at(due);
             }
+        }
+
+        // The elapsed time runs on once a second, only while the panel shows a playing track.
+        if self.expanded.is_some()
+            && self.settings.shows(NotchWidget::NowPlaying)
+            && matches!(&self.now_playing, Lookup::Track(t) if t.playing)
+        {
+            changed = true;
+            tx.wake_after(Duration::from_secs(1));
         }
 
         if let Some(due) = self.leave_due {
@@ -1129,7 +1330,7 @@ impl NotchState {
             return;
         }
         self.expanded = Some(by);
-        self.focus = FOCUS_TOGGLE;
+        self.focus = self.first_focus();
         self.keyboard_focus = by == OpenedBy::Hotkey;
         self.hover_due = None;
         if by == OpenedBy::Hotkey
@@ -1198,6 +1399,15 @@ impl NotchState {
                 self.focus = idx;
                 return;
             }
+            FOCUS_PREV | FOCUS_PLAY | FOCUS_NEXT => {
+                self.focus = idx;
+                self.player_control(match idx {
+                    FOCUS_PREV => Control::Previous,
+                    FOCUS_NEXT => Control::Next,
+                    _ => Control::PlayPause,
+                });
+                return;
+            }
             _ => NotchCommand::PasteLastCopied,
         };
         self.focus = idx;
@@ -1215,7 +1425,7 @@ impl NotchState {
             Key::Right => 1,
             _ => 0,
         };
-        if slider_dir != 0 && self.settings.show_media {
+        if slider_dir != 0 && self.settings.shows(NotchWidget::Sound) {
             if self.focus == FOCUS_VOLUME {
                 let level = step_level(self.volume.unwrap_or(0.0), slider_dir, VOLUME_STEP);
                 self.set_volume_level(level);
@@ -1236,21 +1446,15 @@ impl NotchState {
             Key::Up => (0, -1),
             Key::Down => (0, 1),
             Key::Tab => {
-                let n = if self.settings.show_media {
-                    FOCUS_COUNT
-                } else {
-                    FOCUS_PASTE + 1
-                };
-                self.focus = if ev.mods.shift {
-                    (self.focus + n - 1) % n
-                } else {
-                    (self.focus + 1) % n
-                };
+                self.focus = tab_focus(&self.focus_rows(), self.focus, ev.mods.shift);
                 self.keyboard_focus = true;
                 return true;
             }
             Key::Enter => {
-                self.activate(self.focus, tx);
+                // The focused control's widget may have been hidden while the panel was open.
+                if focus_row_in(&self.focus_rows(), self.focus).is_some() {
+                    self.activate(self.focus, tx);
+                }
                 return true;
             }
             Key::Escape => {
@@ -1259,13 +1463,7 @@ impl NotchState {
             }
             _ => return false,
         };
-        self.focus = move_focus_for(
-            self.focus,
-            dx,
-            dy,
-            self.is_vertical_edge(),
-            self.settings.show_media,
-        );
+        self.focus = move_focus_in(&self.focus_rows(), self.focus, dx, dy);
         self.keyboard_focus = true;
         true
     }
@@ -1514,12 +1712,12 @@ fn keycaps(hint: &str) -> El {
 
 fn render_quick_tile(
     p: &Palette,
-    i: usize,
     target: QuickTarget,
     hint: &str,
     focused: bool,
     tile_h: f32,
 ) -> El {
+    let i = target.index();
     let idx = FOCUS_TILE0 + i;
     let (py, gap) = if tile_h <= SIDE_TILE_H {
         (7.0, 4.0)
@@ -1859,59 +2057,59 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                 .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_DISPLAY, tx)),
         );
 
-        let tiles_row1 = row()
-            .h(SIDE_TILE_H)
-            .gap(SIDE_TILE_GAP)
-            .child(render_quick_tile(
-                p,
-                0,
-                QUICK_TARGETS[0],
-                &s.tile_hotkeys[0],
-                focused(FOCUS_TILE0),
-                SIDE_TILE_H,
-            ))
-            .child(render_quick_tile(
-                p,
-                1,
-                QUICK_TARGETS[1],
-                &s.tile_hotkeys[1],
-                focused(FOCUS_TILE0 + 1),
-                SIDE_TILE_H,
-            ));
-        let tiles_row2 = row()
-            .h(SIDE_TILE_H)
-            .gap(SIDE_TILE_GAP)
-            .child(render_quick_tile(
-                p,
-                2,
-                QUICK_TARGETS[2],
-                &s.tile_hotkeys[2],
-                focused(FOCUS_TILE0 + 2),
-                SIDE_TILE_H,
-            ))
-            .child(render_quick_tile(
-                p,
-                3,
-                QUICK_TARGETS[3],
-                &s.tile_hotkeys[3],
-                focused(FOCUS_TILE0 + 3),
-                SIDE_TILE_H,
-            ));
-        let tiles_grid = col().gap(SIDE_TILE_GAP).child(tiles_row1).child(tiles_row2);
+        let tiles = s.settings.panel_tiles();
+        let mut tiles_grid = col().gap(SIDE_TILE_GAP);
+        for pair in tiles.chunks(2) {
+            let mut tiles_row = row().h(SIDE_TILE_H).gap(SIDE_TILE_GAP);
+            for &tile in pair {
+                let target = QuickTarget::from(tile);
+                tiles_row = tiles_row.child(render_quick_tile(
+                    p,
+                    target,
+                    &s.tile_hotkeys[target.index()],
+                    focused(FOCUS_TILE0 + target.index()),
+                    SIDE_TILE_H,
+                ));
+            }
+            if pair.len() == 1 {
+                // A lone last tile keeps half the width, like the ones above it.
+                tiles_row = tiles_row.child(el().grow(1.0).min_w(0.0).px(10.0));
+            }
+            tiles_grid = tiles_grid.child(tiles_row);
+        }
 
         let mut drawer = col()
             .w(b.w)
             .pt(top)
             .px(PANEL_SIDE)
             .pb(PANEL_BOTTOM)
-            .gap(SIDE_GAP)
-            .child(card)
-            .child(chips_row)
-            .child(display_row);
-        if s.settings.show_media {
-            drawer = drawer.child(media_controls(s, p, true));
+            .gap(SIDE_GAP);
+        let mut caffeinate = Some(
+            col()
+                .gap(SIDE_GAP)
+                .child(card)
+                .child(chips_row)
+                .child(display_row),
+        );
+        let mut tiles_grid = (!tiles.is_empty()).then_some(tiles_grid);
+        let mut last_row = Some(last_row);
+        let widgets = s.settings.panel_widgets();
+        for widget in &widgets {
+            let part = match widget {
+                NotchWidget::Caffeinate => caffeinate.take(),
+                NotchWidget::NowPlaying => now_playing_card(s, p),
+                NotchWidget::Sound => Some(media_controls(s, p, true)),
+                NotchWidget::QuickLaunch => tiles_grid.take(),
+                NotchWidget::LastCopied => last_row.take(),
+            };
+            if let Some(part) = part {
+                drawer = drawer.child(part);
+            }
         }
-        return drawer.child(tiles_grid).child(last_row);
+        if widgets.is_empty() {
+            drawer = drawer.child(empty_note());
+        }
+        return drawer;
     }
 
     let mut chips = row().h(CHIPS_H).gap(6.0).center_y();
@@ -1953,39 +2151,244 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         ));
 
     // 3. Quick-launch tiles.
-    let mut tiles = row().h(TILES_H).gap(8.0);
-    for (i, &target) in QUICK_TARGETS.iter().enumerate() {
-        tiles = tiles.child(render_quick_tile(
+    let tiles = s.settings.panel_tiles();
+    let mut tiles_row = row().h(TILES_H).gap(8.0);
+    for &tile in &tiles {
+        let target = QuickTarget::from(tile);
+        tiles_row = tiles_row.child(render_quick_tile(
             p,
-            i,
             target,
-            &s.tile_hotkeys[i],
-            focused(FOCUS_TILE0 + i),
+            &s.tile_hotkeys[target.index()],
+            focused(FOCUS_TILE0 + target.index()),
             TILES_H,
         ));
     }
 
-    col()
+    let mut panel = col()
         .w(b.w)
         .pt(top)
         .px(PANEL_SIDE)
         .pb(PANEL_BOTTOM)
-        .gap(SECTION_GAP)
-        .child(card)
-        .child(chips)
-        .child_if(s.settings.show_media, || media_controls(s, p, false))
-        .child(tiles)
-        .child(last_row)
-}
-
-trait ChildIf {
-    fn child_if(self, show: bool, f: impl FnOnce() -> El) -> Self;
-}
-
-impl ChildIf for El {
-    fn child_if(self, show: bool, f: impl FnOnce() -> El) -> Self {
-        if show { self.child(f()) } else { self }
+        .gap(SECTION_GAP);
+    let mut caffeinate = Some(col().gap(SECTION_GAP).child(card).child(chips));
+    let mut tiles_row = (!tiles.is_empty()).then_some(tiles_row);
+    let mut last_row = Some(last_row);
+    let widgets = s.settings.panel_widgets();
+    for widget in &widgets {
+        let part = match widget {
+            NotchWidget::Caffeinate => caffeinate.take(),
+            NotchWidget::NowPlaying => now_playing_card(s, p),
+            NotchWidget::Sound => Some(media_controls(s, p, false)),
+            NotchWidget::QuickLaunch => tiles_row.take(),
+            NotchWidget::LastCopied => last_row.take(),
+        };
+        if let Some(part) = part {
+            panel = panel.child(part);
+        }
     }
+    if widgets.is_empty() {
+        panel = panel.child(empty_note());
+    }
+    panel
+}
+
+/// `m:ss` (or `h:mm:ss`) for a track time.
+fn track_time(secs: f64) -> String {
+    let t = secs.max(0.0).floor() as u64;
+    let (h, m, s) = (t / 3600, (t / 60) % 60, t % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn transport_button(
+    s: &NotchState,
+    p: &Palette,
+    idx: usize,
+    glyph: Glyph,
+    a11y: &str,
+    size: f32,
+) -> El {
+    let on = s.keyboard_focus && s.focus == idx;
+    focus_ring(on, p, 15.0)(
+        el().key(format!("notch-player-{idx}"))
+            .role("button")
+            .label(a11y)
+            .size(30.0, 30.0)
+            .shrink()
+            .center()
+            .radius(15.0)
+            .hover(white(0.12))
+            .child(render_glyph(glyph, size, white(0.9)))
+            .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
+    )
+}
+
+/// The track Music or Spotify has loaded: artwork (Music only), title, artist and album, the
+/// elapsed time, and previous / play-pause / next. `None` when no player has a track.
+fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
+    let art_placeholder = || {
+        el().size(ART, ART)
+            .shrink()
+            .radius(9.0)
+            .fill(white(0.1))
+            .center()
+            .child(render_glyph(Glyph::Music, 22.0, white(0.6)))
+    };
+    let card = || {
+        row()
+            .key("notch-now-playing")
+            .h(NOW_H)
+            .pl(8.0)
+            .pr(10.0)
+            .gap(12.0)
+            .center_y()
+            .radius(14.0)
+            .fill(white(0.07))
+    };
+    let track = match &s.now_playing {
+        Lookup::Nothing => return None,
+        Lookup::NotPermitted(player) => {
+            return Some(
+                card().child(art_placeholder()).child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(label(
+                            format!("Allow Launch to read {}", player.label()),
+                            13.5,
+                            600.0,
+                            white(0.92),
+                        ))
+                        .child(
+                            text("System Settings → Privacy & Security → Automation")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(white(0.55))
+                                .truncate()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                ),
+            );
+        }
+        Lookup::Track(t) => t,
+    };
+
+    let art = if s.has_artwork && track.player == Player::Music {
+        el().size(ART, ART)
+            .shrink()
+            .radius(9.0)
+            .clip_rounded(9.0)
+            .pixels_fit(&s.artwork, SurfaceFit::Fill)
+    } else {
+        art_placeholder()
+    };
+    let subtitle = [track.artist.as_str(), track.album.as_str()]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+    let subtitle = if subtitle.is_empty() {
+        track.player.label().to_owned()
+    } else {
+        subtitle
+    };
+
+    let pos = s.track_position(track);
+    let time_style = TextStyle::new(10.5, 500.0).features("'tnum' 1");
+    let progress = if track.duration > 0.0 {
+        let frac = (pos / track.duration).clamp(0.0, 1.0) as f32;
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(text(track_time(pos)).font(time_style).color(white(0.5)))
+            .child(
+                el().grow(1.0)
+                    .min_w(0.0)
+                    .h(3.0)
+                    .radius(1.5)
+                    .clip_rounded(1.5)
+                    .fill(white(0.15))
+                    .child(el().w_frac(frac).h_full().fill(white(0.75))),
+            )
+            .child(
+                text(format!("-{}", track_time(track.duration - pos)))
+                    .font(time_style)
+                    .color(white(0.5)),
+            )
+    } else {
+        row().child(text(track_time(pos)).font(time_style).color(white(0.5)))
+    };
+
+    let info = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(track.title.clone())
+                .font(TextStyle::new(13.5, 600.0))
+                .color(white(0.95))
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(subtitle)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(white(0.55))
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(progress);
+
+    let controls = row()
+        .gap(2.0)
+        .center_y()
+        .shrink()
+        .child(transport_button(
+            s,
+            p,
+            FOCUS_PREV,
+            Glyph::Previous,
+            "Previous track",
+            17.0,
+        ))
+        .child(transport_button(
+            s,
+            p,
+            FOCUS_PLAY,
+            if track.playing {
+                Glyph::Pause
+            } else {
+                Glyph::Play
+            },
+            if track.playing { "Pause" } else { "Play" },
+            19.0,
+        ))
+        .child(transport_button(
+            s,
+            p,
+            FOCUS_NEXT,
+            Glyph::Next,
+            "Next track",
+            17.0,
+        ));
+
+    Some(card().child(art).child(info).child(controls))
+}
+
+/// Shown when every widget is hidden, so the panel never opens blank.
+fn empty_note() -> El {
+    row().key("notch-empty").h(EMPTY_H).center().child(label(
+        "No widgets — choose some in Settings → Notch",
+        12.0,
+        500.0,
+        white(0.55),
+    ))
 }
 
 /// The black shape at its current animated size, docked to the configured screen edge.
@@ -2157,7 +2560,7 @@ fn scene_backdrop(s: &NotchState, overlay: El) -> El {
 
 // --- Headless preview ---------------------------------------------------------------------------
 
-pub const PREVIEW_SIZE: (f32, f32) = (900.0, 500.0);
+pub const PREVIEW_SIZE: (f32, f32) = (900.0, 580.0);
 const PREVIEW_NOTCH: (f32, f32) = (188.0, 37.0);
 
 impl NotchState {
@@ -2248,6 +2651,44 @@ fn load_edge_scene(s: &mut NotchState, edge: NotchPosition, alignment: NotchAlig
     });
 }
 
+/// A playing Music track with generated artwork, for the preview scenes.
+fn load_player(s: &mut NotchState) {
+    s.now_playing = Lookup::Track(Track {
+        player: Player::Music,
+        playing: true,
+        title: "Weightless Afternoon".into(),
+        artist: "The Quiet Hours".into(),
+        album: "Low Light".into(),
+        duration: 245.0,
+        position: 83.0,
+        id: "scene".into(),
+    });
+    let n = 96u32;
+    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let t = (x + y) as f32 / (2 * n) as f32;
+            rgba.extend_from_slice(&[
+                (240.0 - 120.0 * t) as u8,
+                (120.0 + 40.0 * t) as u8,
+                (90.0 + 140.0 * t) as u8,
+                255,
+            ]);
+        }
+    }
+    s.artwork.set(n, n, rgba);
+    s.has_artwork = true;
+}
+
+/// A rearranged panel for the preview scenes.
+fn customize(s: &mut NotchState) {
+    s.settings.move_widget(NotchWidget::Sound, -1);
+    s.settings.set_widget_shown(NotchWidget::LastCopied, false);
+    s.settings.set_tile_shown(NotchTile::Snippets, false);
+    s.settings.move_tile(NotchTile::Notes, -1);
+    s.settings.move_tile(NotchTile::Notes, -1);
+}
+
 pub fn build_preview_app() -> rune::App<NotchState> {
     let spec = rune::AppSpec::<NotchState> {
         scenes: &[
@@ -2318,6 +2759,44 @@ pub fn build_preview_app() -> rune::App<NotchState> {
             ("notch-right-expanded", |s| {
                 load_edge_scene(s, NotchPosition::Right, NotchAlignment::Center);
                 timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-player", |s| {
+                load_scene(s, false);
+                timed(s, 18, 42);
+                load_player(s);
+                s.expanded = Some(OpenedBy::Hotkey);
+                s.keyboard_focus = true;
+                s.focus = FOCUS_PLAY;
+                s.settle();
+            }),
+            ("notch-left-player", |s| {
+                load_edge_scene(s, NotchPosition::Left, NotchAlignment::Center);
+                load_player(s);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-player-permission", |s| {
+                load_scene(s, false);
+                s.now_playing = Lookup::NotPermitted(Player::Spotify);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-custom", |s| {
+                // Sound first, three tiles, no Last copied row.
+                load_scene(s, false);
+                timed(s, 18, 42);
+                customize(s);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-left-custom", |s| {
+                load_edge_scene(s, NotchPosition::Left, NotchAlignment::Center);
+                timed(s, 18, 42);
+                customize(s);
+                s.settings.set_widget_shown(NotchWidget::Caffeinate, false);
+                s.settings.set_widget_shown(NotchWidget::LastCopied, true);
                 s.expanded = Some(OpenedBy::Hover);
                 s.settle();
             }),
@@ -2483,7 +2962,7 @@ mod tests {
         assert_eq!(s.shape.r, PANEL_RADIUS);
 
         // Hiding sound and brightness gives the row's height back.
-        s.settings.show_media = false;
+        s.settings.set_widget_shown(NotchWidget::Sound, false);
         s.settle();
         assert_eq!(
             s.frame.expect("shown").h,
@@ -2569,22 +3048,178 @@ mod tests {
         assert_eq!(step_level(0.01, -1, BRIGHTNESS_STEP), 0.0);
     }
 
+    fn rows(vertical: bool, media: bool) -> Vec<Vec<usize>> {
+        let mut settings = NotchSettings::default();
+        settings.set_widget_shown(NotchWidget::Sound, media);
+        focus_rows_for(&settings, vertical, false)
+    }
+
+    #[test]
+    fn panel_follows_the_chosen_widgets_and_tiles() {
+        let mut s = state(NOTCH);
+        // Tiles first, then Last copied; Caffeinate and Sound hidden; only two tiles.
+        s.settings.set_widget_shown(NotchWidget::Caffeinate, false);
+        s.settings.set_widget_shown(NotchWidget::Sound, false);
+        s.settings.move_widget(NotchWidget::QuickLaunch, -1);
+        s.settings.move_widget(NotchWidget::QuickLaunch, -1);
+        s.settings.set_tile_shown(NotchTile::Snippets, false);
+        s.settings.set_tile_shown(NotchTile::Notes, false);
+        for _ in 0..3 {
+            s.settings.move_tile(NotchTile::Quicklinks, -1);
+        }
+
+        let quicklinks = FOCUS_TILE0 + QuickTarget::Quicklinks.index();
+        let clipboard = FOCUS_TILE0 + QuickTarget::Clipboard.index();
+        assert_eq!(
+            s.focus_rows(),
+            vec![vec![quicklinks, clipboard], vec![FOCUS_PASTE]]
+        );
+        assert_eq!(
+            s.first_focus(),
+            quicklinks,
+            "focus starts on the first control"
+        );
+        s.expanded = Some(OpenedBy::Click);
+        s.settle();
+        assert_eq!(
+            s.frame.expect("shown").h,
+            (PANEL_TOP + TILES_H + SECTION_GAP + LAST_H + PANEL_BOTTOM).round()
+        );
+        assert_eq!(tab_focus(&s.focus_rows(), FOCUS_PASTE, false), quicklinks);
+
+        // Side drawer: three tiles make two rows, the last one alone.
+        s.settings.set_tile_shown(NotchTile::Notes, true);
+        let side = focus_rows_for(&s.settings, true, false);
+        assert_eq!(side.len(), 3);
+        assert_eq!(side[1].len(), 1);
+    }
+
+    fn playing(s: &mut NotchState, position: f64) {
+        s.now_playing = Lookup::Track(Track {
+            player: Player::Music,
+            playing: true,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration: 200.0,
+            position,
+            id: "1".into(),
+        });
+    }
+
+    #[test]
+    fn player_card_shows_only_with_a_track_or_a_permission_note() {
+        let mut s = state(NOTCH);
+        s.expanded = Some(OpenedBy::Click);
+        s.settle();
+        let without = s.frame.expect("shown").h;
+        assert!(!s.focus_rows().iter().any(|r| r.contains(&FOCUS_PLAY)));
+
+        playing(&mut s, 0.0);
+        s.settle();
+        assert_eq!(s.frame.expect("shown").h, without + NOW_H + SECTION_GAP);
+        // Right under the Caffeinate rows, by default.
+        assert_eq!(s.focus_rows()[2], vec![FOCUS_PREV, FOCUS_PLAY, FOCUS_NEXT]);
+
+        // A permission note takes the room but has no buttons.
+        s.now_playing = Lookup::NotPermitted(Player::Music);
+        s.settle();
+        assert_eq!(s.frame.expect("shown").h, without + NOW_H + SECTION_GAP);
+        assert!(!s.focus_rows().iter().any(|r| r.contains(&FOCUS_PLAY)));
+
+        // Hidden in Settings: no room even with a track.
+        playing(&mut s, 0.0);
+        s.settings.set_widget_shown(NotchWidget::NowPlaying, false);
+        s.settle();
+        assert_eq!(s.frame.expect("shown").h, without);
+    }
+
+    #[test]
+    fn transport_buttons_send_commands_and_play_pause_flips_at_once() {
+        let mut s = state(NOTCH);
+        let sent = with_sink(&mut s);
+        playing(&mut s, 50.0);
+        s.now_playing_at = 10.0;
+        s.last_clock = 14.0;
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert_eq!(s.track_position(t), 54.0, "time runs on while playing");
+
+        s.player_control(Control::PlayPause);
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert!(!t.playing);
+        s.last_clock = 30.0;
+        assert_eq!(s.track_position(t), 54.0, "and stops when paused");
+
+        s.player_control(Control::Next);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                NotchCommand::Player(Player::Music, Control::PlayPause),
+                NotchCommand::Player(Player::Music, Control::Next)
+            ]
+        );
+        // The position never runs past the end.
+        playing(&mut s, 199.0);
+        s.now_playing_at = 0.0;
+        s.last_clock = 60.0;
+        let Lookup::Track(t) = &s.now_playing else {
+            unreachable!()
+        };
+        assert_eq!(s.track_position(t), 200.0);
+    }
+
+    #[test]
+    fn track_times_read_like_a_player() {
+        assert_eq!(track_time(0.0), "0:00");
+        assert_eq!(track_time(83.9), "1:23");
+        assert_eq!(track_time(3725.0), "1:02:05");
+        assert_eq!(track_time(-3.0), "0:00");
+    }
+
+    #[test]
+    fn empty_panel_keeps_room_for_its_note() {
+        let mut s = state(NOTCH);
+        for w in launch_core::NOTCH_WIDGETS {
+            s.settings.set_widget_shown(w, false);
+        }
+        assert!(s.focus_rows().is_empty());
+        s.expanded = Some(OpenedBy::Click);
+        s.settle();
+        assert_eq!(
+            s.frame.expect("shown").h,
+            (PANEL_TOP + EMPTY_H + PANEL_BOTTOM).round()
+        );
+        // Arrows and Tab have nowhere to go.
+        assert_eq!(
+            move_focus_in(&s.focus_rows(), FOCUS_TOGGLE, 0, 1),
+            FOCUS_TOGGLE
+        );
+        assert_eq!(
+            tab_focus(&s.focus_rows(), FOCUS_TOGGLE, false),
+            FOCUS_TOGGLE
+        );
+    }
+
     #[test]
     fn arrow_keys_reach_the_sound_and_brightness_row() {
-        let wide = focus_rows(false, true);
+        let wide = &rows(false, true);
         assert_eq!(move_focus_in(wide, FOCUS_CHIP0, 0, 1), FOCUS_VOLUME);
         assert_eq!(move_focus_in(wide, FOCUS_DISPLAY, 0, 1), FOCUS_BRIGHTNESS);
         assert_eq!(move_focus_in(wide, FOCUS_VOLUME, 0, 1), FOCUS_TILE0);
         assert_eq!(move_focus_in(wide, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0 + 3);
 
-        let side = focus_rows(true, true);
+        let side = &rows(true, true);
         assert_eq!(move_focus_in(side, FOCUS_DISPLAY, 0, 1), FOCUS_VOLUME);
         assert_eq!(move_focus_in(side, FOCUS_VOLUME, 0, 1), FOCUS_BRIGHTNESS);
         assert_eq!(move_focus_in(side, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0);
 
         // Hidden: the row is skipped.
         assert_eq!(
-            move_focus_in(focus_rows(false, false), FOCUS_CHIP0, 0, 1),
+            move_focus_in(&rows(false, false), FOCUS_CHIP0, 0, 1),
             FOCUS_TILE0
         );
     }

@@ -2,9 +2,10 @@
 //! and which events it shows.
 
 use launch_core::{
-    NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition, NotchSettings, NotchWithoutNotch,
+    NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition, NotchSettings, NotchTile,
+    NotchWidget, NotchWithoutNotch,
 };
-use rune::El;
+use rune::{El, TextStyle, Tx, row, text};
 
 use super::{
     SettingsState, group, persist_settings_prefs, segmented_control, setting_row, settings_card,
@@ -33,6 +34,16 @@ pub(super) const KEYWORDS: &[&str] = &[
     "bottom",
     "position",
     "alignment",
+    "widgets",
+    "tiles",
+    "panel",
+    "reorder",
+    "last copied",
+    "quick launch",
+    "music",
+    "spotify",
+    "now playing",
+    "player",
 ];
 
 pub(super) const ROW_LABELS: &[&str] = &[
@@ -45,7 +56,15 @@ pub(super) const ROW_LABELS: &[&str] = &[
     "Caffeinate",
     "Copy confirmations",
     "Snippet expansions",
+    "Caffeinate controls",
+    "Now playing",
     "Sound and brightness",
+    "Quick launch tiles",
+    "Last copied",
+    "Clipboard tile",
+    "Snippets tile",
+    "Notes tile",
+    "Quicklinks tile",
     "Displays without a notch",
 ];
 
@@ -263,23 +282,6 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 on,
                 p,
             ),
-            setting_row(
-                "Sound and brightness",
-                Some(
-                    "Volume and mute in the panel; display brightness needs BetterDisplay running"
-                        .to_owned(),
-                ),
-                toggle_switch(
-                    "toggle-notch-media",
-                    "Show sound and brightness",
-                    n.show_media,
-                    on,
-                    p,
-                    |st, _| update_notch(st, |n| n.show_media = !n.show_media),
-                ),
-                on,
-                p,
-            ),
         ],
         p,
     );
@@ -322,6 +324,202 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     vec![
         group("Virtual notch", main_card, p),
         group("What it shows", shows_card, p),
+        group("Panel widgets", widgets_card(n, on, p), p),
+        group("Quick launch tiles", tiles_card(n, on, p), p),
         group("Displays", displays_card, p),
     ]
+}
+
+fn widget_hint(widget: NotchWidget) -> &'static str {
+    match widget {
+        NotchWidget::Caffeinate => "Keep-awake switch, durations and Display on",
+        NotchWidget::NowPlaying => {
+            "What Music or Spotify is playing, with previous, play/pause and next"
+        }
+        NotchWidget::Sound => "Volume and mute; display brightness needs BetterDisplay running",
+        NotchWidget::QuickLaunch => "Open Clipboard, Snippets, Notes or Quicklinks",
+        NotchWidget::LastCopied => "Your newest clipboard item, pasted on click",
+    }
+}
+
+fn widget_key(widget: NotchWidget) -> &'static str {
+    match widget {
+        NotchWidget::Caffeinate => "caffeinate",
+        NotchWidget::NowPlaying => "now-playing",
+        NotchWidget::Sound => "sound",
+        NotchWidget::QuickLaunch => "quick-launch",
+        NotchWidget::LastCopied => "last-copied",
+    }
+}
+
+fn tile_name(tile: NotchTile) -> (&'static str, &'static str) {
+    match tile {
+        NotchTile::Clipboard => ("Clipboard tile", "clipboard"),
+        NotchTile::Snippets => ("Snippets tile", "snippets"),
+        NotchTile::Notes => ("Notes tile", "notes"),
+        NotchTile::Quicklinks => ("Quicklinks tile", "quicklinks"),
+    }
+}
+
+/// The panel's sections in order: a switch each, and arrows to move them up or down.
+fn widgets_card(n: &NotchSettings, on: bool, p: &Palette) -> El {
+    let list = n.widget_list();
+    let last = list.len().saturating_sub(1);
+    let rows = list
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let widget = entry.item;
+            let key = widget_key(widget);
+            let name = widget.label();
+            let controls = reorder_controls(
+                key,
+                name,
+                entry.shown,
+                on,
+                (i > 0, i < last),
+                ("Move up", "Move down"),
+                p,
+                move |st, by| {
+                    update_notch(st, |n| {
+                        n.move_widget(widget, by);
+                    })
+                },
+                move |st| update_notch(st, |n| n.set_widget_shown(widget, !n.shows(widget))),
+            );
+            setting_row(name, Some(widget_hint(widget).to_owned()), controls, on, p)
+        })
+        .collect();
+    settings_card("notch-widgets-card", rows, p)
+}
+
+/// The quick-launch tiles in order, left to right.
+fn tiles_card(n: &NotchSettings, on: bool, p: &Palette) -> El {
+    let enabled = on && n.shows(NotchWidget::QuickLaunch);
+    let list = n.tile_list();
+    let last = list.len().saturating_sub(1);
+    let rows = list
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let tile = entry.item;
+            let (name, key) = tile_name(tile);
+            let controls = reorder_controls(
+                key,
+                name,
+                entry.shown,
+                enabled,
+                (i > 0, i < last),
+                ("Move left", "Move right"),
+                p,
+                move |st, by| {
+                    update_notch(st, |n| {
+                        n.move_tile(tile, by);
+                    })
+                },
+                move |st| {
+                    update_notch(st, |n| {
+                        let shown = n.panel_tiles().contains(&tile);
+                        n.set_tile_shown(tile, !shown);
+                    })
+                },
+            );
+            let hint = if i == 0 {
+                Some("Tiles run left to right; in a side drawer, two per row".to_owned())
+            } else {
+                None
+            };
+            setting_row(name, hint, controls, enabled, p)
+        })
+        .collect();
+    settings_card("notch-tiles-card", rows, p)
+}
+
+/// "↑ ↓" (or "← →") buttons and a show/hide switch for one list entry.
+#[expect(clippy::too_many_arguments)]
+fn reorder_controls(
+    key: &'static str,
+    name: &'static str,
+    shown: bool,
+    enabled: bool,
+    (can_up, can_down): (bool, bool),
+    (up_label, down_label): (&'static str, &'static str),
+    p: &Palette,
+    on_move: impl Fn(&mut SettingsState, i32) + Clone + 'static,
+    on_toggle: impl Fn(&mut SettingsState) + 'static,
+) -> El {
+    let arrows = if up_label == "Move up" {
+        ("↑", "↓")
+    } else {
+        ("←", "→")
+    };
+    let up_move = on_move.clone();
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(arrow_button(
+            format!("notch-{key}-up"),
+            format!("{up_label}: {name}"),
+            arrows.0,
+            enabled && can_up,
+            p,
+            move |st, _| up_move(st, -1),
+        ))
+        .child(arrow_button(
+            format!("notch-{key}-down"),
+            format!("{down_label}: {name}"),
+            arrows.1,
+            enabled && can_down,
+            p,
+            move |st, _| on_move(st, 1),
+        ))
+        .child(el_gap())
+        .child(toggle_switch(
+            format!("toggle-notch-{key}"),
+            format!("Show {name}"),
+            shown,
+            enabled,
+            p,
+            move |st, _| on_toggle(st),
+        ))
+}
+
+fn el_gap() -> El {
+    rune::el().w(4.0)
+}
+
+/// A small square arrow button; disabled ones stay in place, faded, so rows line up.
+fn arrow_button(
+    key: String,
+    a11y_label: String,
+    arrow: &'static str,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let btn = row()
+        .key(key)
+        .role("button")
+        .label(a11y_label)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .size(24.0, 24.0)
+        .center()
+        .radius(6.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .child(
+            text(arrow)
+                .font(TextStyle::new(12.5, 600.0))
+                .color(if enabled { p.text } else { p.text_muted }),
+        );
+    if enabled {
+        btn.hover(p.hover)
+            .on_press_tx(move |st: &mut SettingsState, tx| {
+                st.ui.open_dropdown = None;
+                on_press(st, tx);
+            })
+    } else {
+        btn.dim(0.45)
+    }
 }
