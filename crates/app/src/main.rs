@@ -67,6 +67,10 @@ use theme::{Palette, ThemeCache, list_available_themes};
 
 pub(crate) const LAUNCHER_WIDTH: f32 = 750.0;
 pub(crate) const LAUNCHER_HEIGHT: f32 = 474.0;
+/// The panel grows to this while clipboard Quick Look is open, so images read larger. It
+/// still fits a 13" MacBook's visible area; Rune keeps the frame on screen.
+pub(crate) const CLIP_ZOOM_WIDTH: f32 = 1120.0;
+pub(crate) const CLIP_ZOOM_HEIGHT: f32 = 760.0;
 pub(crate) const SETTINGS_WIDTH: f32 = 860.0;
 pub(crate) const SETTINGS_HEIGHT: f32 = 680.0;
 const ICON_LRU_CAP: usize = 128;
@@ -328,7 +332,10 @@ pub struct Launcher {
     persist_prefs: bool,
     recents: RecentsStore,
     last_hidden_at: Option<Instant>,
-    last_window_height: Cell<f32>,
+    last_window_size: Cell<(f32, f32)>,
+    /// The panel's frame in global screen points (`El::on_screen_layout`), so Quick Look can
+    /// grow it around its centre.
+    screen_rect: Cell<Option<[f32; 4]>>,
     pub(crate) theme_cache: RefCell<ThemeCache>,
     last_system_dark: Cell<bool>,
     pub(crate) clipboard_query: TextEdit,
@@ -870,7 +877,8 @@ impl Launcher {
             persist_prefs,
             recents,
             last_hidden_at: None,
-            last_window_height: Cell::new(LAUNCHER_HEIGHT),
+            last_window_size: Cell::new((LAUNCHER_WIDTH, LAUNCHER_HEIGHT)),
+            screen_rect: Cell::new(None),
             theme_cache: RefCell::new(ThemeCache::default()),
             last_system_dark: Cell::new(true),
             clipboard_query: TextEdit::new(""),
@@ -925,12 +933,64 @@ impl Launcher {
         }
     }
 
-    fn sync_window_size(&self, tx: &mut Tx) {
-        let target_h = self.target_launcher_height();
-        if (self.last_window_height.get() - target_h).abs() > 0.5 {
-            self.last_window_height.set(target_h);
-            tx.resize_window_instant((LAUNCHER_WIDTH, target_h));
+    /// Whether clipboard Quick Look is showing, which enlarges the panel.
+    pub(crate) fn clip_zoom_active(&self) -> bool {
+        self.clip_zoom && self.mode == LauncherMode::Clipboard
+    }
+
+    /// The panel's content size: the Quick Look size while it is open, else the launcher's.
+    pub(crate) fn target_launcher_size(&self) -> (f32, f32) {
+        if self.clip_zoom_active() {
+            (CLIP_ZOOM_WIDTH, CLIP_ZOOM_HEIGHT)
+        } else {
+            (LAUNCHER_WIDTH, self.target_launcher_height())
         }
+    }
+
+    pub(crate) fn sync_window_size(&self, tx: &mut Tx) {
+        let (target_w, target_h) = self.target_launcher_size();
+        let (last_w, last_h) = self.last_window_size.get();
+        if (last_w - target_w).abs() > 0.5 || (last_h - target_h).abs() > 0.5 {
+            self.last_window_size.set((target_w, target_h));
+            if (last_w - target_w).abs() > 0.5 {
+                // Entering or leaving Quick Look: grow/shrink around the panel's centre.
+                self.place_centered((target_w, target_h));
+            }
+            // Always jump: a spring can overshoot below the launcher width and get left there
+            // when the panel hides or idles mid-flight.
+            tx.resize_window_instant((target_w, target_h));
+        }
+    }
+
+    /// Moves the panel to `size` keeping its horizontal centre and top edge, kept on the
+    /// display it is on. A no-op until the panel has reported where it is on screen.
+    fn place_centered(&self, (w, h): (f32, f32)) {
+        let Some([x, y, cur_w, _]) = self.screen_rect.get() else {
+            return;
+        };
+        let center_x = x + cur_w / 2.0;
+        let mut new_x = center_x - w / 2.0;
+        let mut new_y = y;
+        let display = rune::displays().into_iter().find_map(|d| {
+            let [bx, by, bw, bh] = d.native_bounds().map(|v| v as f32);
+            (center_x >= bx && center_x < bx + bw && y >= by && y < by + bh)
+                .then_some([bx, by, bw, bh])
+        });
+        if let Some([bx, by, bw, bh]) = display {
+            new_x = new_x.min(bx + bw - w).max(bx);
+            new_y = new_y.min(by + bh - h).max(by);
+        }
+        let (new_x, new_y) = (new_x.round(), new_y.round());
+        self.screen_rect.set(Some([new_x, new_y, w, h]));
+        self.me.place(
+            DisplayTarget::Primary,
+            OverlayPlacement::Rect {
+                x: new_x,
+                y: new_y,
+                width: w,
+                height: h,
+            },
+        );
     }
 
     fn place_launcher(&self) {
@@ -2313,6 +2373,7 @@ impl Launcher {
         if result.is_ok() {
             self.action_panel.close();
             self.clip_zoom = false;
+            self.sync_window_size(tx);
             self.last_hidden_at = Some(Instant::now());
             tx.close_window();
             true
@@ -2332,6 +2393,7 @@ impl Launcher {
         } else {
             return false;
         }
+        self.sync_window_size(tx);
         self.refocus_active_input(Some(tx));
         true
     }
@@ -2859,6 +2921,7 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
 fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.action_panel.close();
     s.clip_zoom = false;
+    s.sync_window_size(tx);
     s.ql.prompt = None;
     s.ql.editor = None;
     s.clipboard_filter_open = false;
@@ -3218,6 +3281,7 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
     if ev.key == Key::Escape {
         if s.clip_zoom {
             s.clip_zoom = false;
+            s.sync_window_size(tx);
             s.refocus_active_input(Some(tx));
         } else if s.clipboard_filter_open {
             s.clipboard_filter_open = false;
@@ -4288,8 +4352,9 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
         let header_h = 20.0 + (16.0 * scale).round();
         let search_h = (36.0 * scale).round();
         let est_h = (header_h + 2.0 + scroll_h + search_h).min(320.0);
-        let max_x = (LAUNCHER_WIDTH - 300.0 - 8.0).max(8.0);
-        let max_y = (s.target_launcher_height().max(LAUNCHER_HEIGHT) - 8.0 - est_h).max(8.0);
+        let (panel_w, panel_h) = s.target_launcher_size();
+        let max_x = (panel_w - 300.0 - 8.0).max(8.0);
+        let max_y = (panel_h.max(LAUNCHER_HEIGHT) - 8.0 - est_h).max(8.0);
         overlay = overlay.pin(
             Some(ax.clamp(8.0, max_x)),
             Some(ay.clamp(8.0, max_y)),
@@ -4467,7 +4532,12 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
-    let mut root = el().key("launcher-root").w_full().h_full().child(base);
+    let mut root = el()
+        .key("launcher-root")
+        .w_full()
+        .h_full()
+        .on_screen_layout(|s: &mut Launcher, rect| s.screen_rect.set(Some(rect)))
+        .child(base);
     if let Some(overlay) = render_action_panel_overlay(s, &p) {
         root = root.child(overlay);
     }
@@ -7546,10 +7616,20 @@ mod tests {
         t += 0.016;
         rt.frame(t);
         assert!(rt.state.clip_zoom, "Cmd+L opens Quick Look");
+        assert_eq!(
+            rt.state.last_window_size.get(),
+            (CLIP_ZOOM_WIDTH, CLIP_ZOOM_HEIGHT),
+            "Quick Look enlarges the panel"
+        );
         assert!(rt.accessibility_action("clip-zoom-close", rune::accesskit::Action::Click, None));
         t += 0.016;
         rt.frame(t);
         assert!(!rt.state.clip_zoom, "Back button closes it");
+        assert_eq!(
+            rt.state.last_window_size.get(),
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            "and restores the launcher size"
+        );
 
         rt.key(cmd_l);
         t += 0.016;
@@ -7562,6 +7642,7 @@ mod tests {
         t += 0.016;
         rt.frame(t);
         assert!(!rt.state.clip_zoom, "Esc closes Quick Look first");
+        assert_eq!(rt.state.last_window_size.get().0, LAUNCHER_WIDTH);
         assert_eq!(
             rt.state.mode,
             LauncherMode::Clipboard,
@@ -7573,6 +7654,7 @@ mod tests {
             s.exit_clipboard_mode(Some(tx));
         });
         assert!(!rt.state.clip_zoom, "leaving clipboard mode resets it");
+        assert_eq!(rt.state.last_window_size.get().0, LAUNCHER_WIDTH);
     }
 
     #[test]
