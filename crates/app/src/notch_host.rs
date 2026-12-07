@@ -261,14 +261,22 @@ impl NotchLink {
         let spawned = std::thread::Builder::new()
             .name("launch-now-playing".to_owned())
             .spawn(move || {
+                let player = &link.inner.player;
                 loop {
-                    link.inner.player.again.store(false, Ordering::Release);
+                    player.again.store(false, Ordering::Release);
                     link.look_up_now_playing();
-                    if !link.inner.player.again.load(Ordering::Acquire) {
+                    if player.again.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    player.busy.store(false, Ordering::Release);
+                    // A request that came in after the check above but before `busy` cleared
+                    // saw a busy thread and only set `again`: take it on unless a new thread has.
+                    if !player.again.load(Ordering::Acquire)
+                        || player.busy.swap(true, Ordering::AcqRel)
+                    {
                         break;
                     }
                 }
-                link.inner.player.busy.store(false, Ordering::Release);
             });
         if spawned.is_err() {
             player.busy.store(false, Ordering::Release);

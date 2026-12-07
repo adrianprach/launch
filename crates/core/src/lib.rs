@@ -1007,7 +1007,16 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     // Missing or partly invalid objects fall back field by field (`#[serde(default)]`).
     let notch = obj
         .get("notch")
-        .and_then(|v| serde_json::from_value::<NotchSettings>(v.clone()).ok())
+        .and_then(|v| {
+            let mut notch = serde_json::from_value::<NotchSettings>(v.clone()).ok()?;
+            // Before widgets could be chosen, `show_media: false` hid the sound row.
+            if v.get("widgets").is_none()
+                && v.get("show_media").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                notch.set_widget_shown(notch::NotchWidget::Sound, false);
+            }
+            Some(notch)
+        })
         .unwrap_or(defaults.notch);
 
     UserPrefs {
@@ -1696,6 +1705,22 @@ mod prefs_tests {
             assert_eq!(load_prefs(&dir), loaded);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prefs_keeps_a_hidden_legacy_sound_row_hidden() {
+        let dir = temp_dir("legacy-show-media");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":1,"notch":{"enabled":false,"show_media":false}}"#,
+        )
+        .unwrap();
+        let loaded = load_prefs(&dir);
+        assert!(!loaded.notch.enabled);
+        assert!(!loaded.notch.shows(notch::NotchWidget::Sound));
+        assert!(loaded.notch.shows(notch::NotchWidget::NowPlaying));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

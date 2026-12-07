@@ -132,6 +132,28 @@ fn normalized<T: Copy + PartialEq>(list: &[NotchItem<T>], all: &[T]) -> Vec<Notc
     out
 }
 
+/// Reads a widget or tile list, skipping entries this version doesn't know (one saved by a
+/// newer Launch, or hand-edited) instead of failing, which would reset every notch setting.
+fn known_items<'de, D, T>(d: D) -> Result<Vec<NotchItem<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry<T> {
+        Known(NotchItem<T>),
+        Unknown(serde::de::IgnoredAny),
+    }
+    Ok(Vec::<Entry<T>>::deserialize(d)?
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Known(item) => Some(item),
+            Entry::Unknown(_) => None,
+        })
+        .collect())
+}
+
 fn defaults<T: Copy>(all: &[T]) -> Vec<NotchItem<T>> {
     all.iter()
         .map(|&item| NotchItem { item, shown: true })
@@ -180,8 +202,10 @@ pub struct NotchSettings {
     pub show_copies: bool,
     pub show_snippets: bool,
     /// The panel's sections, in order, each shown or hidden.
+    #[serde(deserialize_with = "known_items")]
     pub widgets: Vec<NotchItem<NotchWidget>>,
     /// The quick-launch tiles, in order, each shown or hidden.
+    #[serde(deserialize_with = "known_items")]
     pub tiles: Vec<NotchItem<NotchTile>>,
     pub without_notch: NotchWithoutNotch,
 }
@@ -349,6 +373,12 @@ mod tests {
                 NotchWidget::QuickLaunch
             ]
         );
+        // Entries from a newer version are skipped, not fatal.
+        let s: NotchSettings = serde_json::from_str(
+            r#"{"enabled":false,"widgets":[{"item":"weather","shown":true},{"item":"sound","shown":false}]}"#,
+        )
+        .expect("unknown widgets are skipped");
+        assert!(!s.enabled && !s.shows(NotchWidget::Sound));
         let json = serde_json::to_string(&NotchSettings::default()).expect("json");
         assert!(
             json.contains(r#"{"item":"quick_launch","shown":true}"#),
