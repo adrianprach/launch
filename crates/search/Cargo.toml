@@ -9,6 +9,7 @@ launch-core = { workspace = true }
 fend-core = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
+ureq = { workspace = true }
 
 [lints]
 workspace = true

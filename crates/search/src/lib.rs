@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod calculator;
 pub mod calendar;
+pub mod currency;
 
 pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};

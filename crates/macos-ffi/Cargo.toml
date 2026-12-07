@@ -3,7 +3,7 @@ name = "launch-macos-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover, notification observers, distributed notifications, CoreAudio output volume and read-only CPU/memory counters behind a safe API."
+description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover, notification observers, distributed notifications, CoreAudio output volume and read-only CPU/memory counters, open-socket listing and process signals behind a safe API."
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }

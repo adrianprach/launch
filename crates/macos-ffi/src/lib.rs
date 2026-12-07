@@ -16,6 +16,9 @@
 //! - [`cpu_ticks`] / [`memory_usage`] / [`process_usage`]: read-only `host_statistics`,
 //!   `host_statistics64` and `proc_pid_rusage` counters for the System Monitor. These are
 //!   plain syscalls and work from any thread; the app decides when to sample.
+//! - [`open_sockets`] / [`process_name`] / [`signal_process`]: read the TCP/UDP sockets of
+//!   the user's processes (`proc_pidinfo` / `proc_pidfdinfo`) for the Open Ports screen, and
+//!   send `SIGTERM` / `SIGKILL` to one process the user owns.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
@@ -25,6 +28,8 @@
 mod geometry;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod sockets;
 #[cfg(target_os = "macos")]
 mod usage;
 
@@ -257,6 +262,114 @@ pub fn process_usage(pid: i32) -> Option<ProcessUsage> {
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// Transport of an open socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SocketProtocol {
+    Tcp,
+    Udp,
+}
+
+/// TCP connection state (`TSI_S_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TcpState {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    CloseWait,
+    FinWait1,
+    Closing,
+    LastAck,
+    FinWait2,
+    TimeWait,
+    Other(i32),
+}
+
+impl TcpState {
+    pub fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Closed,
+            1 => Self::Listen,
+            2 => Self::SynSent,
+            3 => Self::SynReceived,
+            4 => Self::Established,
+            5 => Self::CloseWait,
+            6 => Self::FinWait1,
+            7 => Self::Closing,
+            8 => Self::LastAck,
+            9 => Self::FinWait2,
+            10 => Self::TimeWait,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// One IPv4/IPv6 socket held by a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketInfo {
+    pub pid: i32,
+    pub protocol: SocketProtocol,
+    pub local_addr: std::net::IpAddr,
+    pub local_port: u16,
+    /// `None` for listeners and unconnected UDP sockets.
+    pub remote_addr: Option<std::net::IpAddr>,
+    pub remote_port: u16,
+    /// `None` for UDP.
+    pub tcp_state: Option<TcpState>,
+}
+
+/// Why [`signal_process`] did not deliver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalError {
+    /// The process is already gone.
+    NoSuchProcess,
+    /// Another user's (or a protected) process.
+    NotPermitted,
+    /// PID 0/1, a negative PID, Launch itself, or another platform.
+    Refused,
+}
+
+/// TCP and UDP sockets of every process the user can inspect (their own, without root).
+/// Empty on other platforms.
+pub fn open_sockets() -> Vec<SocketInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        sockets::open_sockets()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The short name of process `pid` (e.g. `node`), or `None` when it is gone or unreadable.
+#[allow(unused_variables)]
+pub fn process_name(pid: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        sockets::process_name(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Sends `SIGTERM` (or `SIGKILL` when `force`) to exactly one process. Refuses PID <= 1 and
+/// Launch itself; the kernel refuses other users' processes.
+#[allow(unused_variables)]
+pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
+    #[cfg(target_os = "macos")]
+    {
+        sockets::signal(pid, force)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(SignalError::Refused)
     }
 }
 

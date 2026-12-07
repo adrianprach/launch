@@ -3188,6 +3188,28 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 true,
                 p,
             ),
+            setting_row(
+                "Currency conversion",
+                Some(
+                    "Convert currencies in the calculator (100 usd to eur). Downloads ECB's \
+                     daily rates when you convert, at most once per working day; offline it \
+                     uses the last saved rates."
+                        .to_owned(),
+                ),
+                toggle_switch(
+                    "toggle-currency-conversion",
+                    "Currency conversion",
+                    s.prefs.currency_conversion,
+                    s.prefs.answer_cards,
+                    p,
+                    |st, tx| {
+                        st.prefs.currency_conversion = !st.prefs.currency_conversion;
+                        sync_prefs_and_refresh_items(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
         ],
         p,
     );

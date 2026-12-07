@@ -3,12 +3,15 @@ mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
+mod currency_rates;
 mod icons;
 mod notch;
 mod notch_host;
 mod notes_view;
 mod now_playing;
 mod platform_dialogs;
+mod ports;
+mod ports_view;
 mod process_view;
 mod processes;
 mod quicklinks_view;
@@ -62,6 +65,7 @@ use rune::{
 
 use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
 use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
+use ports_view::PortsUi;
 use process_view::{ProcessSort, ProcessUi};
 use quicklinks_view::{QuicklinksLink, QuicklinksUi};
 use settings::{SettingsSection, SettingsState, SettingsUiState, settings_view};
@@ -176,6 +180,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: process_view::MONITOR_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:open-ports",
+        title: "Open Ports",
+        subtitle: "Listening ports, port forwards & connections",
+        glyph: icons::Glyph::Globe,
+        tile_idx: ports_view::PORTS_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:kill-process",
         title: "Kill Process",
         subtitle: "Quit or force quit a running app",
@@ -271,6 +282,7 @@ pub(crate) enum LauncherMode {
     Quicklinks,
     Caffeinate,
     Processes,
+    Ports,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -344,6 +356,7 @@ pub struct Launcher {
     icon_lru: RefCell<ImageLru<PathBuf>>,
     clip_image_lru: RefCell<ImageLru<PathBuf>>,
     search: Latest<SearchOutput>,
+    fx: currency_rates::FxRates,
     use_latest: bool,
     fixed_now: Option<ZonedDateTime>,
     prefs: UserPrefs,
@@ -393,6 +406,7 @@ pub struct Launcher {
     pub(crate) caffeine: CaffeinateLink,
     pub(crate) caff: CaffeinateUi,
     pub(crate) procs: ProcessUi,
+    pub(crate) ports: PortsUi,
     seen_caffeine_revision: u64,
     pub(crate) caff_top: Option<SearchItem>,
     /// Virtual notch overlays: toasts, Caffeinate status, panel hotkey.
@@ -571,6 +585,21 @@ fn builtin_command_items(
                 ],
                 Action::SystemMonitor,
                 "M",
+            ),
+            "builtin:open-ports" => (
+                vec![
+                    "ports".to_owned(),
+                    "open ports".to_owned(),
+                    "listening".to_owned(),
+                    "network".to_owned(),
+                    "localhost".to_owned(),
+                    "port forwarding".to_owned(),
+                    "tunnel".to_owned(),
+                    "lsof".to_owned(),
+                    "netstat".to_owned(),
+                ],
+                Action::OpenPorts,
+                "P",
             ),
             "builtin:kill-process" => (
                 vec![
@@ -915,6 +944,7 @@ impl Launcher {
             icon_lru: RefCell::new(ImageLru::new(ICON_LRU_CAP)),
             clip_image_lru: RefCell::new(ImageLru::new(CLIP_IMAGE_LRU_CAP)),
             search: Latest::default(),
+            fx: currency_rates::FxRates::default(),
             use_latest: false,
             fixed_now: None,
             prefs,
@@ -961,6 +991,7 @@ impl Launcher {
             caffeine,
             caff: CaffeinateUi::default(),
             procs: ProcessUi::default(),
+            ports: PortsUi::default(),
             seen_caffeine_revision: seen_caff_rev,
             caff_top: None,
             notch: notch_host::NotchLink::default(),
@@ -1108,6 +1139,12 @@ impl Launcher {
                     tx.focus_when_shown("proc-query", false);
                 }
             }
+            LauncherMode::Ports => {
+                self.ports.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("ports-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1147,6 +1184,7 @@ impl Launcher {
             self.caff.query.clear();
             self.caff.picked = 0;
             self.procs.reset();
+            self.ports.reset();
             self.query.clear();
             self.search.cancel();
             self.clear_all_field_focus();
@@ -1160,6 +1198,8 @@ impl Launcher {
             if self.mode == LauncherMode::Processes {
                 // Apps may have launched or quit while the panel was hidden.
                 self.resume_process_sampling(tx.as_deref_mut());
+            } else if self.mode == LauncherMode::Ports {
+                self.resume_ports_scan(tx.as_deref_mut());
             }
             self.refocus_active_input(tx.as_deref_mut());
             if let Some(tx) = tx {
@@ -1304,6 +1344,10 @@ impl Launcher {
                 self.procs.query.focused = true;
                 Some("proc-query")
             }
+            LauncherMode::Ports => {
+                self.ports.query.focused = true;
+                Some("ports-query")
+            }
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1340,9 +1384,12 @@ impl Launcher {
         let search_or_cal_changed = self.prefs.search_sensitivity != prefs.search_sensitivity
             || self.prefs.show_suggestions != prefs.show_suggestions
             || self.prefs.answer_cards != prefs.answer_cards
+            || self.prefs.currency_conversion != prefs.currency_conversion
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
+        self.fx
+            .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
         tx.color_motion(tok::motion::CALM);
         self.caffeine.set_keep_display(
             self.prefs.caffeinate_keep_display_awake,
@@ -1619,6 +1666,7 @@ impl Launcher {
         self.ql.clear_focus();
         self.caff.clear_focus();
         self.procs.query.focused = false;
+        self.ports.query.focused = false;
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -2529,8 +2577,11 @@ impl Launcher {
     fn setup(&mut self, waker: Waker) {
         self.icon_cache = Some(ImageCache::new(waker.clone()));
         self.search.set_waker(waker.clone());
+        self.fx.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
+        self.fx
+            .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
         if self.use_latest {
             if self.prefs.clipboard_enabled {
                 self.start_watcher_if_ready();
@@ -2600,6 +2651,7 @@ impl Launcher {
         } else {
             None
         };
+        self.fx.after_evaluate(&now, self.use_latest);
         self.refresh_caff_top();
         self.refresh_web_rows();
         self.filtered = if self.query.text.trim().is_empty() {
@@ -3003,7 +3055,8 @@ fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     s.caff.query.clear();
     s.caff.picked = 0;
     s.procs.reset();
-    if s.mode == LauncherMode::Processes {
+    s.ports.reset();
+    if matches!(s.mode, LauncherMode::Processes | LauncherMode::Ports) {
         s.mode = LauncherMode::Root;
     }
     s.exit_snippets_mode(Some(tx));
@@ -3157,6 +3210,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::KillProcess) => {
             s.record_recent(&item.id.0);
             s.enter_process_mode(ProcessSort::Name, Some(tx));
+        }
+        Some(Action::OpenPorts) => {
+            s.record_recent(&item.id.0);
+            s.enter_ports_mode(Some(tx));
         }
         Some(Action::SystemMonitor) => {
             s.record_recent(&item.id.0);
@@ -3659,6 +3716,12 @@ enum PanelActionId {
     ProcForceQuit,
     ProcCycleSort,
     ProcReload,
+    PortOpen,
+    PortCopy,
+    PortShowInMonitor,
+    PortStop,
+    PortForceStop,
+    PortReload,
 }
 
 #[derive(Clone, Debug)]
@@ -3699,6 +3762,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::Decaffeinate) => "Decaffeinate",
         Some(Action::KillProcess) => "Choose App",
         Some(Action::SystemMonitor) => "Open Monitor",
+        Some(Action::OpenPorts) => "Show Ports",
         Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
@@ -4149,6 +4213,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         },
         LauncherMode::Caffeinate => caffeinate_view::caffeinate_panel_actions(s),
         LauncherMode::Processes => process_view::process_panel_actions(s),
+        LauncherMode::Ports => ports_view::ports_panel_actions(s),
     }
 }
 
@@ -4280,6 +4345,14 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::ProcCycleSort
         | PanelActionId::ProcReload) => {
             process_view::execute_process_action(s, other, tx);
+        }
+        other @ (PanelActionId::PortOpen
+        | PanelActionId::PortCopy
+        | PanelActionId::PortShowInMonitor
+        | PanelActionId::PortStop
+        | PanelActionId::PortForceStop
+        | PanelActionId::PortReload) => {
+            ports_view::execute_ports_action(s, other, tx);
         }
     }
 }
@@ -4629,6 +4702,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Quicklinks => quicklinks_view::render_quicklinks_view(s, &p),
         LauncherMode::Caffeinate => caffeinate_view::render_caffeinate_view(s, &p),
         LauncherMode::Processes => process_view::render_process_view(s, &p),
+        LauncherMode::Ports => ports_view::render_ports_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -4849,6 +4923,16 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.kill_picked_process(false);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Ports => {
+                if ports_view::handle_ports_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_port_action(tx);
                     return true;
                 }
                 false
@@ -5539,6 +5623,12 @@ fn main() {
                     s.picked = 0;
                     tx.instant();
                     changed = true;
+                    let now = s.current_now();
+                    s.fx.after_evaluate(&now, s.use_latest);
+                }
+                let now = s.current_now();
+                if s.fx.take_landed(&s.data_dir, &now) && !s.query.text.trim().is_empty() {
+                    s.request_filter();
                 }
                 let clip_rev = s.clipboard_revision.load(Ordering::Acquire);
                 if clip_rev != s.seen_clipboard_revision {
@@ -5582,7 +5672,7 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
-                if s.poll_process_usage(tx) {
+                if s.poll_process_usage(tx) || s.poll_ports(tx) {
                     tx.instant();
                     changed = true;
                 }
@@ -5626,6 +5716,17 @@ fn main() {
                 ("unit", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "10 km in miles", false);
+                }),
+                ("currency", |s| {
+                    // Fixed sample rates: the scene never touches the network or data folder.
+                    let sample = "<Cube time='2026-12-04'><Cube currency='USD' rate='1.0800'/>\
+                                  <Cube currency='GBP' rate='0.8400'/></Cube>";
+                    if let Some(rates) = launch_search::currency::RateTable::parse_ecb(sample) {
+                        launch_search::currency::set_enabled(true);
+                        launch_search::currency::set_rates(rates);
+                    }
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "100 usd to eur", false);
                 }),
                 ("calendar", |s| {
                     s.mode = LauncherMode::Root;
@@ -5725,6 +5826,7 @@ fn main() {
                 ),
                 ("kill-process", process_view::load_kill_process_scene),
                 ("system-monitor", process_view::load_system_monitor_scene),
+                ("open-ports", ports_view::load_ports_scene),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -7447,6 +7549,80 @@ mod tests {
             processes::take_requests(),
             [processes::TerminateRequest {
                 pid: 612,
+                force: true
+            }]
+        );
+    }
+
+    #[test]
+    fn open_ports_lists_listeners_and_stops_the_process_behind_one() {
+        let _ = ports::take_requests();
+        let state = test_launcher(apps::sample_apps(), "Open Ports");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Open Ports")
+        );
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        };
+        rt.key(enter.clone());
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Ports);
+        assert_eq!(rt.state.ports.rows[0].address_label(), "*:3000");
+
+        // Filtering by port, then ↵ stops node (a plain process, so SIGTERM).
+        rt.state.ports.query = TextEdit::new("3000");
+        rt.state.ports.query.focused = true;
+        rt.frame(0.032);
+        rt.key(enter.clone());
+        rt.frame(0.048);
+        assert_eq!(
+            ports::take_requests(),
+            [ports::StopRequest {
+                pid: 59446,
+                force: false
+            }]
+        );
+        assert!(rt.state.ports.rows.iter().all(|r| r.pid != 59446));
+
+        // On an outgoing connection ↵ copies instead of killing the browser.
+        rt.state.ports.query = TextEdit::new("17.253");
+        rt.state.ports.query.focused = true;
+        rt.state.ports.picked = 0;
+        rt.frame(0.064);
+        rt.key(enter);
+        rt.frame(0.08);
+        assert!(ports::take_requests().is_empty());
+        assert_eq!(
+            rt.state.ports.flash.as_deref(),
+            Some("Copied 17.253.144.10:443")
+        );
+
+        // ⌘↵ force stops a listener.
+        rt.state.ports.query = TextEdit::new("ssh tunnel");
+        rt.state.ports.query.focused = true;
+        rt.state.ports.picked = 0;
+        rt.frame(0.096);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.112);
+        assert_eq!(
+            ports::take_requests(),
+            [ports::StopRequest {
+                pid: 2310,
                 force: true
             }]
         );

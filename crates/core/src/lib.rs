@@ -261,6 +261,8 @@ pub enum Action {
     KillProcess,
     /// Show running apps with live CPU and memory use.
     SystemMonitor,
+    /// Show listening ports, port forwards and connections.
+    OpenPorts,
     SystemCommand(SystemCommand),
 }
 
@@ -767,6 +769,9 @@ pub struct UserPrefs {
     pub search_sensitivity: SearchSensitivity,
     pub show_suggestions: bool,
     pub answer_cards: bool,
+    /// Currency conversion in the calculator, from ECB's daily rates. The only feature
+    /// that downloads anything: one small file per ECB working day, when you convert.
+    pub currency_conversion: bool,
     pub week_start: WeekStart,
     pub time_format: TimeFormat,
     // Caffeinate
@@ -818,6 +823,7 @@ impl Default for UserPrefs {
             search_sensitivity: SearchSensitivity::Medium,
             show_suggestions: true,
             answer_cards: true,
+            currency_conversion: false,
             week_start: WeekStart::Monday,
             time_format: TimeFormat::H24,
             caffeinate_default_duration: CaffeinateDuration::Indefinite,
@@ -984,6 +990,8 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .unwrap_or(defaults.search_sensitivity);
     let show_suggestions = json_bool(obj, "show_suggestions").unwrap_or(defaults.show_suggestions);
     let answer_cards = json_bool(obj, "answer_cards").unwrap_or(defaults.answer_cards);
+    let currency_conversion =
+        json_bool(obj, "currency_conversion").unwrap_or(defaults.currency_conversion);
     let week_start = json_str(obj, "week_start")
         .and_then(WeekStart::from_id)
         .unwrap_or(defaults.week_start);
@@ -1052,6 +1060,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         search_sensitivity,
         show_suggestions,
         answer_cards,
+        currency_conversion,
         week_start,
         time_format,
         caffeinate_default_duration,
@@ -1099,6 +1108,7 @@ struct SettingsFile<'a> {
     search_sensitivity: SearchSensitivity,
     show_suggestions: bool,
     answer_cards: bool,
+    currency_conversion: bool,
     week_start: WeekStart,
     time_format: TimeFormat,
     caffeinate_default_duration: &'a str,
@@ -1152,6 +1162,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         search_sensitivity: prefs.search_sensitivity,
         show_suggestions: prefs.show_suggestions,
         answer_cards: prefs.answer_cards,
+        currency_conversion: prefs.currency_conversion,
         week_start: prefs.week_start,
         time_format: prefs.time_format,
         caffeinate_default_duration: prefs.caffeinate_default_duration.id(),
@@ -1402,6 +1413,7 @@ mod prefs_tests {
             search_sensitivity: SearchSensitivity::High,
             show_suggestions: false,
             answer_cards: false,
+            currency_conversion: true,
             week_start: WeekStart::Sunday,
             time_format: TimeFormat::H12,
             caffeinate_default_duration: CaffeinateDuration::Hours2,
@@ -1503,6 +1515,7 @@ mod prefs_tests {
         assert_eq!(loaded.search_sensitivity, SearchSensitivity::Medium);
         assert!(loaded.show_suggestions);
         assert!(loaded.answer_cards);
+        assert!(!loaded.currency_conversion);
         assert_eq!(loaded.week_start, WeekStart::Monday);
         assert_eq!(loaded.time_format, TimeFormat::H24);
         assert_eq!(
