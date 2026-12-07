@@ -387,10 +387,10 @@ impl NotesState {
     }
 
     pub(crate) fn apply_settings(&mut self, settings: &NotesSettings) {
-        if self.applied_on_top != Some(settings.float_on_top) {
-            if let Some(handle) = self.window_handle() {
-                handle.set_always_on_top(settings.float_on_top);
-            }
+        if self.applied_on_top != Some(settings.float_on_top)
+            && let Some(handle) = self.window_handle()
+        {
+            handle.set_always_on_top(settings.float_on_top);
             self.applied_on_top = Some(settings.float_on_top);
         }
     }
@@ -1675,6 +1675,9 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
             .px(8.0);
         for (i, (id, title, preview, pinned, updated)) in rows.into_iter().enumerate() {
             let on = i == s.notes_search.picked;
+            let press_id = id.clone();
+            let double_id = id.clone();
+            let secondary_id = id;
             let mut r = row()
                 .key(format!("notes-search-row-{i}"))
                 .role("option")
@@ -1686,13 +1689,19 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
                 .radius(8.0)
                 .center_y()
                 .fill(if on { p.hover } else { Color::TRANSPARENT })
-                .hover(p.hover)
-                .on_press_tx(move |s: &mut Launcher, tx| {
-                    if let Some(pos) = s.notes_search.filtered.iter().position(|idx| {
-                        s.notes.lock().notes().get(*idx).is_some_and(|n| n.id == id)
-                    }) {
-                        s.notes_search.picked = pos;
+                .hover(p.row_hover(on))
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |s: &mut Launcher, _| {
+                    s.select_note_by_id(&press_id);
+                })
+                .on_double_press_tx(move |s: &mut Launcher, tx| {
+                    if s.select_note_by_id(&double_id) {
                         s.open_picked_note(tx);
+                    }
+                })
+                .on_secondary_press(move |s: &mut Launcher, press, tx| {
+                    if s.select_note_by_id(&secondary_id) {
+                        s.open_action_panel_at(Some([press.x, press.y]), tx);
                     }
                 })
                 .child({
@@ -1845,6 +1854,9 @@ fn render_note_preview(s: &crate::Launcher, now: i64, scale: f32, p: &Palette) -
     };
 
     container
+        .on_secondary_press(|s: &mut crate::Launcher, press, tx| {
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
         .child(
             col()
                 .key("notes-preview-scroll")
@@ -1936,7 +1948,29 @@ pub(crate) fn build_notes_app() -> App<NotesState> {
         })
 }
 
-/// Floating, borderless, resizable panel with rounded corners; level follows Settings.
+/// macOS collection behavior for the Notes window so it participates in Spaces and Mission Control
+/// (can be moved between Desktops via Mission Control or titlebar drags) instead of using Rune's
+/// non-activating panel defaults (`CanJoinAllSpaces | Stationary`).
+fn notes_collection_behavior() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWindowCollectionBehavior;
+        (NSWindowCollectionBehavior::Managed
+            | NSWindowCollectionBehavior::ParticipatesInCycle
+            | NSWindowCollectionBehavior::FullScreenAuxiliary)
+            .0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+/// Floating, borderless, resizable window with rounded corners; level follows Settings.
+///
+/// Uses an ordinary borderless `NSWindow` with `Managed | ParticipatesInCycle |
+/// FullScreenAuxiliary` so macOS allows moving the note between Desktops in Mission Control and
+/// by dragging its titlebar across Spaces even while floating above other windows.
 pub(crate) fn notes_window_spec(
     app: App<NotesState>,
     store: &Arc<Mutex<NoteStore>>,
@@ -1958,13 +1992,28 @@ pub(crate) fn notes_window_spec(
     }
     .macos(
         MacWindowOptions::default()
-            .nonactivating_panel(true)
+            .collection_behavior(notes_collection_behavior())
             .corner_radius(12.0)
             .accepts_first_mouse(true),
     );
+    let store_on_create = Arc::clone(store);
     WindowSpec::from_app("notes", app)
         .configured_options(options)
         .on_created(move |handle| {
+            let live_on_top = store_on_create
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .settings()
+                .float_on_top;
+            handle.set_always_on_top(live_on_top);
+            // `restore_frame` uses `AppHandle::place` for one-shot initial placement across
+            // displays, but Rune retains `Host::placement` and reapplies it on
+            // `ScaleFactorChanged` (dragging onto a monitor with a different DPI) and on
+            // every subsequent open. Calling `set_position` with the just-placed outer
+            // position clears `Host::placement` so user drags and Space/display moves stick.
+            if let Some(placed) = handle.placement() {
+                handle.set_position(placed.position);
+            }
             if let Ok(mut slot) = window.lock() {
                 *slot = Some(handle);
             }
@@ -2386,5 +2435,33 @@ mod tests {
         rt.frame(t);
         assert!(!rt.state.action_panel.open);
         assert!(rt.state.editor.focused);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notes_collection_behavior_allows_moving_between_desktops() {
+        use objc2_app_kit::NSWindowCollectionBehavior;
+        let behavior = NSWindowCollectionBehavior(notes_collection_behavior());
+        assert!(behavior.contains(NSWindowCollectionBehavior::Managed));
+        assert!(behavior.contains(NSWindowCollectionBehavior::ParticipatesInCycle));
+        assert!(behavior.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(!behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+        assert!(!behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+        assert!(!behavior.contains(NSWindowCollectionBehavior::Stationary));
+        assert!(!behavior.contains(NSWindowCollectionBehavior::Transient));
+        assert!(!behavior.contains(NSWindowCollectionBehavior::IgnoresCycle));
+    }
+
+    #[test]
+    fn apply_settings_before_window_creation_does_not_cache_unapplied_level() {
+        let mut rt = runtime_with(NoteStore::in_memory(Vec::new()));
+        assert_eq!(rt.state.applied_on_top, None);
+        rt.update(|s, _| {
+            s.apply_settings(&NotesSettings {
+                float_on_top: false,
+                ..NotesSettings::default()
+            });
+        });
+        assert_eq!(rt.state.applied_on_top, None);
     }
 }

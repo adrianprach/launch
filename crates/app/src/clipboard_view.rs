@@ -312,7 +312,10 @@ fn render_filter_popover(current: ClipboardFilter, scale: f32, p: &Palette) -> E
 }
 
 fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, scale: f32, p: &Palette) -> El {
-    let item_id = item.id.clone();
+    let press_id = item.id.clone();
+    let double_id = item.id.clone();
+    let secondary_id = item.id.clone();
+    let drag_id = item.id.clone();
     let row_h = (CLIP_ROW_HEIGHT * scale).round();
     let tile_size = (22.0 * scale).round();
     let (tile_idx, glyph) = match item.kind {
@@ -336,24 +339,23 @@ fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, scale: f32, 
         .gap(10.0)
         .center_y()
         .fill(if on { p.hover } else { Color::TRANSPARENT })
-        .hover(p.hover)
-        .drag_out({
-            let drag_id = item.id.clone();
-            move |s: &Launcher| s.clipboard_drag_item(&drag_id)
-        })
+        .hover(p.row_hover(on))
+        .preserve_focus_on_press(true)
+        .drag_out(move |s: &Launcher| s.clipboard_drag_item(&drag_id))
         .on_drag_start(|s: &mut Launcher, _| s.on_clip_drag_start())
         .on_drag_end(|s: &mut Launcher, outcome, tx| s.on_clip_drag_end(outcome, tx))
-        .on_press_tx(move |s: &mut Launcher, tx| {
-            let target_pos = {
-                let store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
-                s.clipboard_filtered
-                    .iter()
-                    .position(|&idx| store.items()[idx].id == item_id)
-            };
-            if let Some(pos) = target_pos {
-                s.clipboard_picked = pos;
+        .on_press_tx(move |s: &mut Launcher, _| {
+            s.select_clipboard_by_id(&press_id);
+        })
+        .on_double_press_tx(move |s: &mut Launcher, tx| {
+            if s.select_clipboard_by_id(&double_id) {
                 let paste = crate::clipboard_paste_on_enter(s, false);
                 crate::copy_or_paste_clipboard_picked(s, tx, paste);
+            }
+        })
+        .on_secondary_press(move |s: &mut Launcher, press, tx| {
+            if s.select_clipboard_by_id(&secondary_id) {
+                s.open_action_panel_at(Some([press.x, press.y]), tx);
             }
         })
         .child(tile)
@@ -511,10 +513,14 @@ fn render_preview_pane(
                             .border(1.0, p.border)
                             .padding(8.0)
                             .center()
+                            .preserve_focus_on_press(true)
                             .drag_out(move |s: &Launcher| s.clipboard_drag_item(&drag_id))
                             .on_drag_start(|s: &mut Launcher, _| s.on_clip_drag_start())
                             .on_drag_end(|s: &mut Launcher, outcome, tx| {
                                 s.on_clip_drag_end(outcome, tx);
+                            })
+                            .on_double_press_tx(|s: &mut Launcher, tx| {
+                                s.toggle_clip_zoom(tx);
                             })
                             .child(
                                 el().w_full()
@@ -641,6 +647,9 @@ fn render_preview_pane(
         .child(info_row("Copied", copied_age, scale, p));
 
     container
+        .on_secondary_press(|s: &mut Launcher, press, tx| {
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
         .child(preview_header)
         .child(preview_area)
         .child(el().h(1.0).w_full().fill(p.separator))
@@ -777,6 +786,10 @@ fn render_zoom_pane(
                     .border(1.0, p.border)
                     .padding(8.0)
                     .center()
+                    .preserve_focus_on_press(true)
+                    .on_double_press_tx(|s: &mut Launcher, tx| {
+                        s.toggle_clip_zoom(tx);
+                    })
                     .child(
                         el().w_full()
                             .h_full()
@@ -863,6 +876,9 @@ fn render_zoom_pane(
         );
 
     container
+        .on_secondary_press(|s: &mut Launcher, press, tx| {
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))
         .child(body)

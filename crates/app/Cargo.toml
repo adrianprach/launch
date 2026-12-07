@@ -13,6 +13,8 @@ tooling = ["rune/tooling"]
 
 [dependencies]
 launch-core = { workspace = true }
+serde_json = { workspace = true }
+image = { workspace = true }
 launch-search = { workspace = true }
 launch-clipboard = { workspace = true }
 launch-snippets = { workspace = true }

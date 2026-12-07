@@ -58,6 +58,10 @@ const POP_TO_ROOT_OPTIONS: &[(u32, &str)] = &[
 /// cards plus four 8pt gaps (552pt) fit cleanly in one row with room for the scroll gutter.
 const THEME_CARD_WIDTH: f32 = 104.0;
 
+/// Height of the empty strip above the sidebar search box that clears the
+/// window's traffic lights (they overlay the transparent titlebar).
+const SIDEBAR_TITLEBAR_H: f32 = 30.0;
+
 /// Row geometry shared by every settings group.
 const ROW_MIN_H: f32 = 44.0;
 const ROW_PAD_X: f32 = 14.0;
@@ -297,6 +301,7 @@ impl SettingsSection {
             SettingsSection::Commands => &[
                 "commands",
                 "command",
+                "system",
                 "alias",
                 "aliases",
                 "application",
@@ -1707,8 +1712,17 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
         .h_full()
         .fill(p.surface)
         .px(10.0)
-        .py(14.0)
+        .pb(14.0)
         .gap(2.0)
+        // Keeps the search box clear of the traffic lights, which sit over
+        // the transparent titlebar, and lets the strip drag the window.
+        .child(
+            row()
+                .key("settings-sidebar-titlebar")
+                .w_full()
+                .h(SIDEBAR_TITLEBAR_H)
+                .window_drag(),
+        )
         .child(search_box);
 
     let hits = search_settings(query);
@@ -2799,6 +2813,27 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         "snippets-behavior-card",
         vec![
             setting_row(
+                "Primary action",
+                Some("Swaps ↵ and ⇧↵ when running a snippet from the launcher".to_owned()),
+                segmented_control(
+                    "seg-snip-primary",
+                    &["Copy", "Paste"],
+                    usize::from(s.prefs.snippets_primary == ClipboardPrimaryAction::Paste),
+                    true,
+                    p,
+                    |st, idx, tx| {
+                        st.prefs.snippets_primary = if idx == 1 {
+                            ClipboardPrimaryAction::Paste
+                        } else {
+                            ClipboardPrimaryAction::Copy
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
                 "Expand when",
                 Some("Immediately, or after a space or punctuation".to_owned()),
                 segmented_control(
@@ -2963,9 +2998,9 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             .font(TextStyle::new(11.0, 500.0))
             .color(p.text_faint)
     };
-    let mut command_rows = vec![
+    let table_header = |key: &'static str| {
         row()
-            .key("cmd-list-header")
+            .key(key)
             .w_full()
             .h(28.0)
             .px(ROW_PAD_X)
@@ -2974,12 +3009,21 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             .child(column_label("Command").grow(1.0).min_w(0.0))
             .child(column_label("Alias").w(ALIAS_FIELD_W))
             .child(column_label("Hotkey").w(RECORDER_MIN_WIDTH))
-            .child(column_label("On").w(32.0)),
-    ];
+            .child(column_label("On").w(32.0))
+    };
+
+    let mut command_rows = vec![table_header("cmd-list-header")];
+    let mut system_rows = vec![table_header("cmd-system-list-header")];
     for cmd in crate::BUILTIN_COMMANDS {
-        command_rows.push(render_command_row(s, cmd, p));
+        let target = if cmd.id.starts_with("system:") {
+            &mut system_rows
+        } else {
+            &mut command_rows
+        };
+        target.push(render_command_row(s, cmd, p));
     }
     let commands_card = settings_card("commands-builtin-card", command_rows, p);
+    let system_card = settings_card("commands-system-card", system_rows, p);
 
     let mut scope_rows: Vec<El> = Vec::new();
     if s.prefs.app_search_paths.is_empty() {
@@ -3058,6 +3102,13 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             Some("Exact aliases rank first · hotkeys work globally".to_owned()),
             None,
             commands_card,
+            p,
+        ),
+        group_with(
+            "System commands",
+            Some("Log out, restart, shut down, sleep & macOS utilities".to_owned()),
+            None,
+            system_card,
             p,
         ),
         group_with(
@@ -5149,17 +5200,27 @@ mod tests {
             h.rt.state.prefs.snippets_expand_trigger,
             SnippetExpandTrigger::AsTyped
         );
+        h.click("seg-snip-primary-0");
+        assert_eq!(
+            h.rt.state.prefs.snippets_primary,
+            ClipboardPrimaryAction::Copy
+        );
         h.click("toggle-snip-restore-clip");
         assert!(!h.rt.state.prefs.snippets_restore_clipboard);
         let saved = h.saved();
         assert_eq!(saved.snippets_expand_trigger, SnippetExpandTrigger::AsTyped);
         assert!(!saved.snippets_restore_clipboard);
+        assert_eq!(saved.snippets_primary, ClipboardPrimaryAction::Copy);
     }
 
     #[test]
     fn commands_toggle_alias_and_search_paths_update_prefs() {
         let mut h = Harness::new("commands");
         h.open_section(SettingsSection::Commands);
+        assert!(h.has_key("commands-builtin-card"));
+        assert!(h.has_key("commands-system-card"));
+        assert!(h.has_key("cmd-list-header"));
+        assert!(h.has_key("cmd-system-list-header"));
         for cmd in crate::BUILTIN_COMMANDS {
             assert!(h.has_key(&format!("cmd-enable-{}", cmd.id)));
             assert!(h.has_key(&format!("cmd-hotkey-{}", cmd.id)));
@@ -5307,6 +5368,8 @@ mod tests {
             vec![
                 SettingsSection::Clipboard,
                 SettingsSection::Snippets,
+                // Its "Clipboard tile" row.
+                SettingsSection::Notch,
                 SettingsSection::Commands
             ]
         );
@@ -5318,8 +5381,12 @@ mod tests {
                 "row-restore-clipboard-after-expanding".to_owned()
             )]
         );
+        assert_eq!(
+            hits[2].rows,
+            vec![("Clipboard tile".to_owned(), "row-clipboard-tile".to_owned())]
+        );
         assert!(
-            hits[2]
+            hits[3]
                 .rows
                 .iter()
                 .any(|(label, key)| label == "Clipboard History"

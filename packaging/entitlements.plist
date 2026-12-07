@@ -4,14 +4,22 @@
 <!--
   Minimal hardened-runtime entitlements for Launch (dev.launch.app).
 
-  Launch intentionally requests zero entitlements:
+  Launch avoids broad entitlements:
   - No App Sandbox (sandboxing blocks CGEventTap and launching arbitrary apps).
   - No JIT / unsigned executable memory / library-validation bypass (pure static
     Rust binary linking only Apple system frameworks).
   - No network.client (Launch makes zero background or runtime network calls).
-  - No camera, microphone, calendar, or Apple Events entitlements.
+  - No camera, microphone, or calendar entitlements.
+  - com.apple.security.automation.apple-events lets hardened-runtime builds send
+    standard Apple Events to loginwindow and Finder for macOS system commands
+    (Log Out, Restart, Shut Down, Sleep, Empty Trash), and to Music and Spotify for
+    the notch's now-playing card (read the current track and artwork; previous,
+    play/pause, next).
   - Accessibility and Input Monitoring permissions are handled by macOS TCC
     prompts directly without special entitlements.
 -->
-<dict/>
+<dict>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
 </plist>

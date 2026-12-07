@@ -90,6 +90,15 @@ impl Palette {
         (self.tiles[i], self.tile_fg[i])
     }
 
+    /// Hover overlay colour for selectable launcher rows, keeping unselected hover lighter than selection.
+    pub fn row_hover(&self, selected: bool) -> Color {
+        if selected {
+            self.hover
+        } else {
+            self.hover.alpha(0.55)
+        }
+    }
+
     /// Background and foreground colour pair tuned for the pure-black Notch panel.
     pub fn notch_tile_pair(&self, idx: usize) -> (Color, Color) {
         let i = idx % self.raw_tiles.len();

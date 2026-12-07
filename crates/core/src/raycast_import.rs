@@ -512,6 +512,14 @@ fn map_raycast_command_id(raw: &str) -> Option<&'static str> {
         "createnote" | "createfloatingnote" => Some("builtin:new-note"),
         "searchnotes" | "searchfloatingnotes" => Some("builtin:search-notes"),
         "settings" | "preferences" | "raycastsettings" => Some("builtin:settings"),
+        "logout" | "logoutuser" => Some("system:log-out"),
+        "restart" | "reboot" => Some("system:restart"),
+        "shutdown" => Some("system:shut-down"),
+        "sleep" => Some("system:sleep"),
+        "startscreensaver" | "screensaver" => Some("system:screen-saver"),
+        "emptytrash" => Some("system:empty-trash"),
+        "quitallapplications" | "quitallapps" => Some("system:quit-all-apps"),
+        "hideallapplications" | "hideallapps" | "showdesktop" => Some("system:hide-all-apps"),
         _ => None,
     }
 }
@@ -1251,5 +1259,27 @@ mod tests {
         assert_eq!(snip_bundle.snippets[0].keyword, "!email");
         assert_eq!(snip_bundle.snippets[1].title, "Echo Clip");
         assert_eq!(snip_bundle.snippets[1].content, "echo {clipboard}");
+    }
+
+    #[test]
+    fn maps_raycast_system_commands() {
+        for (raw, expected) in [
+            ("logOut", "system:log-out"),
+            ("logoutUser", "system:log-out"),
+            ("restart", "system:restart"),
+            ("reboot", "system:restart"),
+            ("shutDown", "system:shut-down"),
+            ("sleep", "system:sleep"),
+            ("startScreenSaver", "system:screen-saver"),
+            ("screensaver", "system:screen-saver"),
+            ("emptyTrash", "system:empty-trash"),
+            ("quitAllApplications", "system:quit-all-apps"),
+            ("quitAllApps", "system:quit-all-apps"),
+            ("hideAllApplications", "system:hide-all-apps"),
+            ("hideAllApps", "system:hide-all-apps"),
+            ("showDesktop", "system:hide-all-apps"),
+        ] {
+            assert_eq!(map_raycast_command_id(raw), Some(expected), "{raw}");
+        }
     }
 }

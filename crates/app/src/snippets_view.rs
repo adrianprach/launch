@@ -292,7 +292,8 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
     .on_input_change(|s: &mut Launcher, _| s.recompute_snippet_filter())
     .on_input_key(crate::handle_snippet_browse_key)
     .on_submit(|s: &mut Launcher, tx| {
-        crate::run_selected_snippet(s, tx, false);
+        let paste = crate::snippet_paste_on_enter(s, false);
+        crate::run_selected_snippet(s, tx, paste);
     });
 
     let new_btn = row()
@@ -454,11 +455,17 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
         .child(el().w(1.0).h_full().fill(p.separator))
         .child(preview_pane);
 
+    let primary_label = if crate::snippet_paste_on_enter(s, false) {
+        "Paste to Active App"
+    } else {
+        "Copy Snippet"
+    };
     let footer = crate::render_action_bar(
         format!("Snippets · {total_count} items"),
-        "Copy Snippet",
+        primary_label,
         |s, tx| {
-            crate::run_selected_snippet(s, tx, false);
+            let paste = crate::snippet_paste_on_enter(s, false);
+            crate::run_selected_snippet(s, tx, paste);
         },
         scale,
         p,
@@ -474,7 +481,9 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
 }
 
 fn render_snippet_row(item: Snippet, row_index: usize, on: bool, scale: f32, p: &Palette) -> El {
-    let item_id = item.id.clone();
+    let press_id = item.id.clone();
+    let double_id = item.id.clone();
+    let secondary_id = item.id.clone();
     let row_h = (SNIP_ROW_HEIGHT * scale).round();
     let tile_size = (22.0 * scale).round();
 
@@ -507,17 +516,20 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, scale: f32, p: 
         .gap(10.0)
         .center_y()
         .fill(if on { p.hover } else { Color::TRANSPARENT })
-        .hover(p.hover)
-        .on_press_tx(move |s: &mut Launcher, tx| {
-            let target_pos = {
-                let store = s.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
-                s.snippet_filtered
-                    .iter()
-                    .position(|&idx| store.items()[idx].id == item_id)
-            };
-            if let Some(pos) = target_pos {
-                s.snippet_picked = pos;
-                crate::run_selected_snippet(s, tx, false);
+        .hover(p.row_hover(on))
+        .preserve_focus_on_press(true)
+        .on_press_tx(move |s: &mut Launcher, _| {
+            s.select_snippet_by_id(&press_id);
+        })
+        .on_double_press_tx(move |s: &mut Launcher, tx| {
+            if s.select_snippet_by_id(&double_id) {
+                let paste = crate::snippet_paste_on_enter(s, false);
+                crate::run_selected_snippet(s, tx, paste);
+            }
+        })
+        .on_secondary_press(move |s: &mut Launcher, press, tx| {
+            if s.select_snippet_by_id(&secondary_id) {
+                s.open_action_panel_at(Some([press.x, press.y]), tx);
             }
         })
         .child(tile)
@@ -694,6 +706,9 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, scale: f32, p: &Pal
         ));
 
     container
+        .on_secondary_press(|s: &mut Launcher, press, tx| {
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
         .child(body_col)
         .child(el().h(1.0).w_full().fill(p.separator))
         .child(info_block)
@@ -1259,9 +1274,10 @@ pub(crate) fn handle_snippet_arg_key(
         return true;
     }
     if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        let alternate_paste = crate::snippet_paste_on_enter(s, true);
         if let SnippetSubview::PromptArgs(prompt) = &mut s.snippet_subview {
             if ev.mods.shift {
-                prompt.paste = true;
+                prompt.paste = alternate_paste;
             }
             if idx.is_none() || ev.mods.shift {
                 s.confirm_snippet_arg_prompt(tx);

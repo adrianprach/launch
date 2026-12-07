@@ -1,6 +1,6 @@
 use crate::theme::{MONO_FAMILY, Palette};
 use launch_core::{AnswerCard, CalendarPreview, WeekStart};
-use rune::{El, TextStyle, col, el, row, spacer, text};
+use rune::{El, PointerPress, TextStyle, col, el, row, spacer, text};
 
 const WEEKDAY_HEADERS_MON: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 const WEEKDAY_HEADERS_SUN: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
@@ -11,11 +11,30 @@ pub fn render_answer_card<S: 'static>(
     scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_double_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_secondary_press: impl Fn(&mut S, PointerPress, &mut rune::Tx) + 'static,
 ) -> El {
     if let Some(cal) = &card.calendar {
-        render_calendar_card(card, cal, selected, scale, p, on_press)
+        render_calendar_card(
+            card,
+            cal,
+            selected,
+            scale,
+            p,
+            on_press,
+            on_double_press,
+            on_secondary_press,
+        )
     } else {
-        render_compact_card(card, selected, scale, p, on_press)
+        render_compact_card(
+            card,
+            selected,
+            scale,
+            p,
+            on_press,
+            on_double_press,
+            on_secondary_press,
+        )
     }
 }
 
@@ -49,6 +68,8 @@ fn render_compact_card<S: 'static>(
     scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_double_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_secondary_press: impl Fn(&mut S, PointerPress, &mut rune::Tx) + 'static,
 ) -> El {
     let bg = if selected { p.hover } else { p.surface };
 
@@ -92,8 +113,11 @@ fn render_compact_card<S: 'static>(
         .radius(10.0)
         .fill(bg)
         .border(1.0, p.border)
-        .hover(p.hover)
+        .hover(p.row_hover(selected))
+        .preserve_focus_on_press(true)
         .on_press_tx(on_press)
+        .on_double_press_tx(on_double_press)
+        .on_secondary_press(on_secondary_press)
         .child(
             col()
                 .grow(1.0)
@@ -134,6 +158,7 @@ fn render_compact_card<S: 'static>(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_calendar_card<S: 'static>(
     card: &AnswerCard,
     cal: &CalendarPreview,
@@ -141,6 +166,8 @@ fn render_calendar_card<S: 'static>(
     scale: f32,
     p: &Palette,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_double_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_secondary_press: impl Fn(&mut S, PointerPress, &mut rune::Tx) + 'static,
 ) -> El {
     let bg = if selected { p.hover } else { p.surface };
     let category = format_category_label(card.badge);
@@ -201,8 +228,11 @@ fn render_calendar_card<S: 'static>(
         .radius(10.0)
         .fill(bg)
         .border(1.0, p.border)
-        .hover(p.hover)
+        .hover(p.row_hover(selected))
+        .preserve_focus_on_press(true)
         .on_press_tx(on_press)
+        .on_double_press_tx(on_double_press)
+        .on_secondary_press(on_secondary_press)
         .child(left)
         .child(grid)
 }

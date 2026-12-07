@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use launch_core::{NotchDisplays, NotchPosition, NotchSettings, NotchWithoutNotch};
@@ -13,7 +14,8 @@ use rune::{
 };
 
 use crate::notch::{
-    Anchor, CafSnapshot, CommandSink, NotchState, SlotPlacement, Toast, ToastKind, notch_view,
+    Anchor, CafSnapshot, CommandSink, NotchCommand, NotchState, SlotPlacement, Toast, ToastKind,
+    notch_view,
 };
 
 /// Overlays made at startup. Rune can't add overlays later, so displays plugged in afterwards
@@ -131,6 +133,25 @@ struct Inner {
     slots: Mutex<Vec<OverlayHandle<NotchState>>>,
     settings: Mutex<NotchSettings>,
     shortcut: Mutex<Option<rune::ShortcutId>>,
+    player: PlayerLink,
+}
+
+/// Longer side of the artwork handed to the notch, in pixels (48 pt at 2×, with headroom).
+const ARTWORK_PX: u32 = 160;
+
+/// Now-playing bookkeeping shared by the lookup thread and the observers.
+#[derive(Default)]
+struct PlayerLink {
+    /// A lookup thread is running.
+    busy: AtomicBool,
+    /// Another lookup was asked for while one ran.
+    again: AtomicBool,
+    /// The player that last posted a change: preferred when none is playing.
+    recent: Mutex<Option<crate::now_playing::Player>>,
+    /// The track the artwork is for (player, id, title).
+    art_key: Mutex<Option<(crate::now_playing::Player, String, String)>>,
+    /// The artwork, shared with every slot.
+    artwork: rune::Pixels,
 }
 
 /// Cloneable, thread-safe handle the launcher, Settings and Caffeinate use to drive the notch.
@@ -153,6 +174,7 @@ impl NotchLink {
                 slots: Mutex::new(Vec::new()),
                 settings: Mutex::new(settings),
                 shortcut: Mutex::new(None),
+                player: PlayerLink::default(),
             }),
         }
     }
@@ -171,6 +193,137 @@ impl NotchLink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Reads the output volume and pushes it to every slot.
+    fn refresh_volume(&self) {
+        let volume = launch_macos_ffi::output_volume();
+        self.broadcast(move |s, _| {
+            s.set_volume_state(volume.map(|v| v.level), volume.is_some_and(|v| v.muted));
+        });
+    }
+
+    /// A brightness reply from BetterDisplay, for whichever slot shows that display.
+    fn apply_brightness_reply(&self, object: &str) {
+        if let Some((display_id, level)) = crate::betterdisplay::parse_get_reply(object) {
+            self.broadcast(move |s, _| s.set_brightness_reply(display_id, level));
+        }
+    }
+
+    /// Sound and brightness commands are handled here (they need neither the launcher nor its
+    /// state); everything else goes to `rest`.
+    fn media_sink(&self, rest: CommandSink) -> CommandSink {
+        let link = self.clone();
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Arc::new(move |cmd| match cmd {
+            NotchCommand::RefreshMedia { display_id } => {
+                link.refresh_volume();
+                let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                launch_macos_ffi::post_distributed_notification(
+                    crate::betterdisplay::REQUEST,
+                    &crate::betterdisplay::get_request(display_id, n),
+                );
+            }
+            NotchCommand::SetVolume(level) => {
+                launch_macos_ffi::set_output_volume(level);
+            }
+            NotchCommand::SetMuted(muted) => {
+                launch_macos_ffi::set_output_muted(muted);
+            }
+            NotchCommand::SetBrightness { display_id, level } => {
+                launch_macos_ffi::post_distributed_notification(
+                    crate::betterdisplay::REQUEST,
+                    &crate::betterdisplay::set_request(display_id, level),
+                );
+            }
+            NotchCommand::RefreshNowPlaying => link.refresh_now_playing(),
+            NotchCommand::Player(player, control) => {
+                // Apple Events wait for the player (and the first time for the Automation
+                // prompt), so they never run on the UI thread.
+                let _ = std::thread::Builder::new()
+                    .name("launch-now-playing".to_owned())
+                    .spawn(move || crate::now_playing::control(player, control));
+            }
+            other => rest(other),
+        })
+    }
+
+    /// Asks Music and Spotify what they're playing on a background thread, then pushes the
+    /// answer (and, for a new Music track, its artwork) to every slot. One lookup at a time:
+    /// a request while one runs makes it run once more when done.
+    fn refresh_now_playing(&self) {
+        let player = &self.inner.player;
+        if player.busy.swap(true, Ordering::AcqRel) {
+            player.again.store(true, Ordering::Release);
+            return;
+        }
+        let link = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("launch-now-playing".to_owned())
+            .spawn(move || {
+                let player = &link.inner.player;
+                loop {
+                    player.again.store(false, Ordering::Release);
+                    link.look_up_now_playing();
+                    if player.again.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    player.busy.store(false, Ordering::Release);
+                    // A request that came in after the check above but before `busy` cleared
+                    // saw a busy thread and only set `again`: take it on unless a new thread has.
+                    if !player.again.load(Ordering::Acquire)
+                        || player.busy.swap(true, Ordering::AcqRel)
+                    {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            player.busy.store(false, Ordering::Release);
+        }
+    }
+
+    fn look_up_now_playing(&self) {
+        use crate::now_playing::{Lookup, artwork, lookup};
+        let player = &self.inner.player;
+        let recent = *player.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let found = lookup(recent);
+        let art_key = match &found {
+            Lookup::Track(t) => Some((t.player, t.id.clone(), t.title.clone())),
+            _ => None,
+        };
+        let mut last = player.art_key.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != art_key {
+            let has = match &art_key {
+                Some((p, _, _)) => match artwork(*p, ARTWORK_PX) {
+                    Some((w, h, rgba)) => {
+                        player.artwork.set(w, h, rgba);
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
+            };
+            *last = art_key;
+            self.broadcast(move |s, _| s.set_has_artwork(has));
+        }
+        drop(last);
+        let found = Arc::new(found);
+        self.broadcast(move |s, tx| {
+            let clock = tx.clock();
+            s.set_now_playing((*found).clone(), clock, tx);
+        });
+    }
+
+    /// A player posted its change notification.
+    fn on_player_changed(&self, player: crate::now_playing::Player) {
+        *self
+            .inner
+            .player
+            .recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(player);
+        self.broadcast(|s, _| s.on_player_changed());
     }
 
     fn broadcast(&self, f: impl Fn(&mut NotchState, &mut Tx) + Send + Sync + 'static) {
@@ -351,6 +504,7 @@ pub fn install<S: 'static>(
     commands: CommandSink,
 ) {
     let palette = crate::theme::bundled_palette(prefs.theme.as_str(), prefs.accent_slot);
+    let commands = link.media_sink(commands);
     let mut handles = Vec::with_capacity(SLOTS);
     for slot in 0..SLOTS {
         let cell: Rc<RefCell<Option<OverlayHandle<NotchState>>>> = Rc::new(RefCell::new(None));
@@ -395,6 +549,7 @@ pub fn install<S: 'static>(
             cache: RefCell::new(crate::theme::ThemeCache::default()),
         });
         state.commands = Some(Arc::clone(&commands));
+        state.artwork = link.inner.player.artwork.clone();
         let handle = app.overlay(spec, state);
         *cell.borrow_mut() = Some(handle.clone());
         let me = handle.clone();
@@ -413,6 +568,22 @@ pub fn install<S: 'static>(
         o.extend(launch_macos_ffi::on_active_space_change(move || {
             on_space.refresh_displays();
         }));
+        for player in crate::now_playing::PLAYERS {
+            let on_change = link.clone();
+            o.extend(launch_macos_ffi::on_distributed_notification(
+                player.changed_notification(),
+                move |_| on_change.on_player_changed(player),
+            ));
+        }
+        let on_reply = link.clone();
+        o.extend(launch_macos_ffi::on_distributed_notification(
+            crate::betterdisplay::RESPONSE,
+            move |object| {
+                if let Some(object) = object {
+                    on_reply.apply_brightness_reply(&object);
+                }
+            },
+        ));
     });
     link.refresh_displays();
 }

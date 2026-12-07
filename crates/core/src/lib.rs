@@ -4,8 +4,8 @@ pub mod release;
 pub mod theme_file;
 
 pub use notch::{
-    DEFAULT_NOTCH_SHORTCUT, NotchAlignment, NotchDisplays, NotchOpenOn, NotchPosition,
-    NotchSettings, NotchWithoutNotch,
+    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchDisplays, NotchItem,
+    NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget, NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
 
@@ -185,6 +185,46 @@ impl IconTheme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SystemCommand {
+    LogOut,
+    Restart,
+    ShutDown,
+    Sleep,
+    ScreenSaver,
+    EmptyTrash,
+    QuitAllApps,
+    HideAllApps,
+}
+
+impl SystemCommand {
+    pub const fn supports_immediate(self) -> bool {
+        matches!(self, Self::LogOut | Self::Restart | Self::ShutDown)
+    }
+
+    pub const fn primary_label(self) -> &'static str {
+        match self {
+            Self::LogOut => "Log Out…",
+            Self::Restart => "Restart…",
+            Self::ShutDown => "Shut Down…",
+            Self::Sleep => "Sleep",
+            Self::ScreenSaver => "Start Screen Saver",
+            Self::EmptyTrash => "Empty Trash",
+            Self::QuitAllApps => "Quit All Apps",
+            Self::HideAllApps => "Hide All Apps",
+        }
+    }
+
+    pub const fn immediate_label(self) -> Option<&'static str> {
+        match self {
+            Self::LogOut => Some("Log Out Immediately"),
+            Self::Restart => Some("Restart Immediately"),
+            Self::ShutDown => Some("Shut Down Immediately"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenPath(PathBuf),
@@ -217,6 +257,11 @@ pub enum Action {
     /// Keep the Mac awake until this Unix time (seconds).
     CaffeinateUntil(i64),
     Decaffeinate,
+    /// Show the running apps to quit or force quit.
+    KillProcess,
+    /// Show running apps with live CPU and memory use.
+    SystemMonitor,
+    SystemCommand(SystemCommand),
 }
 
 static CLIPBOARD_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
@@ -713,6 +758,8 @@ pub struct UserPrefs {
     // Snippets
     pub snippets_expand_trigger: SnippetExpandTrigger,
     pub snippets_restore_clipboard: bool,
+    /// What ↵ does on a snippet (⇧↵ does the other).
+    pub snippets_primary: ClipboardPrimaryAction,
     // Commands
     pub commands: BTreeMap<String, CommandPref>,
     pub app_search_paths: Vec<PathBuf>,
@@ -765,6 +812,7 @@ impl Default for UserPrefs {
             clipboard_blacklist: default_clipboard_blacklist(),
             snippets_expand_trigger: SnippetExpandTrigger::AfterDelimiter,
             snippets_restore_clipboard: true,
+            snippets_primary: ClipboardPrimaryAction::Paste,
             commands: BTreeMap::new(),
             app_search_paths: default_app_search_paths(),
             search_sensitivity: SearchSensitivity::Medium,
@@ -903,7 +951,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .and_then(NavStyle::from_id)
         .unwrap_or(defaults.nav_style);
 
+    // Schema 1 files always wrote `clipboard_primary`, so the old "copy" default stuck after
+    // the default became "paste"; those files start over from the current default.
+    let schema_version = json_u64(obj, "schema_version").unwrap_or(0);
     let clipboard_primary = json_str(obj, "clipboard_primary")
+        .filter(|_| schema_version >= SETTINGS_SCHEMA_VERSION)
         .and_then(ClipboardPrimaryAction::from_id)
         .unwrap_or(defaults.clipboard_primary);
     let clipboard_bump_on_use =
@@ -918,6 +970,9 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .unwrap_or(defaults.snippets_expand_trigger);
     let snippets_restore_clipboard =
         json_bool(obj, "snippets_restore_clipboard").unwrap_or(defaults.snippets_restore_clipboard);
+    let snippets_primary = json_str(obj, "snippets_primary")
+        .and_then(ClipboardPrimaryAction::from_id)
+        .unwrap_or(defaults.snippets_primary);
 
     let commands = json_commands_map(obj, "commands").unwrap_or(defaults.commands);
     let app_search_paths = json_string_vec(obj, "app_search_paths")
@@ -952,7 +1007,16 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     // Missing or partly invalid objects fall back field by field (`#[serde(default)]`).
     let notch = obj
         .get("notch")
-        .and_then(|v| serde_json::from_value::<NotchSettings>(v.clone()).ok())
+        .and_then(|v| {
+            let mut notch = serde_json::from_value::<NotchSettings>(v.clone()).ok()?;
+            // Before widgets could be chosen, `show_media: false` hid the sound row.
+            if v.get("widgets").is_none()
+                && v.get("show_media").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                notch.set_widget_shown(notch::NotchWidget::Sound, false);
+            }
+            Some(notch)
+        })
         .unwrap_or(defaults.notch);
 
     UserPrefs {
@@ -982,6 +1046,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         clipboard_blacklist,
         snippets_expand_trigger,
         snippets_restore_clipboard,
+        snippets_primary,
         commands,
         app_search_paths,
         search_sensitivity,
@@ -996,9 +1061,12 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     }
 }
 
+/// Version written to `settings.json`. 2: `clipboard_primary` from older files is dropped.
+const SETTINGS_SCHEMA_VERSION: u64 = 2;
+
 #[derive(Serialize)]
 struct SettingsFile<'a> {
-    schema_version: u32,
+    schema_version: u64,
     theme: &'a str,
     theme_source: &'a str,
     match_system_appearance: bool,
@@ -1025,6 +1093,7 @@ struct SettingsFile<'a> {
     clipboard_blacklist: &'a [String],
     snippets_expand_trigger: SnippetExpandTrigger,
     snippets_restore_clipboard: bool,
+    snippets_primary: ClipboardPrimaryAction,
     commands: &'a BTreeMap<String, CommandPref>,
     app_search_paths: Vec<String>,
     search_sensitivity: SearchSensitivity,
@@ -1046,7 +1115,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
     let path = dir.join("settings.json");
     let tmp = dir.join("settings.json.tmp");
     let payload = SettingsFile {
-        schema_version: 1,
+        schema_version: SETTINGS_SCHEMA_VERSION,
         theme: prefs.theme.as_str(),
         theme_source: prefs.theme_source.id(),
         match_system_appearance: prefs.match_system_appearance,
@@ -1073,6 +1142,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         clipboard_blacklist: &prefs.clipboard_blacklist,
         snippets_expand_trigger: prefs.snippets_expand_trigger,
         snippets_restore_clipboard: prefs.snippets_restore_clipboard,
+        snippets_primary: prefs.snippets_primary,
         commands: &prefs.commands,
         app_search_paths: prefs
             .app_search_paths
@@ -1320,12 +1390,13 @@ mod prefs_tests {
             window_position: WindowPosition::Top,
             pop_to_root_secs: 300,
             nav_style: NavStyle::Vim,
-            clipboard_primary: ClipboardPrimaryAction::Paste,
+            clipboard_primary: ClipboardPrimaryAction::Copy,
             clipboard_bump_on_use: false,
             clipboard_skip_concealed: false,
             clipboard_blacklist: vec!["com.1password.1password".to_owned()],
             snippets_expand_trigger: SnippetExpandTrigger::AsTyped,
             snippets_restore_clipboard: false,
+            snippets_primary: ClipboardPrimaryAction::Copy,
             commands,
             app_search_paths: vec![PathBuf::from("/Applications"), PathBuf::from("/opt/apps")],
             search_sensitivity: SearchSensitivity::High,
@@ -1354,6 +1425,29 @@ mod prefs_tests {
         assert_eq!(loaded.command_pref("unknown.cmd"), CommandPref::default());
         assert_eq!(loaded.text_scale.factor(), 1.15);
         assert_eq!(TextScale::Default.factor(), 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_1_copy_primary_migrates_to_paste_but_schema_2_keeps_it() {
+        let dir = temp_dir("primary-migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        std::fs::write(&path, r#"{"schema_version":1,"clipboard_primary":"copy"}"#).unwrap();
+        let loaded = load_prefs(&dir);
+        assert_eq!(loaded.clipboard_primary, ClipboardPrimaryAction::Paste);
+        assert_eq!(loaded.snippets_primary, ClipboardPrimaryAction::Paste);
+
+        std::fs::write(
+            &path,
+            r#"{"schema_version":2,"clipboard_primary":"copy","snippets_primary":"copy"}"#,
+        )
+        .unwrap();
+        let loaded = load_prefs(&dir);
+        assert_eq!(loaded.clipboard_primary, ClipboardPrimaryAction::Copy);
+        assert_eq!(loaded.snippets_primary, ClipboardPrimaryAction::Copy);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1611,6 +1705,22 @@ mod prefs_tests {
             assert_eq!(load_prefs(&dir), loaded);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prefs_keeps_a_hidden_legacy_sound_row_hidden() {
+        let dir = temp_dir("legacy-show-media");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"schema_version":1,"notch":{"enabled":false,"show_media":false}}"#,
+        )
+        .unwrap();
+        let loaded = load_prefs(&dir);
+        assert!(!loaded.notch.enabled);
+        assert!(!loaded.notch.shows(notch::NotchWidget::Sound));
+        assert!(loaded.notch.shows(notch::NotchWidget::NowPlaying));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

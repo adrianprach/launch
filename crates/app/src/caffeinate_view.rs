@@ -557,10 +557,18 @@ pub(crate) fn render_caffeinate_view(s: &Launcher, p: &Palette) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover(p.hover)
-                .on_press_tx(move |s: &mut Launcher, tx| {
+                .hover(p.row_hover(selected))
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |s: &mut Launcher, _| {
+                    s.caff.picked = i;
+                })
+                .on_double_press_tx(move |s: &mut Launcher, tx| {
                     s.caff.picked = i;
                     s.execute_picked_caffeinate_option(tx);
+                })
+                .on_secondary_press(move |s: &mut Launcher, press, tx| {
+                    s.caff.picked = i;
+                    s.open_action_panel_at(Some([press.x, press.y]), tx);
                 })
                 .child(render_tile_glyph(
                     Glyph::Cup,
