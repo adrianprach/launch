@@ -18,7 +18,7 @@ use launch_core::{NotchTile, NotchWidget};
 
 use crate::icons::{Glyph, render_glyph, render_tile_glyph};
 use crate::now_playing::{Control, Lookup, Player, Track};
-use crate::theme::{MONO_FAMILY, Palette};
+use crate::theme::{MONO_FAMILY, NotchColors, Palette};
 
 // --- Geometry (points) ------------------------------------------------------------------------
 
@@ -47,9 +47,22 @@ const LAST_H: f32 = 36.0;
 /// The sound and brightness row (two sliders side by side; stacked in a side drawer).
 const MEDIA_H: f32 = 30.0;
 const SECTION_GAP: f32 = 12.0;
-/// Height of the panel's content below its top padding with the default widgets but no sound row.
+/// Upcoming events shown in the Schedule widget.
+pub(crate) const SCHEDULE_MAX_EVENTS: usize = 3;
+const SCHEDULE_MAX: usize = SCHEDULE_MAX_EVENTS;
+const SCHEDULE_HEADER_H: f32 = 20.0;
+const SCHEDULE_ROW_H: f32 = 26.0;
+const SCHEDULE_PAD: f32 = 10.0;
+const SCHEDULE_INNER_GAP: f32 = 4.0;
+/// Height of the panel's content below its top padding with the default widgets but no sound row
+/// (Schedule shows its compact empty/status height).
 #[cfg(test)]
-const PANEL_CONTENT_H: f32 = CARD_H + CHIPS_H + TILES_H + LAST_H + 3.0 * SECTION_GAP;
+const PANEL_CONTENT_H: f32 = CARD_H
+    + CHIPS_H
+    + (SCHEDULE_PAD + SCHEDULE_HEADER_H + 6.0 + SCHEDULE_ROW_H + SCHEDULE_PAD)
+    + TILES_H
+    + LAST_H
+    + 4.0 * SECTION_GAP;
 /// The now-playing card: artwork, title and artist, and the transport buttons.
 const NOW_H: f32 = 64.0;
 /// Artwork size in points.
@@ -98,7 +111,9 @@ pub const DURATION_CHIPS: [(&str, Option<u32>); 6] = [
 
 // --- Settings ---------------------------------------------------------------------------------
 
-pub use launch_core::{NotchAlignment, NotchOpenOn, NotchPosition, NotchSettings};
+pub use launch_core::{
+    NotchAlignment, NotchColorVariant, NotchOpenOn, NotchPosition, NotchSettings,
+};
 
 // --- Inputs from the rest of the app ----------------------------------------------------------
 
@@ -230,6 +245,14 @@ pub enum NotchCommand {
     /// Ask Music and Spotify what they're playing (the panel opened, or a player changed).
     RefreshNowPlaying,
     Player(Player, Control),
+    /// Ask EventKit for the next few Calendar events (the panel opened).
+    RefreshSchedule,
+    /// Open the launcher on My Schedule.
+    OpenMySchedule,
+    /// Open Calendar.app on the event at this index in the last Schedule snapshot.
+    OpenScheduleEvent(u8),
+    /// Prompt for Calendar access when the Schedule widget still needs it.
+    RequestCalendarAccess,
 }
 
 /// This display's brightness as far as the panel knows (it comes from BetterDisplay).
@@ -374,17 +397,152 @@ pub const FOCUS_BRIGHTNESS: usize = FOCUS_VOLUME + 1;
 pub const FOCUS_PREV: usize = FOCUS_BRIGHTNESS + 1;
 pub const FOCUS_PLAY: usize = FOCUS_PREV + 1;
 pub const FOCUS_NEXT: usize = FOCUS_PLAY + 1;
+pub const FOCUS_SCHEDULE: usize = FOCUS_NEXT + 1;
+pub const FOCUS_SCHED0: usize = FOCUS_SCHEDULE + 1;
+
+/// Calendar access as far as the Schedule widget knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScheduleAccess {
+    #[default]
+    Unknown,
+    NeedPrompt,
+    Denied,
+    Ready,
+}
+
+/// One upcoming event shown in the Schedule widget.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduleEvent {
+    pub title: String,
+    /// Compact when-label, e.g. "10:00" or "Tomorrow · 3:00 PM".
+    pub when: String,
+    pub color: [f32; 4],
+    pub id: String,
+}
+
+/// What the Schedule widget shows (filled by `notch_host` from EventKit).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScheduleSnap {
+    pub access: ScheduleAccess,
+    pub events: Vec<ScheduleEvent>,
+}
+
+impl ScheduleSnap {
+    /// Builds a snapshot from EventKit events, keeping the next [`SCHEDULE_MAX`].
+    pub fn from_events(
+        access: ScheduleAccess,
+        events: impl IntoIterator<Item = launch_macos_ffi::CalendarEvent>,
+        now_unix: i64,
+        time_24h: bool,
+    ) -> Self {
+        let mut events: Vec<_> = events.into_iter().collect();
+        events.retain(|e| e.end_unix > now_unix || e.all_day);
+        events.sort_by_key(|e| (e.start_unix, e.title.clone()));
+        events.truncate(SCHEDULE_MAX);
+        let events = events
+            .into_iter()
+            .map(|e| ScheduleEvent {
+                when: format_schedule_when(&e, now_unix, time_24h),
+                title: e.title,
+                color: e.color_rgba,
+                id: e.id,
+            })
+            .collect();
+        Self { access, events }
+    }
+}
+
+fn format_schedule_when(
+    ev: &launch_macos_ffi::CalendarEvent,
+    now_unix: i64,
+    time_24h: bool,
+) -> String {
+    if ev.all_day {
+        return match day_offset(ev.start_unix, now_unix) {
+            0 => "All day".to_owned(),
+            1 => "Tomorrow · All day".to_owned(),
+            _ => format!("{} · All day", weekday_label(ev.start_unix)),
+        };
+    }
+    let clock = format_schedule_clock(ev.start_unix, time_24h);
+    match day_offset(ev.start_unix, now_unix) {
+        0 => clock,
+        1 => format!("Tomorrow · {clock}"),
+        _ => format!("{} · {clock}", weekday_label(ev.start_unix)),
+    }
+}
+
+fn format_schedule_clock(unix: i64, time_24h: bool) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(unix) else {
+        return String::new();
+    };
+    let z = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    if time_24h {
+        z.strftime("%H:%M").to_string()
+    } else {
+        z.strftime("%-I:%M %p").to_string()
+    }
+}
+
+fn day_start_unix(unix: i64) -> i64 {
+    let Ok(ts) = jiff::Timestamp::from_second(unix) else {
+        return unix;
+    };
+    let z = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    z.start_of_day()
+        .map(|d| d.timestamp().as_second())
+        .unwrap_or(unix)
+}
+
+fn day_offset(event_unix: i64, now_unix: i64) -> i64 {
+    (day_start_unix(event_unix) - day_start_unix(now_unix)) / 86_400
+}
+
+fn weekday_label(unix: i64) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(unix) else {
+        return String::new();
+    };
+    ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%a")
+        .to_string()
+}
+
+fn schedule_height(snap: &ScheduleSnap) -> f32 {
+    let n = match snap.access {
+        ScheduleAccess::Ready if !snap.events.is_empty() => snap.events.len().min(SCHEDULE_MAX),
+        _ => 1,
+    };
+    SCHEDULE_PAD
+        + SCHEDULE_HEADER_H
+        + 6.0
+        + n as f32 * SCHEDULE_ROW_H
+        + (n.saturating_sub(1) as f32) * SCHEDULE_INNER_GAP
+        + SCHEDULE_PAD
+}
 
 /// The panel's focusable controls as rows, top to bottom, for the shown widgets and tiles.
 /// Wide panels put the chips and "Display on" on one row and both sliders on one row; a side
 /// drawer stacks them and lays the tiles out two per row.
-fn focus_rows_for(settings: &NotchSettings, vertical: bool, track: bool) -> Vec<Vec<usize>> {
+fn focus_rows_for(
+    settings: &NotchSettings,
+    vertical: bool,
+    track: bool,
+    schedule: &ScheduleSnap,
+) -> Vec<Vec<usize>> {
     let mut rows = Vec::new();
     for widget in settings.panel_widgets() {
         match widget {
             NotchWidget::NowPlaying => {
                 if track {
                     rows.push(vec![FOCUS_PREV, FOCUS_PLAY, FOCUS_NEXT]);
+                }
+            }
+            NotchWidget::Schedule => {
+                rows.push(vec![FOCUS_SCHEDULE]);
+                if schedule.access == ScheduleAccess::Ready {
+                    for i in 0..schedule.events.len().min(SCHEDULE_MAX) {
+                        rows.push(vec![FOCUS_SCHED0 + i]);
+                    }
                 }
             }
             NotchWidget::Caffeinate => {
@@ -441,7 +599,12 @@ pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
 fn move_focus_for(idx: usize, dx: i32, dy: i32, vertical: bool, media: bool) -> usize {
     let mut settings = NotchSettings::default();
     settings.set_widget_shown(NotchWidget::Sound, media);
-    move_focus_in(&focus_rows_for(&settings, vertical, false), idx, dx, dy)
+    move_focus_in(
+        &focus_rows_for(&settings, vertical, false, &ScheduleSnap::default()),
+        idx,
+        dx,
+        dy,
+    )
 }
 
 /// One slider step from `value` in direction `dir`, snapped to the step grid.
@@ -552,6 +715,8 @@ pub struct NotchState {
     /// The current track's artwork, shared by every slot and filled by `notch_host`.
     pub artwork: rune::Pixels,
     has_artwork: bool,
+    /// Upcoming Calendar events for the Schedule widget.
+    pub schedule: ScheduleSnap,
 }
 
 impl NotchState {
@@ -599,6 +764,7 @@ impl NotchState {
             now_playing_at: 0.0,
             artwork: rune::Pixels::new(),
             has_artwork: false,
+            schedule: ScheduleSnap::default(),
         }
     }
 
@@ -653,6 +819,7 @@ impl NotchState {
                     Some(CARD_H + SIDE_CHIPS_H + SIDE_DISPLAY_H + 2.0 * SIDE_GAP)
                 }
                 NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
+                NotchWidget::Schedule => Some(schedule_height(&self.schedule)),
                 NotchWidget::Sound => Some(2.0 * MEDIA_H + SIDE_GAP),
                 NotchWidget::QuickLaunch if tiles == 0 => None,
                 NotchWidget::QuickLaunch => {
@@ -698,6 +865,7 @@ impl NotchState {
             .filter_map(|w| match w {
                 NotchWidget::Caffeinate => Some(CARD_H + SECTION_GAP + CHIPS_H),
                 NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
+                NotchWidget::Schedule => Some(schedule_height(&self.schedule)),
                 NotchWidget::Sound => Some(MEDIA_H),
                 NotchWidget::QuickLaunch if tiles == 0 => None,
                 NotchWidget::QuickLaunch => Some(TILES_H),
@@ -712,7 +880,17 @@ impl NotchState {
             &self.settings,
             self.is_vertical_edge(),
             matches!(self.now_playing, Lookup::Track(_)),
+            &self.schedule,
         )
+    }
+
+    /// Upcoming events from `notch_host`. Resizes the panel when the list grows or shrinks.
+    pub fn set_schedule(&mut self, snap: ScheduleSnap, tx: &mut Tx) {
+        let resize = schedule_height(&self.schedule) != schedule_height(&snap);
+        self.schedule = snap;
+        if resize && self.expanded.is_some() {
+            self.sync(tx);
+        }
     }
 
     /// Whether the now-playing card takes room: a track, or a permission note to show.
@@ -805,6 +983,9 @@ impl NotchState {
     fn on_opened(&mut self, clock: f64, tx: &mut Tx) {
         if self.settings.shows(NotchWidget::NowPlaying) {
             self.send(NotchCommand::RefreshNowPlaying);
+        }
+        if self.settings.shows(NotchWidget::Schedule) {
+            self.send(NotchCommand::RefreshSchedule);
         }
         if !self.settings.shows(NotchWidget::Sound) {
             return;
@@ -1371,7 +1552,13 @@ impl NotchState {
     }
 
     fn run(&mut self, cmd: NotchCommand, tx: &mut Tx) {
-        let closes = matches!(cmd, NotchCommand::Open(_) | NotchCommand::PasteLastCopied);
+        let closes = matches!(
+            cmd,
+            NotchCommand::Open(_)
+                | NotchCommand::PasteLastCopied
+                | NotchCommand::OpenMySchedule
+                | NotchCommand::OpenScheduleEvent(_)
+        );
         if closes {
             self.collapse(tx);
         }
@@ -1407,6 +1594,13 @@ impl NotchState {
                     _ => Control::PlayPause,
                 });
                 return;
+            }
+            FOCUS_SCHEDULE => match self.schedule.access {
+                ScheduleAccess::NeedPrompt => NotchCommand::RequestCalendarAccess,
+                _ => NotchCommand::OpenMySchedule,
+            },
+            i if (FOCUS_SCHED0..FOCUS_SCHED0 + SCHEDULE_MAX).contains(&i) => {
+                NotchCommand::OpenScheduleEvent((i - FOCUS_SCHED0) as u8)
             }
             _ => NotchCommand::PasteLastCopied,
         };
@@ -1514,15 +1708,6 @@ fn with_alpha(c: Color, a: f32) -> Color {
     Color { a: c.a * a, ..c }
 }
 
-fn white(a: f32) -> Color {
-    Color {
-        r: 1.0,
-        g: 1.0,
-        b: 1.0,
-        a,
-    }
-}
-
 fn label(s: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
     text(s.into())
         .font(TextStyle::new(size, weight).features("'tnum' 1"))
@@ -1562,8 +1747,7 @@ fn progress_ring(fraction: f32, size: f32, color: Color) -> El {
 }
 
 /// The two wings beside the notch, the pill's single row, or a side-edge indicator.
-fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
-    let p = &s.palette.get();
+fn collapsed_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
     let (notch_w, h) = match s.placement.map(|p| p.anchor) {
         Some(Anchor::Notch { width, height, .. }) => (width, height),
         _ => (0.0, b.h),
@@ -1574,11 +1758,15 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
             if !s.is_edge() {
                 return el();
             }
-            let grabber_alpha = if s.hovering { 0.65 } else { 0.30 };
-            let grabber = if vertical {
-                el().w(3.0).h(32.0).radius(1.5).fill(white(grabber_alpha))
+            let grabber_color = if s.hovering {
+                nc.grabber_hover
             } else {
-                el().w(36.0).h(3.0).radius(1.5).fill(white(grabber_alpha))
+                nc.grabber
+            };
+            let grabber = if vertical {
+                el().w(3.0).h(32.0).radius(1.5).fill(grabber_color)
+            } else {
+                el().w(36.0).h(3.0).radius(1.5).fill(grabber_color)
             };
             return el().w(b.w).h(b.h).center().child(grabber);
         }
@@ -1587,14 +1775,18 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
             fraction,
             ending,
         } => {
-            let cup = render_glyph(Glyph::Cup, if vertical { 15.0 } else { 16.0 }, p.warning);
+            let cup = render_glyph(
+                Glyph::Cup,
+                if vertical { 15.0 } else { 16.0 },
+                nc.caffeinate,
+            );
             if vertical {
                 let mut stack = col().gap(6.0).center().child(cup);
                 stack = match remaining {
-                    None => stack.child(label("∞", 15.0, 500.0, white(0.92))),
+                    None => stack.child(label("∞", 15.0, 500.0, nc.text)),
                     Some(r) => {
-                        let color = if ending { p.danger } else { white(0.92) };
-                        let ring_color = if ending { p.danger } else { p.warning };
+                        let color = if ending { nc.danger } else { nc.text };
+                        let ring_color = if ending { nc.danger } else { nc.caffeinate };
                         stack
                             .child(progress_ring(fraction, 14.0, ring_color))
                             .child(label(remaining_label(r), 11.0, 600.0, color))
@@ -1603,16 +1795,16 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
                 return el().w(b.w).h(b.h).center().child(stack);
             }
             let right = match remaining {
-                None => row().child(label("∞", 16.0, 500.0, white(0.92))),
+                None => row().child(label("∞", 16.0, 500.0, nc.text)),
                 Some(r) => {
-                    let color = if ending { p.danger } else { white(0.92) };
+                    let color = if ending { nc.danger } else { nc.text };
                     row()
                         .gap(5.0)
                         .center_y()
                         .child(progress_ring(
                             fraction,
                             13.0,
-                            if ending { p.danger } else { p.warning },
+                            if ending { nc.danger } else { nc.caffeinate },
                         ))
                         .child(label(remaining_label(r), 12.5, 600.0, color))
                 }
@@ -1624,7 +1816,7 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
                 ToastKind::Copied => Glyph::Check,
                 ToastKind::Snippet => Glyph::Code,
             };
-            let icon = render_glyph(glyph, 15.0, p.success);
+            let icon = render_glyph(glyph, 15.0, nc.success);
             if vertical {
                 return row()
                     .w(b.w)
@@ -1636,14 +1828,14 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
                     .child(
                         text(t.text)
                             .font(TextStyle::new(12.5, 500.0))
-                            .color(white(0.92))
+                            .color(nc.text)
                             .single_line()
                             .truncate()
                             .grow(1.0)
                             .min_w(0.0),
                     );
             }
-            (icon, label(t.text, 12.5, 500.0, white(0.92)))
+            (icon, label(t.text, 12.5, 500.0, nc.text))
         }
     };
     if notch_w > 0.0 {
@@ -1667,8 +1859,8 @@ fn collapsed_content(s: &NotchState, b: ShapeBox) -> El {
     }
 }
 
-fn focus_ring(on: bool, p: &Palette, radius: f32) -> impl Fn(El) -> El {
-    let color = p.accent;
+fn focus_ring(on: bool, nc: &NotchColors, radius: f32) -> impl Fn(El) -> El {
+    let color = nc.focus_ring;
     move |e: El| {
         if on {
             e.outline(2.0, 1.0, color).radius(radius)
@@ -1678,15 +1870,23 @@ fn focus_ring(on: bool, p: &Palette, radius: f32) -> impl Fn(El) -> El {
     }
 }
 
-fn panel_toggle(on: bool, p: &Palette) -> El {
-    let knob = el().size(18.0, 18.0).radius(9.0).fill(white(0.95));
+fn panel_toggle(on: bool, nc: &NotchColors) -> El {
+    let knob = el().size(18.0, 18.0).radius(9.0).fill(if on {
+        nc.toggle_on_knob
+    } else {
+        nc.toggle_off_knob
+    });
     let track = row()
         .w(40.0)
         .h(24.0)
         .px(3.0)
         .center_y()
         .radius(12.0)
-        .fill(if on { p.warning } else { white(0.18) });
+        .fill(if on {
+            nc.toggle_on_bg
+        } else {
+            nc.toggle_off_bg
+        });
     if on {
         track.child(el().grow(1.0)).child(knob)
     } else {
@@ -1694,7 +1894,7 @@ fn panel_toggle(on: bool, p: &Palette) -> El {
     }
 }
 
-fn keycaps(hint: &str) -> El {
+fn keycaps(hint: &str, nc: &NotchColors) -> El {
     let mut r = row().gap(3.0);
     for cap in hint.chars().filter(|c| !c.is_whitespace()) {
         r = r.child(
@@ -1702,16 +1902,16 @@ fn keycaps(hint: &str) -> El {
                 .h(16.0)
                 .px(3.0)
                 .radius(4.0)
-                .fill(white(0.12))
+                .fill(nc.keycap_bg)
                 .center()
-                .child(label(cap.to_string(), 10.0, 500.0, white(0.7))),
+                .child(label(cap.to_string(), 10.0, 500.0, nc.text_secondary)),
         );
     }
     r
 }
 
 fn render_quick_tile(
-    p: &Palette,
+    nc: &NotchColors,
     target: QuickTarget,
     hint: &str,
     focused: bool,
@@ -1724,7 +1924,7 @@ fn render_quick_tile(
     } else {
         (9.0, 6.0)
     };
-    let (tile_bg, tile_fg) = p.notch_tile_pair(target.tile_index());
+    let (tile_bg, tile_fg) = nc.tile_pair(target.tile_index());
     let tile = col()
         .key(format!("notch-tile-{i}"))
         .role("button")
@@ -1736,8 +1936,8 @@ fn render_quick_tile(
         .py(py)
         .gap(gap)
         .radius(14.0)
-        .fill(white(0.07))
-        .hover(white(0.12))
+        .fill(nc.card)
+        .hover(nc.card_hover)
         .child(
             row()
                 .center_y()
@@ -1749,11 +1949,15 @@ fn render_quick_tile(
                     tile_bg,
                     tile_fg,
                 ))
-                .child(if hint.is_empty() { el() } else { keycaps(hint) }),
+                .child(if hint.is_empty() {
+                    el()
+                } else {
+                    keycaps(hint, nc)
+                }),
         )
-        .child(label(target.label(), 12.5, 600.0, white(0.9)))
+        .child(label(target.label(), 12.5, 600.0, nc.text))
         .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx));
-    focus_ring(focused, p, 14.0)(tile)
+    focus_ring(focused, nc, 14.0)(tile)
 }
 
 /// A Control Center–style slider: a rounded track filled to `value`. Pointer press and drag set
@@ -1763,6 +1967,7 @@ fn media_slider(
     a11y: &'static str,
     value: Option<f32>,
     hint: Option<&'static str>,
+    nc: &NotchColors,
     on_set: fn(&mut NotchState, f32),
 ) -> El {
     let mut track = row()
@@ -1774,12 +1979,16 @@ fn media_slider(
         .h(22.0)
         .radius(11.0)
         .clip_rounded(11.0)
-        .fill(white(if value.is_some() { 0.14 } else { 0.07 }));
+        .fill(if value.is_some() {
+            nc.control_bg
+        } else {
+            nc.track_inactive_bg
+        });
     match value {
         Some(v) => {
             track = track
                 .range_value(f64::from(v), 0.0, 1.0)
-                .child(el().w_frac(v.clamp(0.0, 1.0)).h_full().fill(white(0.9)))
+                .child(el().w_frac(v.clamp(0.0, 1.0)).h_full().fill(nc.slider_fill))
                 .on_drag(move |s: &mut NotchState, d: &mut Drag, tx: &mut Tx| {
                     let v = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
                     on_set(s, (v * 100.0).round() / 100.0);
@@ -1788,11 +1997,12 @@ fn media_slider(
         }
         None => {
             if let Some(hint) = hint {
-                track =
-                    track
-                        .justify_center()
-                        .center_y()
-                        .child(label(hint, 11.0, 500.0, white(0.45)));
+                track = track.justify_center().center_y().child(label(
+                    hint,
+                    11.0,
+                    500.0,
+                    nc.text_faint,
+                ));
             }
         }
     }
@@ -1805,13 +2015,13 @@ fn percent(v: f32) -> String {
 
 /// Sound and brightness: volume (the speaker mutes) and this display's brightness through
 /// BetterDisplay. Side by side in a wide panel, stacked in a side drawer.
-fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
+fn media_controls(s: &NotchState, nc: &NotchColors, vertical: bool) -> El {
     let kf = s.keyboard_focus;
     let focused = |i: usize| kf && s.focus == i;
     let value_label = |text: String| {
         el().w(38.0)
             .shrink()
-            .child(label(text, 11.5, 600.0, white(0.7)))
+            .child(label(text, 11.5, 600.0, nc.text_secondary))
     };
 
     let speaker = el()
@@ -1822,7 +2032,7 @@ fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
         .shrink()
         .center()
         .radius(11.0)
-        .hover(white(0.12))
+        .hover(nc.card_hover)
         .child(render_glyph(
             if s.muted || s.volume == Some(0.0) {
                 Glyph::SpeakerOff
@@ -1830,11 +2040,11 @@ fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
                 Glyph::Speaker
             },
             15.0,
-            white(0.8),
+            nc.icon,
         ))
         .on_press_tx(|s: &mut NotchState, _| s.toggle_mute());
     let volume_shown = if s.muted { Some(0.0) } else { s.volume };
-    let volume = focus_ring(focused(FOCUS_VOLUME), p, 13.0)(
+    let volume = focus_ring(focused(FOCUS_VOLUME), nc, 13.0)(
         row()
             .grow(1.0)
             .min_w(0.0)
@@ -1847,6 +2057,7 @@ fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
                 "Volume",
                 volume_shown,
                 Some("No output device"),
+                nc,
                 NotchState::set_volume_level,
             ))
             .child(value_label(match (s.volume, s.muted) {
@@ -1862,7 +2073,7 @@ fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
         Brightness::NoReply => (None, Some("Needs BetterDisplay"), "—".to_owned()),
         Brightness::Unknown => (None, None, "—".to_owned()),
     };
-    let brightness = focus_ring(focused(FOCUS_BRIGHTNESS), p, 13.0)(
+    let brightness = focus_ring(focused(FOCUS_BRIGHTNESS), nc, 13.0)(
         row()
             .grow(1.0)
             .min_w(0.0)
@@ -1872,13 +2083,14 @@ fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
             .child(el().size(22.0, 22.0).shrink().center().child(render_glyph(
                 Glyph::Sun,
                 15.0,
-                white(0.8),
+                nc.icon,
             )))
             .child(media_slider(
                 "notch-brightness",
                 "Display brightness",
                 level,
                 hint,
+                nc,
                 NotchState::set_brightness_level,
             ))
             .child(value_label(text)),
@@ -1891,8 +2103,7 @@ fn media_controls(s: &NotchState, p: &Palette, vertical: bool) -> El {
     }
 }
 
-fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
-    let p = &s.palette.get();
+fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
     let kf = s.keyboard_focus;
     let focused = |i: usize| kf && s.focus == i;
     let active = s.caf.is_active_at(s.now_secs);
@@ -1923,13 +2134,17 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         .gap(12.0)
         .center_y()
         .radius(14.0)
-        .fill(white(0.07))
+        .fill(nc.card)
         .child(render_tile_glyph(
             Glyph::Cup,
             34.0,
             9.0,
-            if active { p.warning } else { white(0.14) },
-            if active { BLACK } else { white(0.8) },
+            if active {
+                nc.chip_active_bg
+            } else {
+                nc.control_bg
+            },
+            if active { nc.chip_active_fg } else { nc.icon },
         ))
         .child(
             col()
@@ -1940,7 +2155,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                     if active { "Awake" } else { "Asleep normally" },
                     14.0,
                     600.0,
-                    white(0.95),
+                    nc.text,
                 ))
                 .child(
                     text(if active {
@@ -1949,18 +2164,18 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                         "Caffeinate is off".to_owned()
                     })
                     .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
-                    .color(white(0.55))
+                    .color(nc.text_muted)
                     .truncate()
                     .w_full()
                     .min_w(0.0),
                 ),
         )
-        .child(focus_ring(focused(FOCUS_TOGGLE), p, 12.0)(
+        .child(focus_ring(focused(FOCUS_TOGGLE), nc, 12.0)(
             el().key("notch-caf-toggle")
                 .role("switch")
                 .label("Caffeinate")
                 .checked(active)
-                .child(panel_toggle(active, p))
+                .child(panel_toggle(active, nc))
                 .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_TOGGLE, tx)),
         ));
 
@@ -1987,7 +2202,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
             .take(80)
             .collect::<String>()
     });
-    let last_row = focus_ring(focused(FOCUS_PASTE), p, 10.0)(
+    let last_row = focus_ring(focused(FOCUS_PASTE), nc, 10.0)(
         row()
             .key("notch-last-copied")
             .role("button")
@@ -1997,22 +2212,22 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
             .gap(10.0)
             .center_y()
             .radius(10.0)
-            .fill(white(0.05))
-            .hover(white(0.1))
-            .child(label("Last copied", 11.5, 500.0, white(0.45)))
+            .fill(nc.subtle_row)
+            .hover(nc.subtle_row_hover)
+            .child(label("Last copied", 11.5, 500.0, nc.text_faint))
             .child(
                 text(last.clone().unwrap_or_else(|| "Nothing yet".to_owned()))
                     .font(TextStyle::new(12.0, 400.0).family(MONO_FAMILY))
                     .color(if last.is_some() {
-                        white(0.9)
+                        nc.text
                     } else {
-                        white(0.4)
+                        nc.text_faint
                     })
                     .truncate()
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(label("↵ paste", 11.5, 500.0, white(0.5)))
+            .child(label("↵ paste", 11.5, 500.0, nc.text_muted))
             .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_PASTE, tx)),
     );
 
@@ -2021,7 +2236,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         for (i, (name, _)) in DURATION_CHIPS.iter().enumerate() {
             let sel = selected_chip == Some(i);
             let idx = FOCUS_CHIP0 + i;
-            chips_row = chips_row.child(focus_ring(focused(idx), p, 8.0)(
+            chips_row = chips_row.child(focus_ring(focused(idx), nc, 8.0)(
                 el().key(format!("notch-chip-{i}"))
                     .role("button")
                     .label(format!("Caffeinate for {name}"))
@@ -2031,18 +2246,18 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                     .px(4.0)
                     .radius(8.0)
                     .center()
-                    .fill(if sel { p.warning } else { white(0.08) })
+                    .fill(if sel { nc.chip_active_bg } else { nc.chip_bg })
                     .child(label(
                         *name,
                         12.0,
                         600.0,
-                        if sel { BLACK } else { white(0.85) },
+                        if sel { nc.chip_active_fg } else { nc.text },
                     ))
                     .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
             ));
         }
 
-        let display_row = focus_ring(focused(FOCUS_DISPLAY), p, 8.0)(
+        let display_row = focus_ring(focused(FOCUS_DISPLAY), nc, 8.0)(
             row()
                 .key("notch-display-on")
                 .role("switch")
@@ -2052,8 +2267,8 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                 .px(4.0)
                 .center_y()
                 .justify_between()
-                .child(label("Display on", 12.0, 500.0, white(0.75)))
-                .child(panel_toggle(s.caf.keep_display, p))
+                .child(label("Display on", 12.0, 500.0, nc.text_secondary))
+                .child(panel_toggle(s.caf.keep_display, nc))
                 .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_DISPLAY, tx)),
         );
 
@@ -2064,7 +2279,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
             for &tile in pair {
                 let target = QuickTarget::from(tile);
                 tiles_row = tiles_row.child(render_quick_tile(
-                    p,
+                    nc,
                     target,
                     &s.tile_hotkeys[target.index()],
                     focused(FOCUS_TILE0 + target.index()),
@@ -2097,8 +2312,9 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         for widget in &widgets {
             let part = match widget {
                 NotchWidget::Caffeinate => caffeinate.take(),
-                NotchWidget::NowPlaying => now_playing_card(s, p),
-                NotchWidget::Sound => Some(media_controls(s, p, true)),
+                NotchWidget::NowPlaying => now_playing_card(s, nc),
+                NotchWidget::Schedule => Some(schedule_card(s, nc)),
+                NotchWidget::Sound => Some(media_controls(s, nc, true)),
                 NotchWidget::QuickLaunch => tiles_grid.take(),
                 NotchWidget::LastCopied => last_row.take(),
             };
@@ -2107,7 +2323,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
             }
         }
         if widgets.is_empty() {
-            drawer = drawer.child(empty_note());
+            drawer = drawer.child(empty_note(nc));
         }
         return drawer;
     }
@@ -2116,7 +2332,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
     for (i, (name, _)) in DURATION_CHIPS.iter().enumerate() {
         let sel = selected_chip == Some(i);
         let idx = FOCUS_CHIP0 + i;
-        chips = chips.child(focus_ring(focused(idx), p, 8.0)(
+        chips = chips.child(focus_ring(focused(idx), nc, 8.0)(
             el().key(format!("notch-chip-{i}"))
                 .role("button")
                 .label(format!("Caffeinate for {name}"))
@@ -2125,19 +2341,19 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                 .px(10.0)
                 .radius(8.0)
                 .center()
-                .fill(if sel { p.warning } else { white(0.08) })
+                .fill(if sel { nc.chip_active_bg } else { nc.chip_bg })
                 .child(label(
                     *name,
                     12.0,
                     600.0,
-                    if sel { BLACK } else { white(0.85) },
+                    if sel { nc.chip_active_fg } else { nc.text },
                 ))
                 .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
         ));
     }
     chips = chips
         .child(el().grow(1.0))
-        .child(focus_ring(focused(FOCUS_DISPLAY), p, 8.0)(
+        .child(focus_ring(focused(FOCUS_DISPLAY), nc, 8.0)(
             row()
                 .key("notch-display-on")
                 .role("switch")
@@ -2145,8 +2361,8 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
                 .checked(s.caf.keep_display)
                 .gap(8.0)
                 .center_y()
-                .child(label("Display on", 12.0, 500.0, white(0.75)))
-                .child(panel_toggle(s.caf.keep_display, p))
+                .child(label("Display on", 12.0, 500.0, nc.text_secondary))
+                .child(panel_toggle(s.caf.keep_display, nc))
                 .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_DISPLAY, tx)),
         ));
 
@@ -2156,7 +2372,7 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
     for &tile in &tiles {
         let target = QuickTarget::from(tile);
         tiles_row = tiles_row.child(render_quick_tile(
-            p,
+            nc,
             target,
             &s.tile_hotkeys[target.index()],
             focused(FOCUS_TILE0 + target.index()),
@@ -2177,8 +2393,9 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
     for widget in &widgets {
         let part = match widget {
             NotchWidget::Caffeinate => caffeinate.take(),
-            NotchWidget::NowPlaying => now_playing_card(s, p),
-            NotchWidget::Sound => Some(media_controls(s, p, false)),
+            NotchWidget::NowPlaying => now_playing_card(s, nc),
+            NotchWidget::Schedule => Some(schedule_card(s, nc)),
+            NotchWidget::Sound => Some(media_controls(s, nc, false)),
             NotchWidget::QuickLaunch => tiles_row.take(),
             NotchWidget::LastCopied => last_row.take(),
         };
@@ -2187,9 +2404,90 @@ fn expanded_content(s: &NotchState, b: ShapeBox) -> El {
         }
     }
     if widgets.is_empty() {
-        panel = panel.child(empty_note());
+        panel = panel.child(empty_note(nc));
     }
     panel
+}
+
+fn schedule_color(rgba: [f32; 4]) -> Color {
+    Color {
+        r: rune::color::srgb_decode(rgba[0].clamp(0.0, 1.0)),
+        g: rune::color::srgb_decode(rgba[1].clamp(0.0, 1.0)),
+        b: rune::color::srgb_decode(rgba[2].clamp(0.0, 1.0)),
+        a: rgba[3].clamp(0.0, 1.0),
+    }
+}
+
+/// Upcoming Calendar events: header opens My Schedule; each row opens that event.
+fn schedule_card(s: &NotchState, nc: &NotchColors) -> El {
+    let focused = |idx| s.keyboard_focus && s.focus == idx;
+    let (status, action_label) = match s.schedule.access {
+        ScheduleAccess::NeedPrompt => ("Calendar access needed", "Allow"),
+        ScheduleAccess::Denied => ("Calendar access denied", "Settings"),
+        ScheduleAccess::Unknown => ("Loading…", "Open"),
+        ScheduleAccess::Ready if s.schedule.events.is_empty() => ("No upcoming events", "Open"),
+        ScheduleAccess::Ready => ("", "Open"),
+    };
+
+    let header = focus_ring(focused(FOCUS_SCHEDULE), nc, 8.0)(
+        row()
+            .key("notch-schedule-header")
+            .role("button")
+            .label(format!("{action_label} My Schedule"))
+            .h(SCHEDULE_HEADER_H)
+            .gap(8.0)
+            .center_y()
+            .child(render_glyph(Glyph::Calendar, 14.0, nc.icon))
+            .child(label("Schedule", 13.0, 600.0, nc.text).grow(1.0))
+            .child(label(action_label, 11.0, 500.0, nc.text_faint))
+            .on_press_tx(|s: &mut NotchState, tx| s.activate(FOCUS_SCHEDULE, tx)),
+    );
+
+    let mut body = col().gap(SCHEDULE_INNER_GAP);
+    if s.schedule.access == ScheduleAccess::Ready && !s.schedule.events.is_empty() {
+        for (i, ev) in s.schedule.events.iter().take(SCHEDULE_MAX).enumerate() {
+            let idx = FOCUS_SCHED0 + i;
+            let title = ev.title.clone();
+            body = body.child(focus_ring(focused(idx), nc, 8.0)(
+                row()
+                    .key(format!("notch-schedule-{i}"))
+                    .role("button")
+                    .label(format!("Open {}", ev.title))
+                    .h(SCHEDULE_ROW_H)
+                    .px(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover(nc.row_hover)
+                    .child(
+                        el().size(8.0, 8.0)
+                            .shrink()
+                            .radius(4.0)
+                            .fill(schedule_color(ev.color)),
+                    )
+                    .child(label(title, 12.0, 500.0, nc.text).grow(1.0).min_w(0.0))
+                    .child(label(ev.when.clone(), 11.0, 500.0, nc.text_muted).shrink())
+                    .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
+            ));
+        }
+    } else {
+        body = body.child(row().h(SCHEDULE_ROW_H).px(4.0).center_y().child(label(
+            status,
+            12.0,
+            500.0,
+            nc.text_muted,
+        )));
+    }
+
+    col()
+        .key("notch-schedule")
+        .py(SCHEDULE_PAD)
+        .px(10.0)
+        .gap(6.0)
+        .radius(14.0)
+        .fill(nc.card)
+        .child(header)
+        .child(body)
 }
 
 /// `m:ss` (or `h:mm:ss`) for a track time.
@@ -2205,14 +2503,14 @@ fn track_time(secs: f64) -> String {
 
 fn transport_button(
     s: &NotchState,
-    p: &Palette,
+    nc: &NotchColors,
     idx: usize,
     glyph: Glyph,
     a11y: &str,
     size: f32,
 ) -> El {
     let on = s.keyboard_focus && s.focus == idx;
-    focus_ring(on, p, 15.0)(
+    focus_ring(on, nc, 15.0)(
         el().key(format!("notch-player-{idx}"))
             .role("button")
             .label(a11y)
@@ -2220,22 +2518,22 @@ fn transport_button(
             .shrink()
             .center()
             .radius(15.0)
-            .hover(white(0.12))
-            .child(render_glyph(glyph, size, white(0.9)))
+            .hover(nc.card_hover)
+            .child(render_glyph(glyph, size, nc.text))
             .on_press_tx(move |s: &mut NotchState, tx| s.activate(idx, tx)),
     )
 }
 
 /// The track Music or Spotify has loaded: artwork (Music only), title, artist and album, the
 /// elapsed time, and previous / play-pause / next. `None` when no player has a track.
-fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
+fn now_playing_card(s: &NotchState, nc: &NotchColors) -> Option<El> {
     let art_placeholder = || {
         el().size(ART, ART)
             .shrink()
             .radius(9.0)
-            .fill(white(0.1))
+            .fill(nc.art_bg)
             .center()
-            .child(render_glyph(Glyph::Music, 22.0, white(0.6)))
+            .child(render_glyph(Glyph::Music, 22.0, nc.text_muted))
     };
     let card = || {
         row()
@@ -2246,7 +2544,7 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
             .gap(12.0)
             .center_y()
             .radius(14.0)
-            .fill(white(0.07))
+            .fill(nc.card)
     };
     let track = match &s.now_playing {
         Lookup::Nothing => return None,
@@ -2261,12 +2559,12 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
                             format!("Allow Launch to read {}", player.label()),
                             13.5,
                             600.0,
-                            white(0.92),
+                            nc.text,
                         ))
                         .child(
                             text("System Settings → Privacy & Security → Automation")
                                 .font(TextStyle::new(12.0, 400.0))
-                                .color(white(0.55))
+                                .color(nc.text_muted)
                                 .truncate()
                                 .w_full()
                                 .min_w(0.0),
@@ -2304,23 +2602,23 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         row()
             .gap(8.0)
             .center_y()
-            .child(text(track_time(pos)).font(time_style).color(white(0.5)))
+            .child(text(track_time(pos)).font(time_style).color(nc.text_muted))
             .child(
                 el().grow(1.0)
                     .min_w(0.0)
                     .h(3.0)
                     .radius(1.5)
                     .clip_rounded(1.5)
-                    .fill(white(0.15))
-                    .child(el().w_frac(frac).h_full().fill(white(0.75))),
+                    .fill(nc.control_bg)
+                    .child(el().w_frac(frac).h_full().fill(nc.progress_fill)),
             )
             .child(
                 text(format!("-{}", track_time(track.duration - pos)))
                     .font(time_style)
-                    .color(white(0.5)),
+                    .color(nc.text_muted),
             )
     } else {
-        row().child(text(track_time(pos)).font(time_style).color(white(0.5)))
+        row().child(text(track_time(pos)).font(time_style).color(nc.text_muted))
     };
 
     let info = col()
@@ -2330,7 +2628,7 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         .child(
             text(track.title.clone())
                 .font(TextStyle::new(13.5, 600.0))
-                .color(white(0.95))
+                .color(nc.text)
                 .truncate()
                 .w_full()
                 .min_w(0.0),
@@ -2338,7 +2636,7 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         .child(
             text(subtitle)
                 .font(TextStyle::new(12.0, 400.0))
-                .color(white(0.55))
+                .color(nc.text_muted)
                 .truncate()
                 .w_full()
                 .min_w(0.0),
@@ -2351,7 +2649,7 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         .shrink()
         .child(transport_button(
             s,
-            p,
+            nc,
             FOCUS_PREV,
             Glyph::Previous,
             "Previous track",
@@ -2359,7 +2657,7 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         ))
         .child(transport_button(
             s,
-            p,
+            nc,
             FOCUS_PLAY,
             if track.playing {
                 Glyph::Pause
@@ -2371,7 +2669,7 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
         ))
         .child(transport_button(
             s,
-            p,
+            nc,
             FOCUS_NEXT,
             Glyph::Next,
             "Next track",
@@ -2382,18 +2680,23 @@ fn now_playing_card(s: &NotchState, p: &Palette) -> Option<El> {
 }
 
 /// Shown when every widget is hidden, so the panel never opens blank.
-fn empty_note() -> El {
+fn empty_note(nc: &NotchColors) -> El {
     row().key("notch-empty").h(EMPTY_H).center().child(label(
         "No widgets — choose some in Settings → Notch",
         12.0,
         500.0,
-        white(0.55),
+        nc.text_muted,
     ))
 }
 
-/// The black shape at its current animated size, docked to the configured screen edge.
+/// The shape at its current animated size, docked to the configured screen edge.
 fn shape_el(s: &NotchState) -> El {
     let b = s.shape;
+    let nc = s.palette.get().notch_colors(s.settings.color_variant);
+    let idle_hw_notch = matches!(s.placement.map(|p| p.anchor), Some(Anchor::Notch { .. }))
+        && s.expanded.is_none()
+        && s.face() == Face::Idle
+        && s.anim.is_none();
     let corners = match s.placement.map(|p| p.anchor) {
         Some(Anchor::Pill { .. }) => [b.r; 4],
         Some(Anchor::Edge {
@@ -2424,7 +2727,7 @@ fn shape_el(s: &NotchState) -> El {
         .h(b.h)
         .corners(corners)
         .continuous_corners()
-        .fill(BLACK)
+        .fill(if idle_hw_notch { BLACK } else { nc.shell })
         .clip_corners(corners)
         .on_press_tx(|s: &mut NotchState, tx| {
             if s.expanded.is_none() {
@@ -2438,9 +2741,13 @@ fn shape_el(s: &NotchState) -> El {
             .pulse_start
             .map(|start| ((s.last_clock - start) / PULSE_SECS).clamp(0.0, 1.0) as f32);
         let glow = s.ending_glow(progress);
-        shape = shape
-            .border(1.0, with_alpha(s.palette.get().danger, glow))
-            .shadow(0.0, 6.0, with_alpha(s.palette.get().danger, glow * 0.6));
+        shape = shape.border(1.0, with_alpha(nc.danger, glow)).shadow(
+            0.0,
+            6.0,
+            with_alpha(nc.danger, glow * 0.6),
+        );
+    } else if !idle_hw_notch && let Some(border) = nc.shell_border {
+        shape = shape.border(1.0, border);
     }
     let content = if s.expanded.is_some() {
         // Content appears once the panel is most of the way open.
@@ -2453,9 +2760,9 @@ fn shape_el(s: &NotchState) -> El {
                 ((b.h - a.from.h) / (a.to.h - a.from.h).max(1.0)).clamp(0.0, 1.0)
             }
         });
-        expanded_content(s, s.anim.map_or(b, |a| a.to)).opacity(open)
+        expanded_content(s, s.anim.map_or(b, |a| a.to), &nc).opacity(open)
     } else {
-        collapsed_content(s, b)
+        collapsed_content(s, b, &nc)
     };
     shape.child(content)
 }
@@ -2622,6 +2929,7 @@ fn load_scene(s: &mut NotchState, pill: bool) {
     s.last_copied = Some("cargo test --workspace --release".into());
     s.volume = Some(0.45);
     s.brightness = Brightness::Level(0.62);
+    load_schedule(s);
 }
 
 fn timed(s: &mut NotchState, elapsed_min: i64, left_min: i64) {
@@ -2680,6 +2988,55 @@ fn load_player(s: &mut NotchState) {
     s.has_artwork = true;
 }
 
+/// Sample agenda for headless notch scenes (no EventKit). Scene clock is 23:00, so these
+/// sit later tonight and tomorrow.
+fn load_schedule(s: &mut NotchState) {
+    let now = s.fixed_now.unwrap_or_else(launch_clipboard::now_unix_secs);
+    let tonight = now + 30 * 60;
+    let tomorrow_am = day_start_unix(now) + 24 * 3600 + 10 * 3600;
+    let tomorrow_pm = day_start_unix(now) + 24 * 3600 + 15 * 3600;
+    s.schedule = ScheduleSnap::from_events(
+        ScheduleAccess::Ready,
+        [
+            launch_macos_ffi::CalendarEvent {
+                id: "scene-wrap".into(),
+                title: "Wrap-up call".into(),
+                start_unix: tonight,
+                end_unix: tonight + 30 * 60,
+                all_day: false,
+                calendar_name: "Work".into(),
+                color_rgba: [0.25, 0.55, 0.95, 1.0],
+                location: None,
+                url: None,
+            },
+            launch_macos_ffi::CalendarEvent {
+                id: "scene-standup".into(),
+                title: "Standup".into(),
+                start_unix: tomorrow_am,
+                end_unix: tomorrow_am + 30 * 60,
+                all_day: false,
+                calendar_name: "Work".into(),
+                color_rgba: [0.25, 0.55, 0.95, 1.0],
+                location: None,
+                url: None,
+            },
+            launch_macos_ffi::CalendarEvent {
+                id: "scene-design".into(),
+                title: "Design review".into(),
+                start_unix: tomorrow_pm,
+                end_unix: tomorrow_pm + 3600,
+                all_day: false,
+                calendar_name: "Personal".into(),
+                color_rgba: [0.95, 0.45, 0.25, 1.0],
+                location: None,
+                url: None,
+            },
+        ],
+        now,
+        s.time_24h,
+    );
+}
+
 /// A rearranged panel for the preview scenes.
 fn customize(s: &mut NotchState) {
     s.settings.move_widget(NotchWidget::Sound, -1);
@@ -2687,6 +3044,16 @@ fn customize(s: &mut NotchState) {
     s.settings.set_tile_shown(NotchTile::Snippets, false);
     s.settings.move_tile(NotchTile::Notes, -1);
     s.settings.move_tile(NotchTile::Notes, -1);
+}
+
+fn load_variant_scene(s: &mut NotchState, theme_id: &str, variant: NotchColorVariant) {
+    load_scene(s, false);
+    s.palette.set(crate::theme::bundled_palette(theme_id, 4));
+    s.settings.color_variant = variant;
+    timed(s, 18, 42);
+    load_player(s);
+    s.expanded = Some(OpenedBy::Hover);
+    s.settle();
 }
 
 pub fn build_preview_app() -> rune::App<NotchState> {
@@ -2803,6 +3170,44 @@ pub fn build_preview_app() -> rune::App<NotchState> {
             ("notch-bottom-expanded", |s| {
                 load_edge_scene(s, NotchPosition::Bottom, NotchAlignment::Center);
                 timed(s, 18, 42);
+                s.expanded = Some(OpenedBy::Hover);
+                s.settle();
+            }),
+            ("notch-theme", |s| {
+                load_variant_scene(
+                    s,
+                    launch_core::ThemeRef::TOKYO_NIGHT,
+                    NotchColorVariant::Theme,
+                );
+            }),
+            ("notch-tinted", |s| {
+                load_variant_scene(
+                    s,
+                    launch_core::ThemeRef::TOKYO_NIGHT,
+                    NotchColorVariant::Tinted,
+                );
+            }),
+            ("notch-accent", |s| {
+                load_variant_scene(
+                    s,
+                    launch_core::ThemeRef::TOKYO_NIGHT,
+                    NotchColorVariant::Accent,
+                );
+            }),
+            ("notch-light-theme", |s| {
+                load_variant_scene(s, launch_core::ThemeRef::LIGHT, NotchColorVariant::Theme);
+            }),
+            ("notch-light-tinted", |s| {
+                load_variant_scene(s, launch_core::ThemeRef::LIGHT, NotchColorVariant::Tinted);
+            }),
+            ("notch-light-accent", |s| {
+                load_variant_scene(s, launch_core::ThemeRef::LIGHT, NotchColorVariant::Accent);
+            }),
+            ("notch-left-tinted", |s| {
+                load_edge_scene(s, NotchPosition::Left, NotchAlignment::Center);
+                s.settings.color_variant = NotchColorVariant::Tinted;
+                timed(s, 18, 42);
+                load_player(s);
                 s.expanded = Some(OpenedBy::Hover);
                 s.settle();
             }),
@@ -3051,14 +3456,16 @@ mod tests {
     fn rows(vertical: bool, media: bool) -> Vec<Vec<usize>> {
         let mut settings = NotchSettings::default();
         settings.set_widget_shown(NotchWidget::Sound, media);
-        focus_rows_for(&settings, vertical, false)
+        focus_rows_for(&settings, vertical, false, &ScheduleSnap::default())
     }
 
     #[test]
     fn panel_follows_the_chosen_widgets_and_tiles() {
         let mut s = state(NOTCH);
-        // Tiles first, then Last copied; Caffeinate and Sound hidden; only two tiles.
+        // Tiles first, then Last copied; everything else hidden; only two tiles.
         s.settings.set_widget_shown(NotchWidget::Caffeinate, false);
+        s.settings.set_widget_shown(NotchWidget::NowPlaying, false);
+        s.settings.set_widget_shown(NotchWidget::Schedule, false);
         s.settings.set_widget_shown(NotchWidget::Sound, false);
         s.settings.move_widget(NotchWidget::QuickLaunch, -1);
         s.settings.move_widget(NotchWidget::QuickLaunch, -1);
@@ -3089,7 +3496,7 @@ mod tests {
 
         // Side drawer: three tiles make two rows, the last one alone.
         s.settings.set_tile_shown(NotchTile::Notes, true);
-        let side = focus_rows_for(&s.settings, true, false);
+        let side = focus_rows_for(&s.settings, true, false, &s.schedule);
         assert_eq!(side.len(), 3);
         assert_eq!(side[1].len(), 1);
     }
@@ -3207,19 +3614,26 @@ mod tests {
     #[test]
     fn arrow_keys_reach_the_sound_and_brightness_row() {
         let wide = &rows(false, true);
-        assert_eq!(move_focus_in(wide, FOCUS_CHIP0, 0, 1), FOCUS_VOLUME);
-        assert_eq!(move_focus_in(wide, FOCUS_DISPLAY, 0, 1), FOCUS_BRIGHTNESS);
+        // Schedule sits between Caffeinate and Sound.
+        assert_eq!(move_focus_in(wide, FOCUS_CHIP0, 0, 1), FOCUS_SCHEDULE);
+        assert_eq!(move_focus_in(wide, FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
+        assert_eq!(move_focus_in(wide, FOCUS_SCHEDULE, 0, 1), FOCUS_VOLUME);
         assert_eq!(move_focus_in(wide, FOCUS_VOLUME, 0, 1), FOCUS_TILE0);
         assert_eq!(move_focus_in(wide, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0 + 3);
 
         let side = &rows(true, true);
-        assert_eq!(move_focus_in(side, FOCUS_DISPLAY, 0, 1), FOCUS_VOLUME);
+        assert_eq!(move_focus_in(side, FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
+        assert_eq!(move_focus_in(side, FOCUS_SCHEDULE, 0, 1), FOCUS_VOLUME);
         assert_eq!(move_focus_in(side, FOCUS_VOLUME, 0, 1), FOCUS_BRIGHTNESS);
         assert_eq!(move_focus_in(side, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0);
 
-        // Hidden: the row is skipped.
+        // Sound hidden: Schedule still sits above the tiles.
         assert_eq!(
             move_focus_in(&rows(false, false), FOCUS_CHIP0, 0, 1),
+            FOCUS_SCHEDULE
+        );
+        assert_eq!(
+            move_focus_in(&rows(false, false), FOCUS_SCHEDULE, 0, 1),
             FOCUS_TILE0
         );
     }
@@ -3264,7 +3678,8 @@ mod tests {
             FOCUS_CHIP0,
             "clamps at the row start"
         );
-        assert_eq!(move_focus(FOCUS_DISPLAY, 0, 1), FOCUS_TILE0 + 3);
+        assert_eq!(move_focus(FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
+        assert_eq!(move_focus(FOCUS_SCHEDULE, 0, 1), FOCUS_TILE0);
         assert_eq!(move_focus(FOCUS_TILE0 + 1, 0, 1), FOCUS_PASTE);
         assert_eq!(move_focus(FOCUS_PASTE, 0, 1), FOCUS_PASTE);
         assert_eq!(move_focus(FOCUS_PASTE, 0, -1), FOCUS_TILE0);
@@ -3409,6 +3824,10 @@ mod tests {
         );
         assert_eq!(
             move_focus_for(FOCUS_DISPLAY, 0, 1, true, false),
+            FOCUS_SCHEDULE
+        );
+        assert_eq!(
+            move_focus_for(FOCUS_SCHEDULE, 0, 1, true, false),
             FOCUS_TILE0
         );
         assert_eq!(
@@ -3461,5 +3880,33 @@ mod tests {
         assert_eq!(accent.notch_tile_pair(0), accent.notch_tile_pair(1));
         let (_, mono_fg) = mono.notch_tile_pair(2);
         assert!((mono_fg.r - mono_fg.g).abs() < 1e-6 && (mono_fg.g - mono_fg.b).abs() < 1e-6);
+    }
+
+    #[test]
+    fn notch_colors_differ_across_variants_and_themes() {
+        let dark = crate::theme::bundled_palette(launch_core::ThemeRef::TOKYO_NIGHT, 4);
+        let light = crate::theme::bundled_palette(launch_core::ThemeRef::LIGHT, 4);
+
+        for p in [&dark, &light] {
+            let black = p.notch_colors(NotchColorVariant::Black);
+            let theme = p.notch_colors(NotchColorVariant::Theme);
+            let tinted = p.notch_colors(NotchColorVariant::Tinted);
+            let accent = p.notch_colors(NotchColorVariant::Accent);
+
+            assert_eq!(black.shell, BLACK);
+            assert!(black.shell_border.is_none());
+            assert_eq!(theme.shell, p.bg);
+            assert_eq!(accent.shell, p.accent);
+            assert!(theme.shell_border.is_some());
+            assert!(tinted.shell_border.is_some());
+            assert!(accent.shell_border.is_some());
+
+            let shells = [black.shell, theme.shell, tinted.shell, accent.shell];
+            for i in 0..shells.len() {
+                for j in (i + 1)..shells.len() {
+                    assert_ne!(shells[i], shells[j], "variant {i} and {j} shells match");
+                }
+            }
+        }
     }
 }

@@ -3,18 +3,38 @@ name = "launch-macos-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover, notification observers, distributed notifications, CoreAudio output volume and read-only CPU/memory counters, the macOS dictionary, open-socket listing and process signals behind a safe API."
+description = "The single, audited place where Launch may use `unsafe`: NSTrackingArea hover, notification observers, distributed notifications, CoreAudio output volume and read-only CPU/memory counters, the macOS dictionary, EventKit calendar events, open-socket listing and process signals behind a safe API."
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
 block2 = "0.6"
-objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSValue", "block2"] }
-objc2-app-kit = { workspace = true, features = ["NSEvent", "NSGraphics", "NSScreen", "NSTrackingArea", "NSView"] }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSDictionary", "NSDistributedNotificationCenter", "NSDate", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL", "NSValue", "block2"] }
+objc2-app-kit = { workspace = true, features = [
+    "NSColor",
+    "NSColorSpace",
+    "NSEvent",
+    "NSGraphics",
+    "NSScreen",
+    "NSTrackingArea",
+    "NSView",
+    "objc2-core-foundation",
+] }
 objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGDisplayConfiguration", "libc"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 libc = "0.2"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFString"] }
 objc2-core-services = { version = "0.3", default-features = false, features = ["std", "DictionaryServices"] }
+objc2-event-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "EKCalendar",
+    "EKCalendarItem",
+    "EKEvent",
+    "EKEventStore",
+    "EKObject",
+    "EKTypes",
+    "block2",
+    "objc2-app-kit",
+] }
 
 # The one exception to the workspace-wide `unsafe_code = "forbid"` (see README): `deny`, so
 # every unsafe item needs its own `#[allow(unsafe_code)]` and a `// SAFETY:` comment.

@@ -9,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub use macos::{
-    ExpansionStatus, KeywordExpander, has_input_monitoring_access, has_post_event_access,
-    paste_rendered_delayed, read_clipboard_text, request_input_monitoring_access,
-    request_post_event_access, write_expanded_to_pasteboard,
+    ExpansionStatus, KeywordExpander, activate_app_and_wait, frontmost_external_app_pid,
+    has_input_monitoring_access, has_post_event_access, paste_rendered_delayed,
+    read_clipboard_text, request_input_monitoring_access, request_post_event_access,
+    write_expanded_to_pasteboard,
 };
 pub use matcher::{DelimiterKind, ExpansionMatch, KeyInput, KeywordEngine, KeywordTable};
 pub use store::{ImportSummary, SnippetStore};
@@ -713,5 +714,13 @@ mod tests {
         );
         assert!(!expander.is_running());
         assert_eq!(expander.status(), ExpansionStatus::IdleNoKeywords);
+    }
+
+    #[test]
+    fn needs_accessibility_badge_and_suppressed_toggle_are_consistent() {
+        assert_eq!(ExpansionStatus::NeedsAccessibility.badge(), "[EXP: ACCESS]");
+        let expander = KeywordExpander::new();
+        expander.set_suppressed(true);
+        expander.set_suppressed(false);
     }
 }

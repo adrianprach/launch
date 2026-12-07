@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/ai",
     "crates/search",
     "crates/clipboard",
     "crates/snippets",
@@ -21,6 +22,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 launch-core = { path = "crates/core" }
+launch-ai = { path = "crates/ai" }
 launch-search = { path = "crates/search" }
 launch-clipboard = { path = "crates/clipboard" }
 launch-snippets = { path = "crates/snippets" }
@@ -32,6 +34,7 @@ core-foundation = "0.10"
 rune = { git = "https://github.com/anomalyco/rune", rev = "7a7ed14e93ef00782a6c7c9a672608a9ba778cdb", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
 nucleo-matcher = "0.3"
 fend-core = "1.5"
+emojis = "0.9"
 # Only for the ECB currency-rates download (see AGENTS.md); macOS TLS via native-tls.
 ureq = { version = "3.1", default-features = false, features = ["native-tls-no-default"] }
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "perf-inline"] }
@@ -42,7 +45,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSArray", "NSBundle", "NSData", "NSDate", "NSError", "NSProcessInfo", "NSString", "NSURL", "block2", "objc2-core-services"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "libc", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "libc", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "block2"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }
 
 [patch.crates-io]

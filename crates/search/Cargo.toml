@@ -6,9 +6,12 @@ license.workspace = true
 
 [dependencies]
 launch-core = { workspace = true }
+emojis = { workspace = true }
 fend-core = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 ureq = { workspace = true }
 
 [lints]

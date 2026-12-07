@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -54,6 +54,7 @@ pub struct ClipboardWatcher {
     control: Option<Arc<WatcherControl>>,
     join: Option<JoinHandle<()>>,
     suppress: Arc<SuppressSlot>,
+    suppressed_change: Arc<AtomicIsize>,
 }
 
 impl Default for ClipboardWatcher {
@@ -68,6 +69,7 @@ impl ClipboardWatcher {
             control: None,
             join: None,
             suppress: Arc::new(SuppressSlot::default()),
+            suppressed_change: Arc::new(AtomicIsize::new(isize::MIN)),
         }
     }
 
@@ -79,6 +81,12 @@ impl ClipboardWatcher {
     /// async shell workers do not overwrite the original entry's source metadata.
     pub fn suppress_fingerprint(&self, fingerprint: &str) {
         self.suppress.suppress(fingerprint.to_owned());
+    }
+
+    /// Suppresses ingest for a specific pasteboard `changeCount` produced by an internal write.
+    pub fn suppress_change_count(&self, change_count: isize) {
+        self.suppressed_change
+            .store(change_count, Ordering::Release);
     }
 
     pub fn start<F>(
@@ -96,6 +104,7 @@ impl ClipboardWatcher {
         let control = Arc::new(WatcherControl::default());
         let ctl = Arc::clone(&control);
         let suppress = Arc::clone(&self.suppress);
+        let suppressed_change = Arc::clone(&self.suppressed_change);
 
         let Ok(handle) = std::thread::Builder::new()
             .name("launch-clipboard-watch".to_owned())
@@ -114,6 +123,9 @@ impl ClipboardWatcher {
                     }
                     last_change = now_change;
 
+                    if suppressed_change.load(Ordering::Acquire) == now_change {
+                        continue;
+                    }
                     if ClipboardOpGuard::is_suppressed() {
                         continue;
                     }
@@ -200,7 +212,10 @@ mod imp {
 
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSWorkspace};
+    use objc2_app_kit::{
+        NSApplicationActivationOptions, NSBitmapImageRep, NSPasteboard, NSPasteboardItem,
+        NSPasteboardWriting, NSRunningApplication, NSWorkspace,
+    };
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGKeyCode,
     };
@@ -322,6 +337,139 @@ mod imp {
         None
     }
 
+    pub fn write_text_to_pasteboard(text: &str) -> bool {
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let item = NSPasteboardItem::new();
+            if !item.setString_forType(
+                &NSString::from_str(text),
+                &NSString::from_str("public.utf8-plain-text"),
+            ) {
+                return false;
+            }
+            pb.clearContents();
+            let proto: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+                ProtocolObject::from_retained(item);
+            let array = NSArray::from_retained_slice(&[proto]);
+            pb.writeObjects(&array)
+        })
+    }
+
+    pub fn write_files_to_pasteboard(paths: &[PathBuf], fallback_text: &str) -> bool {
+        if paths.is_empty() {
+            return !fallback_text.is_empty() && write_text_to_pasteboard(fallback_text);
+        }
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some(path_str) = path.to_str() else {
+                    continue;
+                };
+                let Some(url_str) =
+                    NSURL::fileURLWithPath(&NSString::from_str(path_str)).absoluteString()
+                else {
+                    continue;
+                };
+                let item = NSPasteboardItem::new();
+                if !item.setString_forType(&url_str, &NSString::from_str("public.file-url")) {
+                    continue;
+                }
+                if objects.is_empty() && !fallback_text.is_empty() {
+                    let _ = item.setString_forType(
+                        &NSString::from_str(fallback_text),
+                        &NSString::from_str("public.utf8-plain-text"),
+                    );
+                }
+                objects.push(ProtocolObject::from_retained(item));
+            }
+            if objects.is_empty() {
+                return false;
+            }
+            pb.clearContents();
+            let array = NSArray::from_retained_slice(&objects);
+            pb.writeObjects(&array)
+        })
+    }
+
+    pub fn write_png_to_pasteboard(png_bytes: &[u8]) -> bool {
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let item = NSPasteboardItem::new();
+            let ns_data = NSData::with_bytes(png_bytes);
+            if !item.setData_forType(&ns_data, &NSString::from_str("public.png")) {
+                return false;
+            }
+            if let Some(rep) = NSBitmapImageRep::imageRepWithData(&ns_data)
+                && let Some(tiff) = rep.TIFFRepresentation()
+            {
+                let _ = item.setData_forType(&tiff, &NSString::from_str("public.tiff"));
+            }
+            pb.clearContents();
+            let proto: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+                ProtocolObject::from_retained(item);
+            let array = NSArray::from_retained_slice(&[proto]);
+            pb.writeObjects(&array)
+        })
+    }
+
+    fn frontmost_external_app_pid() -> Option<i32> {
+        autoreleasepool(|_| {
+            let own_pid = NSRunningApplication::currentApplication().processIdentifier();
+            let front = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            if front.isTerminated() {
+                return None;
+            }
+            let pid = front.processIdentifier();
+            (pid != own_pid).then_some(pid)
+        })
+    }
+
+    fn activate_app_and_wait(target_pid: Option<i32>) {
+        // Give Rune's Host::close() a moment to order out the floating panel first.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let (self_active, cur_front) = autoreleasepool(|_| {
+            (
+                NSRunningApplication::currentApplication().isActive(),
+                frontmost_external_app_pid(),
+            )
+        });
+
+        if self_active || (target_pid.is_some() && cur_front != target_pid) {
+            let wait_pid = autoreleasepool(|_| {
+                let mut wait_pid = None;
+                if let Some(pid) = target_pid
+                    && let Some(app) =
+                        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    && !app.isTerminated()
+                    && app.activateWithOptions(NSApplicationActivationOptions::empty())
+                {
+                    wait_pid = Some(pid);
+                }
+                if wait_pid.is_none() && self_active {
+                    let _ = NSRunningApplication::currentApplication().hide();
+                }
+                wait_pid
+            });
+
+            for _ in 0..15 {
+                let ready = autoreleasepool(|_| {
+                    !NSRunningApplication::currentApplication().isActive()
+                        && (wait_pid.is_none() || frontmost_external_app_pid() == wait_pid)
+                });
+                if ready {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub fn write_gif_to_pasteboard(
         file_path: &Path,
         gif_bytes: &[u8],
@@ -355,21 +503,22 @@ mod imp {
         })
     }
 
-    pub fn post_cmd_v_delayed() {
+    pub fn post_cmd_v_delayed(target_pid: Option<i32>) {
         let _ = std::thread::Builder::new()
             .name("launch-paste-cmdv".to_owned())
-            .spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+            .spawn(move || {
+                activate_app_and_wait(target_pid);
+                let Some(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
                     return;
                 };
                 if let Some(down) = CGEvent::new_keyboard_event(Some(&source), KEY_V, true) {
                     CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
-                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
+                    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
                 }
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 if let Some(up) = CGEvent::new_keyboard_event(Some(&source), KEY_V, false) {
                     CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
-                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
+                    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
                 }
             });
     }
@@ -377,7 +526,7 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use crate::ClipboardCapture;
 
@@ -389,6 +538,18 @@ mod imp {
         None
     }
 
+    pub fn write_text_to_pasteboard(_text: &str) -> bool {
+        false
+    }
+
+    pub fn write_files_to_pasteboard(_paths: &[PathBuf], _fallback_text: &str) -> bool {
+        false
+    }
+
+    pub fn write_png_to_pasteboard(_png_bytes: &[u8]) -> bool {
+        false
+    }
+
     pub fn write_gif_to_pasteboard(
         _file_path: &Path,
         _gif_bytes: &[u8],
@@ -397,10 +558,13 @@ mod imp {
         false
     }
 
-    pub fn post_cmd_v_delayed() {}
+    pub fn post_cmd_v_delayed(_target_pid: Option<i32>) {}
 }
 
-pub use imp::{current_change_count, post_cmd_v_delayed, write_gif_to_pasteboard};
+pub use imp::{
+    current_change_count, post_cmd_v_delayed, write_files_to_pasteboard, write_gif_to_pasteboard,
+    write_png_to_pasteboard, write_text_to_pasteboard,
+};
 
 fn read_pasteboard_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
     imp::read_pasteboard_capture(skip_concealed)

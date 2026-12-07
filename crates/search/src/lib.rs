@@ -3,6 +3,7 @@ pub mod calculator;
 pub mod calendar;
 pub mod currency;
 pub mod dictionary;
+pub mod emoji;
 
 pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};

@@ -21,6 +21,9 @@
 //!   send `SIGTERM` / `SIGKILL` to one process the user owns.
 //! - [`dictionary_definition`]: `DCSCopyTextDefinition`, the macOS dictionary as plain text.
 //!   Read-only and offline; works from any thread.
+//! - [`calendar_access`] / [`request_calendar_access`] / [`calendar_events`]: EventKit read of
+//!   the user's calendars for My Schedule. Access is requested only when the screen is opened;
+//!   listing is read-only and works from any thread once granted.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
@@ -29,6 +32,8 @@
 
 #[cfg(target_os = "macos")]
 mod dictionary;
+#[cfg(target_os = "macos")]
+mod events;
 mod geometry;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -389,6 +394,72 @@ pub fn dictionary_definition(term: &str) -> Option<String> {
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// Whether Launch may read the user's calendars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarAccess {
+    NotDetermined,
+    Restricted,
+    Denied,
+    /// Write-only (macOS 14+); not enough to list events.
+    WriteOnly,
+    Full,
+}
+
+/// One occurrence from the user's calendars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalendarEvent {
+    pub id: String,
+    pub title: String,
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub all_day: bool,
+    pub calendar_name: String,
+    /// sRGB components in 0..=1.
+    pub color_rgba: [f32; 4],
+    pub location: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Current Calendar authorization for events.
+pub fn calendar_access() -> CalendarAccess {
+    #[cfg(target_os = "macos")]
+    {
+        events::access()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        CalendarAccess::Denied
+    }
+}
+
+/// Prompts for Calendar access when status is not determined. `on_done` may run off the
+/// main thread.
+#[allow(unused_variables)]
+pub fn request_calendar_access(on_done: impl FnOnce(bool) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        events::request_access(on_done)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        on_done(false)
+    }
+}
+
+/// Events overlapping `[start_unix, end_unix)` from the user's calendars. Empty without
+/// access or on other platforms. Safe from any thread.
+#[allow(unused_variables)]
+pub fn calendar_events(start_unix: i64, end_unix: i64) -> Vec<CalendarEvent> {
+    #[cfg(target_os = "macos")]
+    {
+        events::events(start_unix, end_unix)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 

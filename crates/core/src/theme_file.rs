@@ -137,6 +137,43 @@ pub struct DerivedPalette {
     pub icon_theme: crate::IconTheme,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedNotchPalette {
+    pub shell: Rgb,
+    pub shell_border: Option<Rgb>,
+    pub card: Rgb,
+    pub card_hover: Rgb,
+    pub subtle_row: Rgb,
+    pub subtle_row_hover: Rgb,
+    pub row_hover: Rgb,
+    pub chip_bg: Rgb,
+    pub chip_active_bg: Rgb,
+    pub chip_active_fg: Rgb,
+    pub control_bg: Rgb,
+    pub track_inactive_bg: Rgb,
+    pub toggle_off_bg: Rgb,
+    pub toggle_on_bg: Rgb,
+    pub toggle_on_knob: Rgb,
+    pub toggle_off_knob: Rgb,
+    pub keycap_bg: Rgb,
+    pub art_bg: Rgb,
+    pub text: Rgb,
+    pub text_secondary: Rgb,
+    pub text_muted: Rgb,
+    pub text_faint: Rgb,
+    pub icon: Rgb,
+    pub focus_ring: Rgb,
+    pub slider_fill: Rgb,
+    pub progress_fill: Rgb,
+    pub caffeinate: Rgb,
+    pub danger: Rgb,
+    pub success: Rgb,
+    pub grabber: Rgb,
+    pub grabber_hover: Rgb,
+    pub tiles: [Rgb; 6],
+    pub tile_fg: [Rgb; 6],
+}
+
 impl GhosttyTheme {
     pub fn tokyo_night_defaults() -> Self {
         Self {
@@ -328,6 +365,421 @@ fn tinted_fg_for_tile(hue: Rgb, tile_bg: Rgb, ink: Rgb, start_t: f32) -> Rgb {
         }
     }
     ink
+}
+
+fn best_ink(bg: Rgb, cand_a: Rgb, cand_b: Rgb) -> Rgb {
+    let ca = Rgb::contrast_ratio(cand_a, bg);
+    let cb = Rgb::contrast_ratio(cand_b, bg);
+    let (best, best_ratio) = if ca >= cb { (cand_a, ca) } else { (cand_b, cb) };
+    if best_ratio >= 4.5 {
+        return best;
+    }
+    let white = Rgb::new(0xff, 0xff, 0xff);
+    let dark = Rgb::new(0x0a, 0x0a, 0x0c);
+    let cw = Rgb::contrast_ratio(white, bg);
+    let cd = Rgb::contrast_ratio(dark, bg);
+    if cw.max(cd) >= 4.5 {
+        if cw >= cd { white } else { dark }
+    } else {
+        let black = Rgb::new(0x00, 0x00, 0x00);
+        if cw >= Rgb::contrast_ratio(black, bg) {
+            white
+        } else {
+            black
+        }
+    }
+}
+
+fn ensure_contrast(fg: Rgb, bg: Rgb, fallback_ink: Rgb, min_contrast: f64) -> Rgb {
+    if Rgb::contrast_ratio(fg, bg) >= min_contrast {
+        return fg;
+    }
+    for step in (1..=17).rev() {
+        let t = step as f32 * 0.05;
+        let cand = Rgb::mix(fg, fallback_ink, t);
+        if Rgb::contrast_ratio(cand, bg) >= min_contrast {
+            return cand;
+        }
+    }
+    fallback_ink
+}
+
+fn mix_with_contrast_both(fg: Rgb, bg_a: Rgb, bg_b: Rgb, start_t: f32, min_contrast: f64) -> Rgb {
+    let mut t = start_t.clamp(0.0, 1.0);
+    loop {
+        let cand = Rgb::mix(fg, bg_a, t);
+        if (Rgb::contrast_ratio(cand, bg_a) >= min_contrast
+            && Rgb::contrast_ratio(cand, bg_b) >= min_contrast)
+            || t >= 1.0
+        {
+            return cand;
+        }
+        t = (t + 0.04).min(1.0);
+    }
+}
+
+fn guarded_surface_mix(toward: Rgb, base: Rgb, ink: Rgb, start_t: f32, min_contrast: f64) -> Rgb {
+    let mut t = start_t.clamp(0.0, 1.0);
+    loop {
+        let cand = Rgb::mix(toward, base, t);
+        if Rgb::contrast_ratio(ink, cand) >= min_contrast {
+            return cand;
+        }
+        if t <= 0.0 {
+            return base;
+        }
+        t = (t - 0.02).max(0.0);
+    }
+}
+
+fn derive_notch_tiles(
+    d: &DerivedPalette,
+    card: Rgb,
+    ink: Rgb,
+    control_bg: Rgb,
+    on_accent_shell: bool,
+) -> ([Rgb; 6], [Rgb; 6]) {
+    let dark_card = card.relative_luminance() < 0.5;
+    let mut bgs = [card; 6];
+    let mut fgs = [ink; 6];
+
+    if !on_accent_shell {
+        let tile_bg_t = if dark_card { 0.22 } else { 0.16 };
+        let accent_bg_t = if dark_card { 0.24 } else { 0.16 };
+        match d.icon_theme {
+            crate::IconTheme::Colourful => {
+                for i in 0..6 {
+                    let raw = d.raw_tiles[i];
+                    bgs[i] = raw;
+                    fgs[i] = best_ink(raw, d.bg, d.text);
+                }
+            }
+            crate::IconTheme::Tinted => {
+                for i in 0..6 {
+                    let tile_bg = guarded_surface_mix(d.raw_tiles[i], card, ink, tile_bg_t, 4.5);
+                    bgs[i] = tile_bg;
+                    fgs[i] = tinted_fg_for_tile(d.raw_tiles[i], tile_bg, ink, 0.92);
+                }
+            }
+            crate::IconTheme::Accent => {
+                let tile_bg = guarded_surface_mix(d.accent, card, ink, accent_bg_t, 4.5);
+                let tile_fg = tinted_fg_for_tile(d.accent, tile_bg, ink, 0.95);
+                bgs = [tile_bg; 6];
+                fgs = [tile_fg; 6];
+            }
+            crate::IconTheme::Mono => {
+                let tile_bg = guarded_surface_mix(ink, card, ink, 0.12, 4.5);
+                let tile_fg = Rgb::mix_with_contrast(ink, tile_bg, 0.85, 4.5);
+                bgs = [tile_bg; 6];
+                fgs = [tile_fg; 6];
+            }
+        }
+    } else {
+        match d.icon_theme {
+            crate::IconTheme::Colourful => {
+                for i in 0..6 {
+                    let raw = d.raw_tiles[i];
+                    if Rgb::contrast_ratio(raw, card) >= 1.35 {
+                        bgs[i] = raw;
+                        fgs[i] = best_ink(raw, d.bg, d.text);
+                    } else {
+                        bgs[i] = control_bg;
+                        fgs[i] = best_ink(control_bg, ink, d.bg);
+                    }
+                }
+            }
+            crate::IconTheme::Tinted => {
+                for i in 0..6 {
+                    bgs[i] = control_bg;
+                    fgs[i] = ensure_contrast(d.raw_tiles[i], control_bg, ink, 4.5);
+                }
+            }
+            crate::IconTheme::Accent | crate::IconTheme::Mono => {
+                let tile_fg = Rgb::mix_with_contrast(ink, control_bg, 0.90, 4.5);
+                bgs = [control_bg; 6];
+                fgs = [tile_fg; 6];
+            }
+        }
+    }
+
+    (bgs, fgs)
+}
+
+impl DerivedPalette {
+    pub fn derive_notch(&self, variant: crate::NotchColorVariant) -> DerivedNotchPalette {
+        match variant {
+            crate::NotchColorVariant::Black => {
+                let shell = Rgb::new(0x00, 0x00, 0x00);
+                let card = Rgb::new(0x18, 0x18, 0x18);
+                let control_bg = Rgb::new(0x26, 0x26, 0x26);
+                let text = Rgb::new(0xf2, 0xf2, 0xf2);
+                let (tiles, tile_fg) = derive_notch_tiles(self, card, text, control_bg, false);
+                DerivedNotchPalette {
+                    shell,
+                    shell_border: None,
+                    card,
+                    card_hover: Rgb::new(0x24, 0x24, 0x24),
+                    subtle_row: Rgb::new(0x12, 0x12, 0x12),
+                    subtle_row_hover: Rgb::new(0x1e, 0x1e, 0x1e),
+                    row_hover: Rgb::new(0x1c, 0x1c, 0x1c),
+                    chip_bg: Rgb::new(0x1a, 0x1a, 0x1a),
+                    chip_active_bg: self.warning,
+                    chip_active_fg: best_ink(
+                        self.warning,
+                        Rgb::new(0x00, 0x00, 0x00),
+                        Rgb::new(0xff, 0xff, 0xff),
+                    ),
+                    control_bg,
+                    track_inactive_bg: Rgb::new(0x16, 0x16, 0x16),
+                    toggle_off_bg: Rgb::new(0x30, 0x30, 0x30),
+                    toggle_on_bg: self.warning,
+                    toggle_on_knob: text,
+                    toggle_off_knob: text,
+                    keycap_bg: Rgb::new(0x22, 0x22, 0x22),
+                    art_bg: Rgb::new(0x1c, 0x1c, 0x1c),
+                    text,
+                    text_secondary: Rgb::new(0xbf, 0xbf, 0xbf),
+                    text_muted: Rgb::new(0x94, 0x94, 0x94),
+                    text_faint: Rgb::new(0x78, 0x78, 0x78),
+                    icon: Rgb::new(0xd9, 0xd9, 0xd9),
+                    focus_ring: ensure_contrast(self.accent, shell, text, 3.0),
+                    slider_fill: Rgb::new(0xe6, 0xe6, 0xe6),
+                    progress_fill: Rgb::new(0xbf, 0xbf, 0xbf),
+                    caffeinate: ensure_contrast(self.warning, shell, text, 3.0),
+                    danger: ensure_contrast(self.danger, shell, text, 3.5),
+                    success: ensure_contrast(self.success, shell, text, 3.0),
+                    grabber: Rgb::new(0x4d, 0x4d, 0x4d),
+                    grabber_hover: Rgb::new(0xa6, 0xa6, 0xa6),
+                    tiles,
+                    tile_fg,
+                }
+            }
+            crate::NotchColorVariant::Theme => {
+                let shell = self.bg;
+                let ink = self.text;
+                let card = if self.dark {
+                    guarded_surface_mix(ink, self.bg, ink, 0.07, 4.5)
+                } else {
+                    self.surface
+                };
+                let control_bg = self.border;
+                let slider_fill = ensure_contrast(self.accent, control_bg, ink, 3.0);
+                let (tiles, tile_fg) = derive_notch_tiles(self, card, ink, control_bg, false);
+                DerivedNotchPalette {
+                    shell,
+                    shell_border: Some(self.border),
+                    card,
+                    card_hover: self.hover,
+                    subtle_row: self.surface,
+                    subtle_row_hover: self.hover,
+                    row_hover: self.hover,
+                    chip_bg: self.badge_bg,
+                    chip_active_bg: self.warning,
+                    chip_active_fg: best_ink(self.warning, self.bg, ink),
+                    control_bg,
+                    track_inactive_bg: self.surface,
+                    toggle_off_bg: Rgb::mix(ink, self.bg, 0.18),
+                    toggle_on_bg: self.warning,
+                    toggle_on_knob: best_ink(self.warning, self.bg, Rgb::new(0xff, 0xff, 0xff)),
+                    toggle_off_knob: ink,
+                    keycap_bg: self.badge_bg,
+                    art_bg: self.badge_bg,
+                    text: ink,
+                    text_secondary: mix_with_contrast_both(ink, card, shell, 0.78, 4.5),
+                    text_muted: mix_with_contrast_both(ink, card, shell, 0.62, 4.5),
+                    text_faint: mix_with_contrast_both(ink, card, shell, 0.50, 3.5),
+                    icon: mix_with_contrast_both(ink, card, shell, 0.85, 4.5),
+                    focus_ring: ensure_contrast(self.accent, shell, ink, 3.0),
+                    slider_fill,
+                    progress_fill: slider_fill,
+                    caffeinate: ensure_contrast(self.warning, shell, ink, 3.0),
+                    danger: ensure_contrast(self.danger, shell, ink, 3.5),
+                    success: ensure_contrast(self.success, shell, ink, 3.0),
+                    grabber: Rgb::mix(ink, shell, 0.32),
+                    grabber_hover: Rgb::mix(ink, shell, 0.68),
+                    tiles,
+                    tile_fg,
+                }
+            }
+            crate::NotchColorVariant::Tinted => {
+                let (
+                    shell,
+                    ink,
+                    card,
+                    card_hover,
+                    subtle_row,
+                    subtle_row_hover,
+                    row_hover,
+                    shell_border,
+                    chip_bg,
+                    control_bg,
+                    track_inactive_bg,
+                    toggle_off_bg,
+                    keycap_bg,
+                    art_bg,
+                ) = if self.dark {
+                    let shell = Rgb::mix(self.accent, self.bg, 0.18);
+                    let ink = best_ink(shell, self.text, self.bg);
+                    let card = guarded_surface_mix(ink, shell, ink, 0.08, 4.5);
+                    let card_hover = guarded_surface_mix(ink, shell, ink, 0.15, 4.5);
+                    let subtle_row = guarded_surface_mix(ink, shell, ink, 0.05, 4.5);
+                    let chip_bg = guarded_surface_mix(ink, shell, ink, 0.11, 4.5);
+                    let control_bg = Rgb::mix(ink, shell, 0.16);
+                    let keycap_bg = Rgb::mix(ink, card, 0.10);
+                    (
+                        shell,
+                        ink,
+                        card,
+                        card_hover,
+                        subtle_row,
+                        card_hover,
+                        card_hover,
+                        Some(Rgb::mix(self.accent, shell, 0.38)),
+                        chip_bg,
+                        control_bg,
+                        subtle_row,
+                        Rgb::mix(ink, shell, 0.20),
+                        keycap_bg,
+                        keycap_bg,
+                    )
+                } else {
+                    let shell = Rgb::mix(self.accent, self.bg, 0.14);
+                    let ink = best_ink(shell, self.text, self.bg);
+                    let card = guarded_surface_mix(self.accent, self.bg, ink, 0.05, 4.5);
+                    let card_hover = guarded_surface_mix(self.accent, self.bg, ink, 0.22, 4.5);
+                    let subtle_row = guarded_surface_mix(self.accent, self.bg, ink, 0.07, 4.5);
+                    let row_hover = guarded_surface_mix(self.accent, self.bg, ink, 0.18, 4.5);
+                    let control_bg = Rgb::mix(ink, shell, 0.14);
+                    let keycap_bg = Rgb::mix(ink, card, 0.08);
+                    (
+                        shell,
+                        ink,
+                        card,
+                        card_hover,
+                        subtle_row,
+                        card_hover,
+                        row_hover,
+                        Some(Rgb::mix(self.accent, self.bg, 0.34)),
+                        card,
+                        control_bg,
+                        Rgb::mix(ink, shell, 0.06),
+                        Rgb::mix(ink, shell, 0.18),
+                        keycap_bg,
+                        keycap_bg,
+                    )
+                };
+                let slider_fill = ensure_contrast(self.accent, control_bg, ink, 3.0);
+                let (tiles, tile_fg) = derive_notch_tiles(self, card, ink, control_bg, false);
+                DerivedNotchPalette {
+                    shell,
+                    shell_border,
+                    card,
+                    card_hover,
+                    subtle_row,
+                    subtle_row_hover,
+                    row_hover,
+                    chip_bg,
+                    chip_active_bg: self.warning,
+                    chip_active_fg: best_ink(self.warning, self.bg, self.text),
+                    control_bg,
+                    track_inactive_bg,
+                    toggle_off_bg,
+                    toggle_on_bg: self.warning,
+                    toggle_on_knob: best_ink(self.warning, self.bg, Rgb::new(0xff, 0xff, 0xff)),
+                    toggle_off_knob: ink,
+                    keycap_bg,
+                    art_bg,
+                    text: ink,
+                    text_secondary: mix_with_contrast_both(ink, card, shell, 0.78, 4.5),
+                    text_muted: mix_with_contrast_both(ink, card, shell, 0.62, 4.5),
+                    text_faint: mix_with_contrast_both(ink, card, shell, 0.50, 3.5),
+                    icon: mix_with_contrast_both(ink, card, shell, 0.85, 4.5),
+                    focus_ring: ensure_contrast(self.accent, shell, ink, 3.0),
+                    slider_fill,
+                    progress_fill: slider_fill,
+                    caffeinate: ensure_contrast(self.warning, shell, ink, 3.0),
+                    danger: ensure_contrast(self.danger, shell, ink, 3.5),
+                    success: ensure_contrast(self.success, shell, ink, 3.0),
+                    grabber: Rgb::mix(ink, shell, 0.34),
+                    grabber_hover: Rgb::mix(ink, shell, 0.72),
+                    tiles,
+                    tile_fg,
+                }
+            }
+            crate::NotchColorVariant::Accent => {
+                let shell = self.accent;
+                let ink = best_ink(shell, self.bg, self.text);
+                let ink_is_light = ink.relative_luminance() > shell.relative_luminance();
+                let dark_mix = |t: f32| Rgb::mix(Rgb::new(0x00, 0x00, 0x00), shell, t);
+                let light_mix = |t: f32| Rgb::mix(Rgb::new(0xff, 0xff, 0xff), shell, t);
+                let guard_card = |cand: Rgb| {
+                    if Rgb::contrast_ratio(ink, cand) >= 4.5 {
+                        cand
+                    } else {
+                        shell
+                    }
+                };
+                let (card, card_hover, subtle_row, control_bg) = if ink_is_light {
+                    (
+                        guard_card(dark_mix(0.14)),
+                        guard_card(dark_mix(0.22)),
+                        guard_card(dark_mix(0.09)),
+                        guard_card(dark_mix(0.24)),
+                    )
+                } else if shell.relative_luminance() > 0.55 {
+                    (
+                        guarded_surface_mix(ink, shell, ink, 0.10, 4.5),
+                        guarded_surface_mix(ink, shell, ink, 0.17, 4.5),
+                        guarded_surface_mix(ink, shell, ink, 0.07, 4.5),
+                        guarded_surface_mix(ink, shell, ink, 0.20, 4.5),
+                    )
+                } else {
+                    (
+                        guard_card(light_mix(0.14)),
+                        guard_card(light_mix(0.22)),
+                        guard_card(light_mix(0.09)),
+                        guard_card(light_mix(0.24)),
+                    )
+                };
+                let (tiles, tile_fg) = derive_notch_tiles(self, card, ink, control_bg, true);
+                DerivedNotchPalette {
+                    shell,
+                    shell_border: Some(Rgb::mix(ink, shell, 0.22)),
+                    card,
+                    card_hover,
+                    subtle_row,
+                    subtle_row_hover: card_hover,
+                    row_hover: card_hover,
+                    chip_bg: card,
+                    chip_active_bg: ink,
+                    chip_active_fg: shell,
+                    control_bg,
+                    track_inactive_bg: subtle_row,
+                    toggle_off_bg: control_bg,
+                    toggle_on_bg: ink,
+                    toggle_on_knob: shell,
+                    toggle_off_knob: ink,
+                    keycap_bg: control_bg,
+                    art_bg: control_bg,
+                    text: ink,
+                    text_secondary: mix_with_contrast_both(ink, card, shell, 0.78, 4.5),
+                    text_muted: mix_with_contrast_both(ink, card, shell, 0.62, 4.5),
+                    text_faint: mix_with_contrast_both(ink, card, shell, 0.50, 3.5),
+                    icon: mix_with_contrast_both(ink, card, shell, 0.85, 4.5),
+                    focus_ring: ink,
+                    slider_fill: ink,
+                    progress_fill: ink,
+                    caffeinate: ensure_contrast(self.warning, shell, ink, 3.5),
+                    danger: ensure_contrast(self.danger, shell, ink, 3.5),
+                    success: ensure_contrast(self.success, shell, ink, 3.5),
+                    grabber: Rgb::mix(ink, shell, 0.40),
+                    grabber_hover: Rgb::mix(ink, shell, 0.78),
+                    tiles,
+                    tile_fg,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -675,6 +1127,114 @@ theme =
                         ratio >= 4.5,
                         "expected contrast >= 4.5 for {icon_theme:?} slot {i}, got {ratio}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notch_color_variants_meet_contrast_across_themes_and_accents() {
+        let graphite_conf = "\
+palette = 1=#ff6b6b
+palette = 2=#5bd69a
+palette = 3=#f2c94c
+palette = 4=#7aa2ff
+palette = 5=#c29bff
+palette = 6=#6fd3e0
+background = #1e1e21
+foreground = #ededef
+selection-background = #3a3a3e
+";
+        let light_conf = "\
+palette = 1=#d9363e
+palette = 2=#2f9e5b
+palette = 3=#b7791f
+palette = 4=#2f6fd6
+palette = 5=#8e5bd6
+palette = 6=#1c8fa0
+background = #f4f4f5
+foreground = #1d1d20
+selection-background = #c9d6ee
+";
+        let night_city_conf = "\
+palette = 1=#ff2a6d
+palette = 2=#05ffa1
+palette = 3=#fcee0a
+palette = 4=#00e5ff
+palette = 5=#d300c5
+palette = 6=#7b61ff
+background = #0a0a12
+foreground = #e6e8f5
+selection-background = #2b1640
+";
+        let themes = [
+            ("TokyoNight", GhosttyTheme::parse(TOKYO_NIGHT_CONF)),
+            ("Adventure", GhosttyTheme::parse(ADVENTURE_CONF)),
+            ("Graphite", GhosttyTheme::parse(graphite_conf)),
+            ("Light", GhosttyTheme::parse(light_conf)),
+            ("NightCity", GhosttyTheme::parse(night_city_conf)),
+        ];
+
+        for (name, theme) in &themes {
+            for slot in 1..=6 {
+                for icon_theme in crate::IconTheme::ALL {
+                    let d = theme.derive_with_icons(slot, icon_theme);
+                    let mut shells = Vec::new();
+                    for variant in crate::NotchColorVariant::ALL {
+                        let np = d.derive_notch(variant);
+                        shells.push(np.shell);
+
+                        for (label, fg, bg, min) in [
+                            ("text/shell", np.text, np.shell, 4.5),
+                            ("text/card", np.text, np.card, 4.5),
+                            ("text/card_hover", np.text, np.card_hover, 4.5),
+                            ("text/subtle_row", np.text, np.subtle_row, 4.5),
+                            ("text_sec/card", np.text_secondary, np.card, 4.5),
+                            ("text_sec/shell", np.text_secondary, np.shell, 4.5),
+                            ("text_muted/card", np.text_muted, np.card, 4.5),
+                            ("text_muted/shell", np.text_muted, np.shell, 4.5),
+                            ("text_faint/card", np.text_faint, np.card, 3.5),
+                            ("text_faint/shell", np.text_faint, np.shell, 3.5),
+                            ("icon/card", np.icon, np.card, 4.5),
+                            ("icon/shell", np.icon, np.shell, 4.5),
+                            ("chip_active", np.chip_active_fg, np.chip_active_bg, 4.5),
+                            ("caffeinate/shell", np.caffeinate, np.shell, 3.0),
+                            ("danger/shell", np.danger, np.shell, 3.5),
+                            ("success/shell", np.success, np.shell, 3.0),
+                            ("focus/shell", np.focus_ring, np.shell, 3.0),
+                            ("slider/ctrl", np.slider_fill, np.control_bg, 3.0),
+                        ] {
+                            let ratio = Rgb::contrast_ratio(fg, bg);
+                            assert!(
+                                ratio >= min,
+                                "{name} slot={slot} icon={icon_theme:?} variant={variant:?} {label}: \
+                                 fg={} bg={} ratio={ratio:.2} < {min}",
+                                fg.to_hex(),
+                                bg.to_hex(),
+                            );
+                        }
+
+                        for i in 0..6 {
+                            let ratio = Rgb::contrast_ratio(np.tile_fg[i], np.tiles[i]);
+                            assert!(
+                                ratio >= 4.5,
+                                "{name} slot={slot} icon={icon_theme:?} variant={variant:?} tile[{i}]: \
+                                 fg={} bg={} ratio={ratio:.2} < 4.5",
+                                np.tile_fg[i].to_hex(),
+                                np.tiles[i].to_hex(),
+                            );
+                        }
+                    }
+
+                    // All 4 variants should yield distinct shell colours for every theme & slot.
+                    for i in 0..shells.len() {
+                        for j in (i + 1)..shells.len() {
+                            assert_ne!(
+                                shells[i], shells[j],
+                                "{name} slot={slot}: duplicate shell colour between variants {i} and {j}"
+                            );
+                        }
+                    }
                 }
             }
         }

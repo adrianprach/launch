@@ -1,5 +1,5 @@
 use crate::theme::{MONO_FAMILY, Palette};
-use launch_core::{AnswerCard, CalendarPreview, WeekStart};
+use launch_core::{AnswerCard, CalendarPreview, DefinitionPreview, WeekStart};
 use rune::{El, PointerPress, TextStyle, col, el, row, spacer, text};
 
 const WEEKDAY_HEADERS_MON: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
@@ -18,6 +18,17 @@ pub fn render_answer_card<S: 'static>(
         render_calendar_card(
             card,
             cal,
+            selected,
+            scale,
+            p,
+            on_press,
+            on_double_press,
+            on_secondary_press,
+        )
+    } else if let Some(def) = &card.definition {
+        render_definition_card(
+            card,
+            def,
             selected,
             scale,
             p,
@@ -181,7 +192,7 @@ fn render_calendar_card<S: 'static>(
     let mut left = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(6.0)
+        .gap(7.0)
         .items_start()
         .child(
             text(header_label)
@@ -191,17 +202,21 @@ fn render_calendar_card<S: 'static>(
         )
         .child(
             text(card.primary.clone())
-                .font(TextStyle::new(22.0 * scale, 600.0).lh(27.0 * scale))
+                .font(TextStyle::new(24.0 * scale, 600.0).lh(30.0 * scale))
                 .color(p.text)
                 .wrap(),
-        )
-        .child(
+        );
+
+    if !card.secondary.is_empty() {
+        left = left.child(
             text(card.secondary.clone())
-                .font(TextStyle::new(13.0 * scale, 400.0).lh(18.0 * scale))
+                .font(TextStyle::new(13.5 * scale, 400.0).lh(19.0 * scale))
                 .color(p.text_muted)
                 .wrap(),
-        )
-        .child(spacer());
+        );
+    }
+
+    left = left.child(spacer());
 
     if let Some(alt) = &card.alt_copy_value {
         left = left.child(
@@ -236,6 +251,187 @@ fn render_calendar_card<S: 'static>(
         .on_secondary_press(on_secondary_press)
         .child(left)
         .child(grid)
+}
+
+/// Dictionary answer: headword + first sense on the left, part-of-speech inset on the right
+/// (same two-pane shape as the calendar card).
+#[allow(clippy::too_many_arguments)]
+fn render_definition_card<S: 'static>(
+    card: &AnswerCard,
+    def: &DefinitionPreview,
+    selected: bool,
+    scale: f32,
+    p: &Palette,
+    on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_double_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_secondary_press: impl Fn(&mut S, PointerPress, &mut rune::Tx) + 'static,
+) -> El {
+    let bg = if selected { p.hover } else { p.surface };
+    let category = format_category_label(card.badge);
+    let header_label = if def.term.eq_ignore_ascii_case(&def.headword) {
+        category
+    } else {
+        format!("{category} · {}", def.term)
+    };
+
+    let mut left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .items_start()
+        .child(
+            text(header_label)
+                .font(TextStyle::new(12.0 * scale, 500.0))
+                .color(p.accent)
+                .truncate(),
+        )
+        .child(
+            text(def.headword.clone())
+                .font(TextStyle::new(22.0 * scale, 600.0).lh(27.0 * scale))
+                .color(p.text)
+                .truncate(),
+        );
+
+    if let Some(pron) = &def.pronunciation {
+        left = left.child(
+            text(format!("/{pron}/"))
+                .font(
+                    TextStyle::new(13.0 * scale, 400.0)
+                        .lh(18.0 * scale)
+                        .italic(),
+                )
+                .color(p.text_muted)
+                .truncate(),
+        );
+    }
+
+    if let Some(definition) = &def.definition {
+        left = left.child(
+            text(definition.clone())
+                .font(TextStyle::new(14.0 * scale, 400.0).lh(20.0 * scale))
+                .color(p.text)
+                .wrap(),
+        );
+    } else {
+        left = left.child(
+            text(card.primary.clone())
+                .font(TextStyle::new(14.0 * scale, 400.0).lh(20.0 * scale))
+                .color(p.text)
+                .wrap(),
+        );
+    }
+
+    if let Some(example) = &def.example {
+        left = left.child(
+            text(format!("“{example}”"))
+                .font(
+                    TextStyle::new(13.0 * scale, 400.0)
+                        .lh(18.0 * scale)
+                        .italic(),
+                )
+                .color(p.text_muted)
+                .wrap(),
+        );
+    } else if def.definition.is_none() {
+        left = left.child(
+            text(card.secondary.clone())
+                .font(TextStyle::new(13.0 * scale, 400.0).lh(18.0 * scale))
+                .color(p.text_muted)
+                .wrap(),
+        );
+    }
+
+    left = left.child(spacer());
+
+    let footer = if def.more > 0 {
+        let label = if def.more == 1 {
+            "+1 more sense".to_owned()
+        } else {
+            format!("+{} more senses", def.more)
+        };
+        Some(label)
+    } else if def.definition.is_some() {
+        Some("Enter shows the full entry".to_owned())
+    } else {
+        None
+    };
+    if let Some(footer) = footer {
+        left = left.child(
+            el().px(8.0).py(3.0).radius(5.0).fill(p.badge_bg).child(
+                text(footer)
+                    .font(TextStyle::new(11.5 * scale, 500.0))
+                    .color(p.text_muted),
+            ),
+        );
+    }
+
+    let side = render_definition_side(def, scale, p);
+
+    row()
+        .key("answer-card")
+        .role("option")
+        .label(format!("{}: {}", card.badge, def.headword))
+        .w_full()
+        .padding(16.0)
+        .gap(16.0)
+        .radius(10.0)
+        .fill(bg)
+        .border(1.0, p.border)
+        .hover(p.row_hover(selected))
+        .preserve_focus_on_press(true)
+        .on_press_tx(on_press)
+        .on_double_press_tx(on_double_press)
+        .on_secondary_press(on_secondary_press)
+        .child(left)
+        .child(side)
+}
+
+fn render_definition_side(def: &DefinitionPreview, scale: f32, p: &Palette) -> El {
+    let pos = def
+        .part_of_speech
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("—");
+    let initial = def
+        .headword
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "A".to_owned());
+    let senses = def.more + usize::from(def.definition.is_some());
+    let senses_label = match senses {
+        0 => "No entry".to_owned(),
+        1 => "1 sense".to_owned(),
+        n => format!("{n} senses"),
+    };
+
+    col()
+        .key("definition-side")
+        .w(132.0 * scale)
+        .shrink()
+        .px(12.0 * scale)
+        .py(14.0 * scale)
+        .gap(10.0 * scale)
+        .radius(8.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .items_center()
+        .child(
+            text(pos.to_owned())
+                .font(TextStyle::new(11.5 * scale, 600.0))
+                .color(p.accent)
+                .truncate(),
+        )
+        .child(
+            text(initial)
+                .font(TextStyle::new(36.0 * scale, 600.0).lh(40.0 * scale))
+                .color(p.text),
+        )
+        .child(
+            text(senses_label)
+                .font(TextStyle::new(11.5 * scale, 500.0))
+                .color(p.text_muted),
+        )
 }
 
 fn render_mini_calendar(cal: &CalendarPreview, p: &Palette) -> El {

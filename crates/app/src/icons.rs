@@ -44,11 +44,19 @@ pub enum Glyph {
     Next,        // Notch now playing
     Music,       // Notch now playing, no artwork
     Book,        // Define Word / Dictionary
+    Calendar,    // My Schedule
+    /// Search Emoji & Symbols (kept for the glyph sheet; wired when emoji search ships).
+    #[allow(dead_code)]
+    Smile,
+    /// Category grid filter (kept for the glyph sheet; wired when emoji search ships).
+    #[allow(dead_code)]
+    Grid,
+    Sparkle, // Quick AI
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 39] = [
+    const ALL: [Glyph; 43] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -88,6 +96,10 @@ impl Glyph {
         Glyph::Next,
         Glyph::Music,
         Glyph::Book,
+        Glyph::Calendar,
+        Glyph::Smile,
+        Glyph::Grid,
+        Glyph::Sparkle,
     ];
 }
 
@@ -424,6 +436,15 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
             LineCap::Round,
             color,
         ),
+        Glyph::Calendar => shape.stroke_svg(
+            "M 5 6.5 H 19 V 19.5 H 5 Z \
+             M 5 10.5 H 19 \
+             M 9 4.5 V 8 \
+             M 15 4.5 V 8",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
         Glyph::Activity => shape.stroke_svg(
             "M 3 12 H 7 L 9.5 5 L 14.5 19 L 17 12 H 21",
             stroke_w,
@@ -434,6 +455,36 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
             "M 2.5 12 C 5.2 6.8 8.6 4.8 12 4.8 C 15.4 4.8 18.8 6.8 21.5 12 \
              C 18.8 17.2 15.4 19.2 12 19.2 C 8.6 19.2 5.2 17.2 2.5 12 Z \
              M 4.2 4.2 L 19.8 19.8",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Smile => shape
+            .stroke_svg(
+                "M 20.5 12 A 8.5 8.5 0 1 0 3.5 12 A 8.5 8.5 0 1 0 20.5 12 Z \
+                 M 8.4 14.2 C 9.5 16.4 14.5 16.4 15.6 14.2",
+                stroke_w,
+                LineCap::Round,
+                color,
+            )
+            .fill_svg(&circle_svg(9.1, 9.8, 1.1), color)
+            .fill_svg(&circle_svg(14.9, 9.8, 1.1), color),
+        Glyph::Grid => shape.stroke_svg(
+            "M 5.6 4.2 H 18.4 C 19.3 4.2 20 4.9 20 5.8 V 18.2 \
+             C 20 19.1 19.3 19.8 18.4 19.8 H 5.6 \
+             C 4.7 19.8 4 19.1 4 18.2 V 5.8 \
+             C 4 4.9 4.7 4.2 5.6 4.2 Z \
+             M 9.3 4.2 V 19.8 \
+             M 14.7 4.2 V 19.8 \
+             M 4 9.4 H 20 \
+             M 4 14.6 H 20",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Sparkle => shape.stroke_svg(
+            "M 11 4.2 L 13.1 10.1 L 19 12.2 L 13.1 14.3 L 11 20.2 L 8.9 14.3 L 3 12.2 L 8.9 10.1 Z \
+             M 18.2 3.5 L 19 5.5 L 21 6.3 L 19 7.1 L 18.2 9.1 L 17.4 7.1 L 15.4 6.3 L 17.4 5.5 Z",
             stroke_w,
             LineCap::Round,
             color,

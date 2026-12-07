@@ -18,8 +18,8 @@ use nucleo_matcher::{Config, Matcher};
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Color, Cursor, Cx, DisplayTarget, El, GpuMemoryPolicy,
     Key, KeyEvent, LineFill, MacWindowOptions, OverlayPlacement, Phase, ResizeEdge, ScrollSpec,
-    Shortcut, ShortcutError, ShortcutId, Span, TextEdit, TextStyle, Tx, WindowHandle,
-    WindowOptions, WindowSpec, col, el, row, spacer, text, text_input,
+    Shortcut, ShortcutId, Span, TextEdit, TextStyle, Tx, WindowHandle, WindowOptions, WindowSpec,
+    col, el, row, spacer, text, text_input,
 };
 
 use crate::icons::{Glyph, render_glyph};
@@ -40,7 +40,7 @@ pub(crate) const NOTES_TILE: usize = 5;
 pub struct NotesLink {
     pub store: Arc<Mutex<NoteStore>>,
     pub handle: AppHandle<NotesState>,
-    pub shortcut_id: Arc<Mutex<Option<ShortcutId>>>,
+    pub shortcut_id: Arc<Mutex<Option<(Shortcut, ShortcutId)>>>,
 }
 
 impl NotesLink {
@@ -88,52 +88,16 @@ impl NotesLink {
 /// Registers `next` as the notes toggle, replacing the previous binding atomically.
 pub fn rebind_notes_shortcut(
     handle: &AppHandle<NotesState>,
-    slot: &Mutex<Option<ShortcutId>>,
+    slot: &Mutex<Option<(Shortcut, ShortcutId)>>,
     next: Option<&Shortcut>,
 ) -> Result<(), String> {
-    let tolerate = |err: &ShortcutError| {
-        matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
-    };
-    let new_id = match next {
-        Some(sc) => match handle.register_shortcut(sc.clone(), toggle_notes) {
-            Ok(id) => Some(id),
-            Err(err) if tolerate(&err) => None,
-            Err(err) => return Err(describe_shortcut_error(handle, &err, sc)),
-        },
-        None => None,
-    };
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = guard.take()
-        && let Err(err) = handle.unregister_shortcut(old)
-        && !tolerate(&err)
-    {
-        if let Some(id) = new_id {
-            let _ = handle.unregister_shortcut(id);
-        }
-        *guard = Some(old);
-        return Err("Could not release the previous Notes shortcut.".to_owned());
-    }
-    *guard = new_id;
-    Ok(())
-}
-
-fn describe_shortcut_error(
-    handle: &AppHandle<NotesState>,
-    err: &ShortcutError,
-    sc: &Shortcut,
-) -> String {
-    let chord = sc.keycaps().join("");
-    match err {
-        ShortcutError::Conflict => match handle.shortcut_owner(sc) {
-            Some(owner) => format!("{chord} is used by {owner}."),
-            None => format!("{chord} is already in use."),
-        },
-        ShortcutError::InvalidAccelerator(_) if sc.require_modifier().is_err() => {
-            "Add ⌘, ⌃, or ⌥ modifier.".to_owned()
-        }
-        ShortcutError::Unsupported => "Global shortcuts are unsupported here.".to_owned(),
-        _ => format!("{chord} could not be registered."),
-    }
+    crate::shortcut_ui::rebind_shortcut_slot(
+        handle,
+        slot,
+        next,
+        toggle_notes,
+        "Could not release the previous Notes shortcut.",
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -920,10 +884,10 @@ fn render_titlebar(s: &NotesState, p: &Palette) -> El {
 }
 
 /// Inline spans, strikethrough ranges and full-width line fills for one body.
-type Decorations = (Vec<Span>, Vec<(usize, usize, Option<Color>)>, Vec<LineFill>);
+pub(crate) type Decorations = (Vec<Span>, Vec<(usize, usize, Option<Color>)>, Vec<LineFill>);
 
 /// Spans, strikes and line fills for the markdown-lite styling of `body`.
-fn markdown_decorations(body: &str, font_size: f32, p: &Palette) -> Decorations {
+pub(crate) fn markdown_decorations(body: &str, font_size: f32, p: &Palette) -> Decorations {
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     let mut fills = Vec::new();
@@ -2022,11 +1986,12 @@ pub(crate) fn notes_window_spec(
 }
 
 /// Registers the saved toggle hotkey at launch (errors are surfaced in Settings → Notes).
-pub(crate) fn register_startup_shortcut(link: &NotesLink) {
+pub(crate) fn register_startup_shortcut(link: &NotesLink) -> Result<(), String> {
     let raw = link.settings().shortcut;
     if let Ok(sc) = raw.trim().parse::<Shortcut>() {
-        let _ = link.rebind_shortcut(Some(&sc));
+        link.rebind_shortcut(Some(&sc))?;
     }
+    Ok(())
 }
 
 /// A link to a never-shown notes app over an in-memory store (unit tests).

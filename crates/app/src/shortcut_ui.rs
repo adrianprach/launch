@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use rune::{
     AppHandle, El, Mods, PhysicalInput, PhysicalKeyCode, Shortcut, ShortcutError, ShortcutId,
@@ -152,11 +153,6 @@ impl ShortcutRecorderModel {
                 if let Err(err) = shortcut.require_modifier() {
                     self.error = Some(friendly_shortcut_error(&err, Some(&shortcut)));
                     self.refused = Some(shortcut);
-                    return RecorderStep::Consumed;
-                }
-
-                if self.shortcut.as_ref() == Some(&shortcut) && !self.unregistered {
-                    self.finish(Some(shortcut), Ok(()));
                     return RecorderStep::Consumed;
                 }
 
@@ -400,9 +396,94 @@ fn recorder_impl<S: 'static>(
 
 #[derive(Default)]
 pub struct ShortcutRegistry {
-    app_ids: HashMap<AppShortcutSlot, ShortcutId>,
-    snippet_ids: HashMap<String, ShortcutId>,
-    command_ids: HashMap<String, ShortcutId>,
+    app_ids: HashMap<AppShortcutSlot, (Shortcut, ShortcutId)>,
+    snippet_ids: HashMap<String, (Shortcut, ShortcutId)>,
+    command_ids: HashMap<String, (Shortcut, ShortcutId)>,
+}
+
+fn rebind_map_entry<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, (Shortcut, ShortcutId)>,
+    handle: &AppHandle<Launcher>,
+    key: K,
+    next: Option<&Shortcut>,
+    register: impl FnOnce(Shortcut) -> Result<ShortcutId, ShortcutError>,
+) -> Result<(), String> {
+    if let Some(shortcut) = next
+        && map.get(&key).is_some_and(|(bound, _)| bound == shortcut)
+    {
+        return Ok(());
+    }
+
+    let new_binding = if let Some(shortcut) = next {
+        match register(shortcut.clone()) {
+            Ok(id) => Some((shortcut.clone(), id)),
+            Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
+            Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
+        }
+    } else {
+        None
+    };
+
+    if let Some((old_sc, old_id)) = map.remove(&key)
+        && let Err(err) = handle.unregister_shortcut(old_id)
+    {
+        if let Some((_, new_id)) = new_binding {
+            let _ = handle.unregister_shortcut(new_id);
+        }
+        if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
+            map.insert(key, (old_sc, old_id));
+            return Err(format_register_error(handle, &err, next));
+        }
+    }
+
+    if let Some(binding) = new_binding {
+        map.insert(key, binding);
+    }
+    Ok(())
+}
+
+/// Rebinds a mutex-held `(Shortcut, ShortcutId)` slot without holding the mutex across Rune IPC.
+pub(crate) fn rebind_shortcut_slot<S: 'static>(
+    handle: &AppHandle<S>,
+    slot: &Mutex<Option<(Shortcut, ShortcutId)>>,
+    next: Option<&Shortcut>,
+    handler: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
+    unregister_err_msg: &str,
+) -> Result<(), String> {
+    let tolerate = |err: &ShortcutError| {
+        matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
+    };
+    if let Some(sc) = next {
+        let already_bound = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(bound, _)| bound == sc);
+        if already_bound {
+            return Ok(());
+        }
+    }
+    let new_binding = match next {
+        Some(sc) => match handle.register_shortcut(sc.clone(), handler) {
+            Ok(id) => Some((sc.clone(), id)),
+            Err(err) if tolerate(&err) => None,
+            Err(err) => return Err(format_register_error(handle, &err, Some(sc))),
+        },
+        None => None,
+    };
+    let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((old_sc, old_id)) = old
+        && let Err(err) = handle.unregister_shortcut(old_id)
+        && !tolerate(&err)
+    {
+        if let Some((_, new_id)) = new_binding {
+            let _ = handle.unregister_shortcut(new_id);
+        }
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((old_sc, old_id));
+        return Err(unregister_err_msg.to_owned());
+    }
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = new_binding;
+    Ok(())
 }
 
 impl ShortcutRegistry {
@@ -412,44 +493,18 @@ impl ShortcutRegistry {
         slot: AppShortcutSlot,
         next: Option<&Shortcut>,
     ) -> Result<(), String> {
-        let new_id =
-            if let Some(shortcut) = next {
-                let res =
-                    match slot {
-                        AppShortcutSlot::Launcher => {
-                            handle.register_shortcut(shortcut.clone(), crate::toggle_launcher)
-                        }
-                        AppShortcutSlot::Clipboard => handle
-                            .register_shortcut(shortcut.clone(), crate::open_clipboard_launcher),
-                        AppShortcutSlot::Snippets => handle
-                            .register_shortcut(shortcut.clone(), crate::open_snippets_launcher),
-                        AppShortcutSlot::Caffeinate => handle
-                            .register_shortcut(shortcut.clone(), crate::toggle_caffeinate_launcher),
-                    };
-                match res {
-                    Ok(id) => Some(id),
-                    Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
-                    Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
-                }
-            } else {
-                None
-            };
-
-        if let Some(old_id) = self.app_ids.remove(&slot)
-            && let Err(err) = handle.unregister_shortcut(old_id)
-        {
-            if let Some(new_id) = new_id {
-                let _ = handle.unregister_shortcut(new_id);
+        rebind_map_entry(&mut self.app_ids, handle, slot, next, |sc| match slot {
+            AppShortcutSlot::Launcher => handle.register_shortcut(sc, crate::toggle_launcher),
+            AppShortcutSlot::Clipboard => {
+                handle.register_shortcut(sc, crate::open_clipboard_launcher)
             }
-            if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
-                return Err(format_register_error(handle, &err, next));
+            AppShortcutSlot::Snippets => {
+                handle.register_shortcut(sc, crate::open_snippets_launcher)
             }
-        }
-
-        if let Some(id) = new_id {
-            self.app_ids.insert(slot, id);
-        }
-        Ok(())
+            AppShortcutSlot::Caffeinate => {
+                handle.register_shortcut(sc, crate::toggle_caffeinate_launcher)
+            }
+        })
     }
 
     pub fn rebind_snippet(
@@ -458,38 +513,22 @@ impl ShortcutRegistry {
         snippet_id: &str,
         next: Option<&Shortcut>,
     ) -> Result<(), String> {
-        let new_id = if let Some(shortcut) = next {
-            let target_id = snippet_id.to_owned();
-            match handle.register_shortcut(shortcut.clone(), move |launcher, tx| {
-                launcher.trigger_snippet_by_shortcut(&target_id, tx);
-            }) {
-                Ok(id) => Some(id),
-                Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
-                Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
-            }
-        } else {
-            None
-        };
-
-        if let Some(old_id) = self.snippet_ids.remove(snippet_id)
-            && let Err(err) = handle.unregister_shortcut(old_id)
-        {
-            if let Some(new_id) = new_id {
-                let _ = handle.unregister_shortcut(new_id);
-            }
-            if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
-                return Err(format_register_error(handle, &err, next));
-            }
-        }
-
-        if let Some(id) = new_id {
-            self.snippet_ids.insert(snippet_id.to_owned(), id);
-        }
-        Ok(())
+        let target_id = snippet_id.to_owned();
+        rebind_map_entry(
+            &mut self.snippet_ids,
+            handle,
+            snippet_id.to_owned(),
+            next,
+            |sc| {
+                handle.register_shortcut(sc, move |launcher, tx| {
+                    launcher.trigger_snippet_by_shortcut(&target_id, tx);
+                })
+            },
+        )
     }
 
     pub fn unregister_snippet(&mut self, handle: &AppHandle<Launcher>, snippet_id: &str) {
-        if let Some(old_id) = self.snippet_ids.remove(snippet_id) {
+        if let Some((_, old_id)) = self.snippet_ids.remove(snippet_id) {
             let _ = handle.unregister_shortcut(old_id);
         }
     }
@@ -500,38 +539,22 @@ impl ShortcutRegistry {
         command_id: &str,
         next: Option<&Shortcut>,
     ) -> Result<(), String> {
-        let new_id = if let Some(shortcut) = next {
-            let target_id = command_id.to_owned();
-            match handle.register_shortcut(shortcut.clone(), move |launcher, tx| {
-                launcher.trigger_command_by_shortcut(&target_id, tx);
-            }) {
-                Ok(id) => Some(id),
-                Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
-                Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
-            }
-        } else {
-            None
-        };
-
-        if let Some(old_id) = self.command_ids.remove(command_id)
-            && let Err(err) = handle.unregister_shortcut(old_id)
-        {
-            if let Some(new_id) = new_id {
-                let _ = handle.unregister_shortcut(new_id);
-            }
-            if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
-                return Err(format_register_error(handle, &err, next));
-            }
-        }
-
-        if let Some(id) = new_id {
-            self.command_ids.insert(command_id.to_owned(), id);
-        }
-        Ok(())
+        let target_id = command_id.to_owned();
+        rebind_map_entry(
+            &mut self.command_ids,
+            handle,
+            command_id.to_owned(),
+            next,
+            |sc| {
+                handle.register_shortcut(sc, move |launcher, tx| {
+                    launcher.trigger_command_by_shortcut(&target_id, tx);
+                })
+            },
+        )
     }
 
     pub fn unregister_command(&mut self, handle: &AppHandle<Launcher>, command_id: &str) {
-        if let Some(old_id) = self.command_ids.remove(command_id) {
+        if let Some((_, old_id)) = self.command_ids.remove(command_id) {
             let _ = handle.unregister_shortcut(old_id);
         }
     }
@@ -566,8 +589,8 @@ fn friendly_shortcut_error(error: &ShortcutError, shortcut: Option<&Shortcut>) -
     }
 }
 
-fn format_register_error(
-    handle: &AppHandle<Launcher>,
+pub(crate) fn format_register_error<S: 'static>(
+    handle: &AppHandle<S>,
     error: &ShortcutError,
     shortcut: Option<&Shortcut>,
 ) -> String {

@@ -1,11 +1,14 @@
+pub mod ai;
 pub mod notch;
 pub mod raycast_import;
 pub mod release;
 pub mod theme_file;
 
+pub use ai::{AiProviderPreset, AiSettings, DEFAULT_AI_RETENTION_DAYS, DEFAULT_AI_SYSTEM_PROMPT};
 pub use notch::{
-    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchDisplays, NotchItem,
-    NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget, NotchWithoutNotch,
+    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchColorVariant,
+    NotchDisplays, NotchItem, NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget,
+    NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
 
@@ -265,6 +268,14 @@ pub enum Action {
     OpenPorts,
     /// Open the dictionary screen.
     Define,
+    /// Open My Schedule (Calendar.app events for the next week).
+    MySchedule,
+    /// Open the Emoji & Symbols picker.
+    SearchEmoji,
+    /// Open Quick AI chat.
+    QuickAi,
+    /// Browse saved Quick AI conversations.
+    SearchAiChats,
     SystemCommand(SystemCommand),
 }
 
@@ -802,6 +813,8 @@ pub struct UserPrefs {
     pub caffeinate_shortcut: String,
     // Virtual notch
     pub notch: NotchSettings,
+    // Quick AI
+    pub ai: AiSettings,
 }
 
 impl UserPrefs {
@@ -852,6 +865,7 @@ impl Default for UserPrefs {
             caffeinate_keep_display_awake: true,
             caffeinate_shortcut: String::new(),
             notch: NotchSettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -1048,6 +1062,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
             Some(notch)
         })
         .unwrap_or(defaults.notch);
+    let ai = obj
+        .get("ai")
+        .and_then(|v| serde_json::from_value::<AiSettings>(v.clone()).ok())
+        .map(AiSettings::sanitized)
+        .unwrap_or(defaults.ai);
 
     UserPrefs {
         theme,
@@ -1089,6 +1108,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         caffeinate_keep_display_awake,
         caffeinate_shortcut,
         notch,
+        ai,
     }
 }
 
@@ -1137,6 +1157,7 @@ struct SettingsFile<'a> {
     caffeinate_keep_display_awake: bool,
     caffeinate_shortcut: &'a str,
     notch: &'a NotchSettings,
+    ai: &'a AiSettings,
 }
 
 /// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
@@ -1191,6 +1212,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         caffeinate_keep_display_awake: prefs.caffeinate_keep_display_awake,
         caffeinate_shortcut: &prefs.caffeinate_shortcut,
         notch: &prefs.notch,
+        ai: &prefs.ai,
     };
     let mut body = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
     body.push('\n');
@@ -1446,8 +1468,10 @@ mod prefs_tests {
                 open_on: NotchOpenOn::Click,
                 show_snippets: true,
                 without_notch: NotchWithoutNotch::Hide,
+                color_variant: NotchColorVariant::Tinted,
                 ..NotchSettings::default()
             },
+            ai: AiSettings::default(),
         };
 
         save_prefs(&dir, &prefs).unwrap();
@@ -1888,6 +1912,32 @@ mod prefs_tests {
         cal.first_weekday_mon0 = 5; // Saturday
         cal.week_start = WeekStart::Sunday;
         assert_eq!(cal.first_weekday_col0(), 6);
+    }
+
+    #[test]
+    fn save_and_load_round_trips_ai_prefs() {
+        let dir = temp_dir("ai-prefs");
+        let mut prefs = UserPrefs::default();
+        assert!(!prefs.ai.enabled);
+        prefs.ai = AiSettings {
+            enabled: true,
+            provider: AiProviderPreset::OpenRouter,
+            base_url: "https://openrouter.ai/api/v1/".to_owned(),
+            model: "  anthropic/claude-sonnet-4 ".to_owned(),
+            system_prompt: "Be brief.".to_owned(),
+            save_history: false,
+            retention_days: 7,
+        };
+        save_prefs(&dir, &prefs).unwrap();
+        let loaded = load_prefs(&dir);
+        assert!(loaded.ai.enabled);
+        assert_eq!(loaded.ai.provider, AiProviderPreset::OpenRouter);
+        assert_eq!(loaded.ai.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(loaded.ai.model, "anthropic/claude-sonnet-4");
+        assert_eq!(loaded.ai.system_prompt, "Be brief.");
+        assert!(!loaded.ai.save_history);
+        assert_eq!(loaded.ai.retention_days, 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

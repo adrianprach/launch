@@ -30,6 +30,10 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Launch uses Apple Events when you trigger macOS system commands such as Log Out, Restart, Shut Down, Sleep, or Empty Trash, and to show what Music or Spotify is playing in the notch and skip or pause tracks.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Launch shows your upcoming Calendar events in My Schedule.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Launch shows your upcoming Calendar events in My Schedule.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
