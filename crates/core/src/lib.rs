@@ -778,6 +778,15 @@ pub fn default_app_search_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// The launcher panel's default width, and the range dragging its edges allows (points).
+pub const LAUNCHER_DEFAULT_WIDTH: u32 = 750;
+pub const LAUNCHER_MIN_WIDTH: u32 = 560;
+pub const LAUNCHER_MAX_WIDTH: u32 = 1600;
+
+pub fn clamp_launcher_width(width: u32) -> u32 {
+    width.clamp(LAUNCHER_MIN_WIDTH, LAUNCHER_MAX_WIDTH)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserPrefs {
     pub theme: ThemeRef,
@@ -799,6 +808,8 @@ pub struct UserPrefs {
     pub text_scale: TextScale,
     pub window_mode: WindowMode,
     pub window_position: WindowPosition,
+    /// The launcher panel's width in points, set by dragging its side edges.
+    pub launcher_width: u32,
     pub pop_to_root_secs: u32,
     pub nav_style: NavStyle,
     // Clipboard
@@ -859,6 +870,7 @@ impl Default for UserPrefs {
             show_menu_bar: true,
             text_scale: TextScale::Default,
             window_mode: WindowMode::Default,
+            launcher_width: LAUNCHER_DEFAULT_WIDTH,
             window_position: WindowPosition::Cursor,
             pop_to_root_secs: 60,
             nav_style: NavStyle::Arrows,
@@ -1001,6 +1013,10 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let window_position = json_str(obj, "window_position")
         .and_then(WindowPosition::from_id)
         .unwrap_or(defaults.window_position);
+    let launcher_width = json_u64(obj, "launcher_width")
+        .and_then(|v| u32::try_from(v).ok())
+        .map(clamp_launcher_width)
+        .unwrap_or(defaults.launcher_width);
     let pop_to_root_secs = json_u64(obj, "pop_to_root_secs")
         .and_then(|v| u32::try_from(v).ok())
         .map(|s| s.min(86_400))
@@ -1103,6 +1119,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         text_scale,
         window_mode,
         window_position,
+        launcher_width,
         pop_to_root_secs,
         nav_style,
         clipboard_primary,
@@ -1152,6 +1169,7 @@ struct SettingsFile<'a> {
     text_scale: TextScale,
     window_mode: WindowMode,
     window_position: WindowPosition,
+    launcher_width: u32,
     pop_to_root_secs: u32,
     nav_style: NavStyle,
     clipboard_primary: ClipboardPrimaryAction,
@@ -1203,6 +1221,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         text_scale: prefs.text_scale,
         window_mode: prefs.window_mode,
         window_position: prefs.window_position,
+        launcher_width: clamp_launcher_width(prefs.launcher_width),
         pop_to_root_secs: prefs.pop_to_root_secs.min(86_400),
         nav_style: prefs.nav_style,
         clipboard_primary: prefs.clipboard_primary,
@@ -1459,6 +1478,7 @@ mod prefs_tests {
             text_scale: TextScale::Large,
             window_mode: WindowMode::Compact,
             window_position: WindowPosition::Top,
+            launcher_width: 900,
             pop_to_root_secs: 300,
             nav_style: NavStyle::Vim,
             clipboard_primary: ClipboardPrimaryAction::Copy,

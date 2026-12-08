@@ -63,11 +63,11 @@ use launch_snippets::{
 use nucleo_matcher::{Config, Matcher};
 use rune::tok;
 use rune::{
-    Align, AnyWindowSpec, App, AppHandle, AppSpec, ClipboardContent, ClipboardImage, Color, Cx,
-    DisplayTarget, DragItem, DragOutcome, El, GpuMemoryPolicy, GrowthSpec, Image, ImageCache, Key,
-    KeyEvent, Latest, OverlayPlacement, RunOptions, ScreenEdge, ScrollSpec, Shortcut, SurfaceFit,
-    TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowOptions,
-    WindowSpec, col, el, row, spacer, text, text_input,
+    Align, AnyWindowSpec, App, AppHandle, AppSpec, ClipboardContent, ClipboardImage, Color, Cursor,
+    Cx, DisplayTarget, Drag, DragItem, DragOutcome, El, GpuMemoryPolicy, GrowthSpec, Image,
+    ImageCache, Key, KeyEvent, Latest, OverlayPlacement, Phase, RunOptions, ScreenEdge, ScrollSpec,
+    Shortcut, SurfaceFit, TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+    Waker, WindowOptions, WindowSpec, col, el, row, spacer, text, text_input,
 };
 
 use ai_view::{AI_TILE, AiSubview, AiUi};
@@ -84,7 +84,9 @@ use shortcut_ui::{AppShortcutSlot, ShortcutRecorderModel, ShortcutRegistry, form
 use snippets_view::{SnippetArgPrompt, SnippetEditorState, SnippetSubview};
 use theme::{Palette, ThemeCache, list_available_themes};
 
-pub(crate) const LAUNCHER_WIDTH: f32 = 750.0;
+/// The default panel width (the user can drag it wider or narrower; see `launcher_width`).
+#[cfg(test)]
+pub(crate) const LAUNCHER_WIDTH: f32 = launch_core::LAUNCHER_DEFAULT_WIDTH as f32;
 pub(crate) const LAUNCHER_HEIGHT: f32 = 474.0;
 /// The panel grows to this while clipboard Quick Look is open, so images read larger. It
 /// still fits a 13" MacBook's visible area; Rune keeps the frame on screen.
@@ -425,6 +427,8 @@ pub struct Launcher {
     /// The panel's frame in global screen points (`El::on_screen_layout`), so Quick Look can
     /// grow it around its centre.
     screen_rect: Cell<Option<[f32; 4]>>,
+    /// While a side edge is dragged: the width and pointer x (screen points) at the press.
+    width_drag: Option<(f32, f32)>,
     pub(crate) theme_cache: RefCell<ThemeCache>,
     last_system_dark: Cell<bool>,
     pub(crate) clipboard_query: TextEdit,
@@ -1084,6 +1088,7 @@ impl Launcher {
         let seen_ql_rev = ql_link.revision();
         let seen_caff_rev = caffeine.revision();
         let seen_ai_rev = ai_revision.load(Ordering::Acquire);
+        let initial_width = launch_core::clamp_launcher_width(prefs.launcher_width) as f32;
         Self {
             mode: LauncherMode::Root,
             query,
@@ -1108,8 +1113,9 @@ impl Launcher {
             persist_prefs,
             recents,
             last_hidden_at: None,
-            last_window_size: Cell::new((LAUNCHER_WIDTH, LAUNCHER_HEIGHT)),
+            last_window_size: Cell::new((initial_width, LAUNCHER_HEIGHT)),
             screen_rect: Cell::new(None),
+            width_drag: None,
             theme_cache: RefCell::new(ThemeCache::default()),
             last_system_dark: Cell::new(true),
             clipboard_query: TextEdit::new(""),
@@ -1229,8 +1235,80 @@ impl Launcher {
         if self.clip_zoom_active() {
             (CLIP_ZOOM_WIDTH, CLIP_ZOOM_HEIGHT)
         } else {
-            (LAUNCHER_WIDTH, self.target_launcher_height())
+            (self.launcher_width(), self.target_launcher_height())
         }
+    }
+
+    /// The panel's width: the user's (dragged) width, kept inside the display it is on.
+    pub(crate) fn launcher_width(&self) -> f32 {
+        let width = launch_core::clamp_launcher_width(self.prefs.launcher_width) as f32;
+        width.min(self.display_width_limit())
+    }
+
+    /// The widest the panel may be on its display (40 pt short of the edges); unlimited until
+    /// the panel knows where it is.
+    fn display_width_limit(&self) -> f32 {
+        let Some([x, y, w, _]) = self.screen_rect.get() else {
+            return f32::INFINITY;
+        };
+        let center_x = x + w / 2.0;
+        rune::displays()
+            .into_iter()
+            .find_map(|d| {
+                let [bx, by, bw, bh] = d.native_bounds().map(|v| v as f32);
+                (center_x >= bx && center_x < bx + bw && y >= by && y < by + bh)
+                    .then_some(bw - 40.0)
+            })
+            .unwrap_or(f32::INFINITY)
+            .max(launch_core::LAUNCHER_MIN_WIDTH as f32)
+    }
+
+    /// Dragging either side edge resizes the panel around its centre, so both edges follow
+    /// the pointer. A double-click restores the default width. The width is saved on release.
+    fn drag_launcher_width(&mut self, right: bool, d: &Drag, tx: &mut Tx) {
+        // Screen points: the panel moves while it grows, so window-relative travel would drift.
+        let pointer_x = d
+            .screen_point()
+            .map_or(d.start_x + d.dx, |(px, _)| px as f32 / tx.scale());
+        match d.phase {
+            Phase::Down if d.clicks >= 2 => {
+                self.width_drag = None;
+                self.set_launcher_width(launch_core::LAUNCHER_DEFAULT_WIDTH, tx);
+                self.save_launcher_width();
+            }
+            Phase::Down => self.width_drag = Some((self.launcher_width(), pointer_x)),
+            Phase::Move => {
+                let Some((start_w, start_x)) = self.width_drag else {
+                    return;
+                };
+                let travel = pointer_x - start_x;
+                let width = start_w + if right { 2.0 * travel } else { -2.0 * travel };
+                let width = width
+                    .min(self.display_width_limit())
+                    .max(launch_core::LAUNCHER_MIN_WIDTH as f32);
+                self.set_launcher_width(width.round() as u32, tx);
+            }
+            Phase::Up => {
+                if self.width_drag.take().is_some() {
+                    self.save_launcher_width();
+                }
+            }
+        }
+    }
+
+    fn set_launcher_width(&mut self, width: u32, tx: &mut Tx) {
+        self.prefs.launcher_width = launch_core::clamp_launcher_width(width);
+        self.sync_window_size(tx);
+    }
+
+    fn save_launcher_width(&mut self) {
+        let width = self.prefs.launcher_width;
+        if self.persist_prefs {
+            let _ = save_prefs(&self.data_dir, &self.prefs);
+        }
+        // Settings keeps its own copy of the prefs and saves it whole; keep it current.
+        self.settings
+            .update(move |st, _| st.prefs.launcher_width = width);
     }
 
     pub(crate) fn sync_window_size(&self, tx: &mut Tx) {
@@ -1239,7 +1317,8 @@ impl Launcher {
         if (last_w - target_w).abs() > 0.5 || (last_h - target_h).abs() > 0.5 {
             self.last_window_size.set((target_w, target_h));
             if (last_w - target_w).abs() > 0.5 {
-                // Entering or leaving Quick Look: grow/shrink around the panel's centre.
+                // Entering or leaving Quick Look, or an edge drag: grow/shrink around the
+                // panel's centre.
                 self.place_centered((target_w, target_h));
             }
             // Always jump: a spring can overshoot below the launcher width and get left there
@@ -5299,10 +5378,54 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         .h_full()
         .on_screen_layout(|s: &mut Launcher, rect| s.screen_rect.set(Some(rect)))
         .child(base);
+    if !s.clip_zoom_active() {
+        root = root
+            .child(render_width_handle(false))
+            .child(render_width_handle(true));
+    }
     if let Some(overlay) = render_action_panel_overlay(s, &p) {
         root = root.child(overlay);
     }
     root
+}
+
+/// A query field that grows from one line to `QUERY_MAX_LINES` as the text wraps, then
+/// scrolls. Key and handlers must already be on `field`.
+pub(crate) fn wrapping_query_field(field: El) -> El {
+    el().grow(1.0)
+        .min_w(0.0)
+        .child(rune::auto_grow(field, 1, QUERY_MAX_LINES))
+}
+
+/// Vertical padding that keeps a one-line query field centred in a `header_h` header.
+pub(crate) fn query_field_pad_y(header_h: f32, scale: f32) -> f32 {
+    ((header_h - 24.0 * scale) / 2.0).max(0.0).floor()
+}
+
+pub(crate) const QUERY_MAX_LINES: usize = 4;
+
+/// An invisible strip along a side edge that resizes the panel's width when dragged.
+fn render_width_handle(right: bool) -> El {
+    let (left, right_pin) = if right {
+        (None, Some(0.0))
+    } else {
+        (Some(0.0), None)
+    };
+    el().key(if right {
+        "launcher-resize-right"
+    } else {
+        "launcher-resize-left"
+    })
+    .role("separator")
+    .label("Resize launcher width")
+    .w(6.0)
+    .pin(left, Some(12.0), right_pin, Some(12.0))
+    .paint_order(60)
+    .cursor(Cursor::ResizeEw)
+    .no_window_drag()
+    .on_drag(move |s: &mut Launcher, d: &mut Drag, tx: &mut Tx| {
+        s.drag_launcher_width(right, d, tx);
+    })
 }
 
 fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -5615,8 +5738,6 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     )
     .key("query")
     .label("Search apps, snippets, math, or dates")
-    .single_line()
-    .grow(1.0)
     .color(p.text)
     .placeholder("Search apps, snippets, math, or dates…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.query)
@@ -5626,11 +5747,14 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     })
     .on_input_key(handle_root_key)
     .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
+    // Long queries (often a question for Quick AI) wrap onto up to four lines, then scroll.
+    let field = wrapping_query_field(field);
 
     let prompt = s.ql.prompt.as_ref();
     let mut header = row()
         .key("header")
-        .h(header_h)
+        .min_h(header_h)
+        .py(query_field_pad_y(header_h, scale))
         .px(18.0)
         .gap(10.0)
         .center_y()
@@ -6469,6 +6593,25 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "now in tokyo + 3h", true);
                 }),
+                ("long-query", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(
+                        s,
+                        "how do I convert a list of timestamps from UTC into each teammate's \
+                         local time zone and then group the meetings so nobody gets a call \
+                         before nine in the morning",
+                        true,
+                    );
+                }),
+                ("quick-ai-long-prompt", |s| {
+                    ai_view::load_ai_chat_scene(s);
+                    s.ai.input = TextEdit::new(
+                        "Rewrite this paragraph so it reads more naturally, keeps every number \
+                         and name exactly as written, and fits in about half the length without \
+                         losing the main point about the release schedule",
+                    );
+                    s.ai.input.focused = true;
+                }),
                 ("clock-country", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "time in usa", true);
@@ -6603,7 +6746,10 @@ fn main() {
             ],
             ..AppSpec::new(
                 "Launch",
-                (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+                (
+                    launch_core::clamp_launcher_width(initial_prefs.launcher_width) as f32,
+                    LAUNCHER_HEIGHT,
+                ),
                 || unreachable!(),
                 launcher_view,
             )
@@ -8965,6 +9111,54 @@ mod tests {
         });
         rt.frame(0.08);
         assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn dragging_a_side_edge_resizes_the_launcher_width() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.016);
+        let y = LAUNCHER_HEIGHT / 2.0;
+
+        // Right edge 50 pt outwards: both sides grow, so the panel is 100 pt wider.
+        let x = LAUNCHER_WIDTH - 3.0;
+        rt.pointer_down(x, y);
+        rt.frame(0.032);
+        rt.pointer_move(x + 25.0, y);
+        rt.frame(0.048);
+        rt.pointer_move(x + 50.0, y);
+        rt.frame(0.064);
+        rt.pointer_up(x + 50.0, y);
+        rt.frame(0.08);
+        assert_eq!(rt.state.prefs.launcher_width, 850);
+        assert_eq!(rt.state.last_window_size.get().0, 850.0);
+        assert!(rt.state.width_drag.is_none());
+
+        // Left edge far inwards stops at the minimum width.
+        rt.pointer_down(3.0, y);
+        rt.frame(0.1);
+        rt.pointer_move(400.0, y);
+        rt.frame(0.116);
+        rt.pointer_up(400.0, y);
+        rt.frame(0.132);
+        assert_eq!(
+            rt.state.prefs.launcher_width,
+            launch_core::LAUNCHER_MIN_WIDTH
+        );
+
+        // A double-click restores the default.
+        rt.update(|s, tx| s.set_launcher_width(1200, tx));
+        rt.frame(0.148);
+        pointer_double_click(&mut rt, 3.0, y);
+        assert_eq!(
+            rt.state.prefs.launcher_width,
+            launch_core::LAUNCHER_DEFAULT_WIDTH
+        );
     }
 
     #[test]

@@ -1193,18 +1193,19 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
     )
     .key("ai-input")
     .label("Ask AI")
-    .single_line()
-    .grow(1.0)
     .color(p.text)
     .placeholder(placeholder, p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.ai.input)
     .on_input_key(handle_ai_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_ai_chat_action(tx));
+    // Long prompts wrap (⇧↵ adds a line) instead of scrolling sideways.
+    let field = crate::wrapping_query_field(field);
 
     let history_count = s.ai.store.lock().unwrap_or_else(|e| e.into_inner()).len();
     let mut header = row()
         .key("ai-header")
-        .h(header_h)
+        .min_h(header_h)
+        .py(crate::query_field_pad_y(header_h, scale))
         .px(18.0)
         .gap(10.0)
         .center_y()
