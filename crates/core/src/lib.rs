@@ -393,6 +393,20 @@ pub struct AnswerCard {
     pub calendar: Option<CalendarPreview>,
     /// The dictionary card's details, for `AnswerKind::Definition`.
     pub definition: Option<DefinitionPreview>,
+    /// One clock per zone when a world-clock place spans several (`time in usa`); empty
+    /// otherwise.
+    pub zones: Vec<ZoneClock>,
+}
+
+/// One row of a multi-zone world clock card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneClock {
+    /// "New York".
+    pub place: String,
+    /// "10:42 PM".
+    pub time: String,
+    /// "UTC−5 · 3h behind", with the weekday first when it differs from yours.
+    pub detail: String,
 }
 
 /// What a dictionary answer card shows. `definition` is `None` when the dictionary had no

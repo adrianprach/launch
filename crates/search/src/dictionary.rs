@@ -122,6 +122,7 @@ fn not_found_card(term: &str) -> AnswerCard {
         secondary: "Enter searches Dictionary.app".to_owned(),
         copy_value: term.to_owned(),
         alt_copy_value: None,
+        zones: Vec::new(),
         calendar: None,
         definition: Some(DefinitionPreview {
             term: term.to_owned(),
@@ -375,6 +376,7 @@ impl Entry {
             secondary: secondary.join(" · "),
             copy_value: primary,
             alt_copy_value: Some(self.to_plain_text()),
+            zones: Vec::new(),
             calendar: None,
             definition: Some(DefinitionPreview {
                 term: term.to_owned(),

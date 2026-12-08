@@ -4,6 +4,7 @@ pub mod calendar;
 pub mod currency;
 pub mod dictionary;
 pub mod emoji;
+mod timezones;
 
 pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};
@@ -688,6 +689,91 @@ mod tests {
 
         let utc = calendar::evaluate_at("time in utc", &now).unwrap();
         assert!(utc.primary.starts_with("4:00 AM"));
+    }
+
+    #[test]
+    fn world_clock_covers_zone_database_countries_and_nicknames() {
+        let now = fixed_now();
+        let at = |q: &str| calendar::evaluate_at(q, &now).unwrap_or_else(|| panic!("{q}"));
+
+        // Any IANA city, with its country.
+        let ub = at("time in ulaanbaatar");
+        assert!(
+            ub.secondary
+                .starts_with("Ulaanbaatar, Mongolia (Asia/Ulaanbaatar")
+        );
+        assert!(
+            at("time in Port of Spain")
+                .secondary
+                .contains("America/Port_of_Spain")
+        );
+        assert!(at("time in asia/kabul").secondary.contains("Asia/Kabul"));
+
+        // Single-offset country: one clock under the country's name.
+        assert!(
+            at("time in kenya")
+                .secondary
+                .starts_with("Kenya (Africa/Nairobi")
+        );
+
+        // Multi-offset country: one row per offset, west to east.
+        let us = at("time in usa");
+        assert_eq!(us.primary, "United States");
+        assert!(us.zones.len() >= 5, "{:?}", us.zones);
+        assert_eq!(us.zones.last().unwrap().place, "New York");
+        assert!(us.copy_value.lines().count() == us.zones.len());
+        let br = at("time in brazil");
+        assert!(br.zones.iter().any(|z| z.place == "Sao Paulo"));
+        assert!(!at("time in russia").zones.is_empty());
+
+        // Nicknames, abbreviations and fixed offsets.
+        assert!(
+            at("time in big apple")
+                .secondary
+                .contains("America/New_York")
+        );
+        assert!(at("time in aest").secondary.contains("Australia/Sydney"));
+        assert!(at("time in wib").secondary.contains("Asia/Jakarta"));
+        assert!(
+            at("time in são paulo")
+                .secondary
+                .contains("America/Sao_Paulo")
+        );
+        assert!(at("time in utc+5:30").primary.starts_with("9:30 AM"));
+        assert!(calendar::evaluate_at("time in atlantis", &now).is_none());
+    }
+
+    #[test]
+    fn clock_arithmetic_uses_the_wider_place_lookup() {
+        let now = fixed_now();
+        let at = |q: &str| calendar::evaluate_at(q, &now);
+        // A multi-zone country shows the result on each of its clocks.
+        let us = at("now in us + 10 hrs").expect("us");
+        assert_eq!(us.primary, "United States");
+        assert!(us.zones.len() >= 5);
+        assert!(
+            us.secondary.starts_with("10h later · from now · "),
+            "{}",
+            us.secondary
+        );
+        // Fri Nov 27 04:00 UTC + 10h = 14:00 UTC = 9:00 AM in New York, weekday named.
+        let ny = us.zones.iter().find(|z| z.place == "New York").unwrap();
+        assert_eq!(ny.time, "9:00 AM");
+        assert!(ny.detail.starts_with("Fri · "), "{}", ny.detail);
+        let shown_in = at("now + 10 hrs in usa").expect("shown in usa");
+        assert_eq!(shown_in.zones, us.zones);
+        // A clock time in a country starts from its main city: 9am in New York + 3h = noon.
+        let nine = at("9am in usa + 3h").expect("9am in usa");
+        let ny = nine.zones.iter().find(|z| z.place == "New York").unwrap();
+        assert_eq!(ny.time, "12:00 PM");
+        assert!(
+            nine.secondary.contains("from 9:00 AM today in New York"),
+            "{}",
+            nine.secondary
+        );
+        assert!(at("now + 2h in nairobi").is_some_and(|c| c.secondary.contains("Nairobi")));
+        // Day words stay day words, not zone names (Indian/Christmas).
+        assert!(at("christmas + 3h").is_none_or(|c| !c.secondary.contains("Christmas")));
     }
 
     #[test]

@@ -6469,6 +6469,18 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "now in tokyo + 3h", true);
                 }),
+                ("clock-country", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "time in usa", true);
+                }),
+                ("clock-country-offset", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "now in us + 10 hrs", true);
+                }),
+                ("clock-city", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "time in ulaanbaatar", true);
+                }),
                 ("clock-offset", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "now - 9.5h", true);

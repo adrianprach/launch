@@ -1,7 +1,8 @@
+use crate::timezones::{self, Place, ZonePick};
 use jiff::civil::{Date, Weekday};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, Unit, ZonedDateTime};
-use launch_core::{AnswerCard, AnswerKind, CalendarPreview, TimeFormat, WeekStart};
+use launch_core::{AnswerCard, AnswerKind, CalendarPreview, TimeFormat, WeekStart, ZoneClock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CalendarOptions {
@@ -427,6 +428,7 @@ fn single_date_card(
         copy_value: long,
         alt_copy_value: Some(iso),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(
             date.year(),
             date.month(),
@@ -484,6 +486,7 @@ fn range_date_card(spec: RangeCardSpec<'_>) -> AnswerCard {
         copy_value: spec.copy_value,
         alt_copy_value: spec.alt_copy_value,
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(
             year,
             month,
@@ -548,6 +551,7 @@ fn eval_period_range(
                 copy_value: primary,
                 alt_copy_value: Some(iso),
                 definition: None,
+                zones: Vec::new(),
                 calendar: build_calendar_preview_with(
                     today.year(),
                     today.month(),
@@ -831,6 +835,7 @@ fn month_card(
         copy_value: title,
         alt_copy_value: Some(format_iso_date(first)),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(first.year(), first.month(), today, None, week_start),
     }
 }
@@ -871,6 +876,7 @@ fn year_card(
         copy_value: title,
         alt_copy_value: Some(format_iso_date(first)),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(year, 1, today, Some((1, 1)), week_start),
     }
 }
@@ -902,6 +908,7 @@ fn quarter_card(echo: &str, today: Date, offset: i32, week_start: WeekStart) -> 
         copy_value: title,
         alt_copy_value: Some(format_iso_date(start)),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(
             start.year(),
             start.month(),
@@ -956,6 +963,7 @@ fn eval_meta_queries(
                 copy_value: doy.to_string(),
                 alt_copy_value: Some(primary),
                 definition: None,
+                zones: Vec::new(),
                 calendar: build_calendar_preview_with(
                     today.year(),
                     today.month(),
@@ -1053,6 +1061,7 @@ fn eval_unix_epoch(
             copy_value: secs.to_string(),
             alt_copy_value: Some(iso),
             definition: None,
+            zones: Vec::new(),
             calendar: None,
         });
     }
@@ -1101,6 +1110,7 @@ fn eval_unix_epoch(
         copy_value: local_fmt,
         alt_copy_value: Some(utc_iso),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(
             local.year(),
             local.month(),
@@ -1124,8 +1134,21 @@ fn eval_world_clock(
         .or_else(|| lower.strip_prefix("date in "))?
         .trim();
 
-    let (city_label, iana) = lookup_timezone(place)?;
-    let target = now.in_tz(iana).ok()?;
+    match timezones::resolve(place, now.timestamp())? {
+        Place::One(pick) => Some(single_zone_card(echo, &pick, now, opts)),
+        Place::Many { country, zones } => {
+            Some(multi_zone_card(echo, &country, &zones, now, opts, None))
+        }
+    }
+}
+
+fn single_zone_card(
+    echo: &str,
+    pick: &ZonePick,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> AnswerCard {
+    let target = now.with_time_zone(pick.tz.clone());
     let time_str = format_time(target.hour(), target.minute(), opts.time_format);
     let day_str = format!(
         "{}, {} {}",
@@ -1137,22 +1160,94 @@ fn eval_world_clock(
 
     let diff_mins = (target.offset().seconds() - now.offset().seconds()) / 60;
     let diff_str = format_hour_diff(diff_mins);
-    let secondary = format!(
-        "{city_label} ({iana} · {}) · {diff_str}",
-        format_offset(target.offset())
-    );
+    let place = match &pick.country {
+        Some(country) if *country != pick.label => format!("{}, {country}", pick.label),
+        _ => pick.label.clone(),
+    };
+    let offset = format_offset(target.offset());
+    let secondary = if pick.name == pick.label {
+        format!("{place} · {diff_str}")
+    } else {
+        format!("{place} ({} · {offset}) · {diff_str}", pick.name)
+    };
 
-    Some(AnswerCard {
+    AnswerCard {
         kind: AnswerKind::TimeZone,
         badge: "TIME",
         input_echo: echo.to_owned(),
         primary: primary.clone(),
         secondary,
         copy_value: primary,
-        alt_copy_value: Some(target.strftime("%Y-%m-%d %H:%M %Z").to_string()),
+        alt_copy_value: Some(target.strftime("%Y-%m-%d %H:%M %:z").to_string()),
         definition: None,
+        zones: Vec::new(),
         calendar: None,
-    })
+    }
+}
+
+/// A country on several offsets: one row per offset (west to east), each with its main city.
+/// `at` is the instant shown, in the user's zone (now, or the result of clock arithmetic, whose
+/// `note` then leads the summary and every row names its weekday).
+fn multi_zone_card(
+    echo: &str,
+    country: &str,
+    zones: &[ZonePick],
+    at: &ZonedDateTime,
+    opts: CalendarOptions,
+    note: Option<&str>,
+) -> AnswerCard {
+    let now = at;
+    let mut rows = Vec::with_capacity(zones.len());
+    let mut copy_lines = Vec::with_capacity(zones.len());
+    let mut iso_lines = Vec::with_capacity(zones.len());
+    for pick in zones {
+        let there = now.with_time_zone(pick.tz.clone());
+        let time = format_time(there.hour(), there.minute(), opts.time_format);
+        let diff_mins = (there.offset().seconds() - now.offset().seconds()) / 60;
+        let mut detail = format!(
+            "{} · {}",
+            format_offset(there.offset()),
+            format_hour_diff(diff_mins)
+        );
+        let weekday = weekday_short_name(there.weekday());
+        if note.is_some() || there.date() != now.date() {
+            detail = format!("{weekday} · {detail}");
+        }
+        copy_lines.push(format!("{} {time} {weekday}", pick.label));
+        iso_lines.push(format!(
+            "{} {}",
+            pick.label,
+            there.strftime("%Y-%m-%d %H:%M %:z")
+        ));
+        rows.push(ZoneClock {
+            place: pick.label.clone(),
+            time,
+            detail,
+        });
+    }
+    let span = match (zones.first(), zones.last()) {
+        (Some(first), Some(last)) => format!(
+            " · {} to {}",
+            format_offset(first.tz.to_offset(now.timestamp())),
+            format_offset(last.tz.to_offset(now.timestamp()))
+        ),
+        _ => String::new(),
+    };
+    AnswerCard {
+        kind: AnswerKind::TimeZone,
+        badge: "TIME",
+        input_echo: echo.to_owned(),
+        primary: country.to_owned(),
+        secondary: match note {
+            Some(note) => format!("{note} · {} time zones", zones.len()),
+            None => format!("{} time zones{span}", zones.len()),
+        },
+        copy_value: copy_lines.join("\n"),
+        alt_copy_value: Some(iso_lines.join("\n")),
+        definition: None,
+        zones: rows,
+        calendar: None,
+    }
 }
 
 fn format_hour_diff(diff_mins: i32) -> String {
@@ -1267,6 +1362,7 @@ fn resolved_time_card(
         copy_value: primary,
         alt_copy_value: Some(alt),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(
             target_date.year(),
             target_date.month(),
@@ -1466,16 +1562,19 @@ fn resolve_clock_base(
     opts: CalendarOptions,
     week_start: WeekStart,
 ) -> Option<ClockBase> {
-    // "now in tokyo", "9am in london", "tomorrow 9am in new york", or just "tokyo".
-    let zone_split = base_text
-        .rsplit_once(" in ")
-        .map(|(when, place)| (when.trim(), place.trim()))
-        .or_else(|| lookup_timezone(base_text).map(|_| ("now", base_text)));
-    let Some((when, place)) = zone_split else {
-        return resolve_clock_base_in(base_text, now, opts, week_start);
+    // "now in tokyo", "9am in london", "tomorrow 9am in new york", or just "tokyo". A bare word
+    // is read as a time or day first, so "christmas + 3h" never becomes Christmas Island.
+    let (when, pick) = match base_text.rsplit_once(" in ") {
+        Some((when, place)) => (when.trim(), timezones::resolve_one(place.trim())?),
+        None => {
+            if let Some(base) = resolve_clock_base_in(base_text, now, opts, week_start) {
+                return Some(base);
+            }
+            ("now", timezones::resolve_one(base_text)?)
+        }
     };
-    let (city, iana) = lookup_timezone(place)?;
-    let there = now.in_tz(iana).ok()?;
+    let city = pick.label;
+    let there = now.with_time_zone(pick.tz);
     let when = match when {
         "time" | "clock" | "date" => "now",
         other => other,
@@ -1486,7 +1585,7 @@ fn resolve_clock_base(
     } else {
         base.label = format!("{} in {city}", base.label);
     }
-    base.city = Some(city.to_owned());
+    base.city = Some(city);
     Some(base)
 }
 
@@ -1556,10 +1655,13 @@ fn eval_clock_arithmetic(
     let s = lower.trim();
     // A trailing "in <place>" shows the result on that city's clock: "now + 10 hrs in tokyo".
     let (s, show_in) = match s.rfind(" in ") {
-        Some(at) if s[..at].contains(['+', '-']) => match lookup_timezone(s[at + 4..].trim()) {
-            Some(zone) => (s[..at].trim_end(), Some(zone)),
-            None => (s, None),
-        },
+        Some(at) if s[..at].contains(['+', '-']) => {
+            let place = s[at + 4..].trim();
+            match timezones::resolve_one(place) {
+                Some(zone) => (s[..at].trim_end(), Some((place, zone))),
+                None => (s, None),
+            }
+        }
         _ => (s, None),
     };
     let first_sign = s.find(['+', '-'])?;
@@ -1613,15 +1715,46 @@ fn eval_clock_arithmetic(
         .ok()?
         .checked_add(Span::new().try_seconds(delta.secs).ok()?)
         .ok()?;
-    let (resolved, city) = match show_in {
-        Some((city, iana)) => (resolved.in_tz(iana).ok()?, Some(city)),
-        None => (resolved, base.city.as_deref()),
-    };
     let note = format!(
         "{} · from {}",
         format_clock_delta(delta.total_secs()),
         base.label
     );
+    // A country on several offsets ("now in us + 10 hrs", "9am in tokyo + 3h in australia")
+    // shows the result on each of its clocks. Its base clock is its main city's.
+    let country_place = match &show_in {
+        Some((place, _)) => Some(*place),
+        None if base.city.is_some() => Some(
+            base_text
+                .rsplit_once(" in ")
+                .map_or(base_text, |(_, place)| place.trim()),
+        ),
+        None => None,
+    };
+    if let Some(Place::Many { country, zones }) =
+        country_place.and_then(|place| timezones::resolve(place, resolved.timestamp()))
+    {
+        let local = resolved.with_time_zone(now.time_zone().clone());
+        let note = note.replace(
+            &format!("now in {}", base.city.as_deref().unwrap_or("")),
+            "now",
+        );
+        return Some(multi_zone_card(
+            echo,
+            &country,
+            &zones,
+            &local,
+            opts,
+            Some(&note),
+        ));
+    }
+    let (resolved, city) = match &show_in {
+        Some((_, pick)) => (
+            resolved.with_time_zone(pick.tz.clone()),
+            Some(pick.label.as_str()),
+        ),
+        None => (resolved, base.city.as_deref()),
+    };
     Some(resolved_time_card(
         echo,
         &resolved,
@@ -1820,6 +1953,7 @@ fn format_diff_card(
         copy_value: primary,
         alt_copy_value: Some(format_iso_date(focus)),
         definition: None,
+        zones: Vec::new(),
         calendar: build_calendar_preview_with(
             focus.year(),
             focus.month(),
@@ -2573,88 +2707,4 @@ fn parse_month_name(tok: &str, allow_abbr: bool) -> Option<i8> {
         },
         _ => None,
     }
-}
-
-fn lookup_timezone(place: &str) -> Option<(&'static str, &'static str)> {
-    let entry = match place {
-        "utc" | "gmt" => ("UTC", "UTC"),
-        "london" | "uk" | "bst" => ("London", "Europe/London"),
-        "dublin" | "ireland" => ("Dublin", "Europe/Dublin"),
-        "lisbon" | "portugal" => ("Lisbon", "Europe/Lisbon"),
-        "paris" | "france" => ("Paris", "Europe/Paris"),
-        "berlin" | "germany" | "munich" | "frankfurt" | "cet" | "cest" => {
-            ("Berlin", "Europe/Berlin")
-        }
-        "amsterdam" | "netherlands" => ("Amsterdam", "Europe/Amsterdam"),
-        "zurich" | "switzerland" => ("Zurich", "Europe/Zurich"),
-        "madrid" | "barcelona" | "spain" => ("Madrid", "Europe/Madrid"),
-        "rome" | "milan" | "italy" => ("Rome", "Europe/Rome"),
-        "stockholm" | "sweden" => ("Stockholm", "Europe/Stockholm"),
-        "warsaw" | "poland" => ("Warsaw", "Europe/Warsaw"),
-        "istanbul" | "turkey" => ("Istanbul", "Europe/Istanbul"),
-        "dubai" | "uae" | "abu dhabi" => ("Dubai", "Asia/Dubai"),
-        "india" | "mumbai" | "delhi" | "new delhi" | "bangalore" | "bengaluru" | "ist" => {
-            ("India (IST)", "Asia/Kolkata")
-        }
-        "bangkok" | "thailand" => ("Bangkok", "Asia/Bangkok"),
-        "jakarta" | "indonesia" => ("Jakarta", "Asia/Jakarta"),
-        "singapore" | "sg" => ("Singapore", "Asia/Singapore"),
-        "hong kong" | "hk" => ("Hong Kong", "Asia/Hong_Kong"),
-        "taipei" | "taiwan" => ("Taipei", "Asia/Taipei"),
-        "beijing" | "shanghai" | "china" => ("Shanghai", "Asia/Shanghai"),
-        "seoul" | "korea" | "kst" => ("Seoul", "Asia/Seoul"),
-        "tokyo" | "osaka" | "japan" | "jst" => ("Tokyo", "Asia/Tokyo"),
-        "sydney" | "aest" | "aedt" => ("Sydney", "Australia/Sydney"),
-        "melbourne" => ("Melbourne", "Australia/Melbourne"),
-        "brisbane" => ("Brisbane", "Australia/Brisbane"),
-        "adelaide" => ("Adelaide", "Australia/Adelaide"),
-        "perth" => ("Perth", "Australia/Perth"),
-        "auckland" | "nz" | "new zealand" => ("Auckland", "Pacific/Auckland"),
-        "nyc" | "new york" | "boston" | "miami" | "est" | "edt" | "et" => {
-            ("New York", "America/New_York")
-        }
-        "toronto" => ("Toronto", "America/Toronto"),
-        "chicago" | "austin" | "dallas" | "cst" | "cdt" | "ct" => ("Chicago", "America/Chicago"),
-        "denver" | "mst" | "mdt" | "mt" => ("Denver", "America/Denver"),
-        "sf" | "san francisco" | "la" | "los angeles" | "seattle" | "pst" | "pdt" | "pt" => {
-            ("San Francisco", "America/Los_Angeles")
-        }
-        "vancouver" => ("Vancouver", "America/Vancouver"),
-        "sao paulo" | "brazil" => ("Sao Paulo", "America/Sao_Paulo"),
-        "phnom penh" | "cambodia" | "siem reap" => ("Phnom Penh", "Asia/Phnom_Penh"),
-        "hanoi" | "ho chi minh" | "ho chi minh city" | "saigon" | "vietnam" => {
-            ("Ho Chi Minh City", "Asia/Ho_Chi_Minh")
-        }
-        "vientiane" | "laos" => ("Vientiane", "Asia/Vientiane"),
-        "yangon" | "rangoon" | "myanmar" => ("Yangon", "Asia/Yangon"),
-        "manila" | "philippines" => ("Manila", "Asia/Manila"),
-        "kuala lumpur" | "kl" | "malaysia" => ("Kuala Lumpur", "Asia/Kuala_Lumpur"),
-        "kathmandu" | "nepal" => ("Kathmandu", "Asia/Kathmandu"),
-        "dhaka" | "bangladesh" => ("Dhaka", "Asia/Dhaka"),
-        "karachi" | "pakistan" => ("Karachi", "Asia/Karachi"),
-        "colombo" | "sri lanka" => ("Colombo", "Asia/Colombo"),
-        "tehran" | "iran" => ("Tehran", "Asia/Tehran"),
-        "riyadh" | "saudi arabia" => ("Riyadh", "Asia/Riyadh"),
-        "tel aviv" | "jerusalem" | "israel" => ("Tel Aviv", "Asia/Jerusalem"),
-        "moscow" | "russia" => ("Moscow", "Europe/Moscow"),
-        "kyiv" | "kiev" | "ukraine" => ("Kyiv", "Europe/Kyiv"),
-        "athens" | "greece" => ("Athens", "Europe/Athens"),
-        "helsinki" | "finland" => ("Helsinki", "Europe/Helsinki"),
-        "oslo" | "norway" => ("Oslo", "Europe/Oslo"),
-        "copenhagen" | "denmark" => ("Copenhagen", "Europe/Copenhagen"),
-        "vienna" | "austria" => ("Vienna", "Europe/Vienna"),
-        "prague" | "czechia" => ("Prague", "Europe/Prague"),
-        "brussels" | "belgium" => ("Brussels", "Europe/Brussels"),
-        "cairo" | "egypt" => ("Cairo", "Africa/Cairo"),
-        "nairobi" | "kenya" => ("Nairobi", "Africa/Nairobi"),
-        "lagos" | "nigeria" => ("Lagos", "Africa/Lagos"),
-        "johannesburg" | "cape town" | "south africa" => ("Johannesburg", "Africa/Johannesburg"),
-        "mexico city" | "mexico" => ("Mexico City", "America/Mexico_City"),
-        "buenos aires" | "argentina" => ("Buenos Aires", "America/Argentina/Buenos_Aires"),
-        "bogota" | "colombia" => ("Bogota", "America/Bogota"),
-        "honolulu" | "hawaii" | "hst" => ("Honolulu", "Pacific/Honolulu"),
-        "anchorage" | "alaska" => ("Anchorage", "America/Anchorage"),
-        _ => return None,
-    };
-    Some(entry)
 }
