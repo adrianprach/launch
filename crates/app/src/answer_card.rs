@@ -1,5 +1,5 @@
 use crate::theme::{MONO_FAMILY, Palette};
-use launch_core::{AnswerCard, CalendarPreview, DefinitionPreview, WeekStart};
+use launch_core::{AnswerCard, CalendarPreview, DefinitionPreview, WeekStart, ZoneClock};
 use rune::{El, PointerPress, TextStyle, col, el, row, spacer, text};
 
 const WEEKDAY_HEADERS_MON: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
@@ -18,6 +18,16 @@ pub fn render_answer_card<S: 'static>(
         render_calendar_card(
             card,
             cal,
+            selected,
+            scale,
+            p,
+            on_press,
+            on_double_press,
+            on_secondary_press,
+        )
+    } else if !card.zones.is_empty() {
+        render_zones_card(
+            card,
             selected,
             scale,
             p,
@@ -251,6 +261,127 @@ fn render_calendar_card<S: 'static>(
         .on_secondary_press(on_secondary_press)
         .child(left)
         .child(grid)
+}
+
+/// World clock for a country on several offsets: the country and its span on top, then one
+/// tile per zone (city, local time, offset and difference) in two columns.
+fn render_zones_card<S: 'static>(
+    card: &AnswerCard,
+    selected: bool,
+    scale: f32,
+    p: &Palette,
+    on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_double_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+    on_secondary_press: impl Fn(&mut S, PointerPress, &mut rune::Tx) + 'static,
+) -> El {
+    let bg = if selected { p.hover } else { p.surface };
+    let header_label = format!(
+        "{} · {}",
+        format_category_label(card.badge),
+        card.input_echo
+    );
+
+    let header = col()
+        .w_full()
+        .gap(4.0)
+        .items_start()
+        .child(
+            text(header_label)
+                .font(TextStyle::new(12.0 * scale, 500.0))
+                .color(p.accent)
+                .truncate(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(card.primary.clone())
+                        .font(TextStyle::new(22.0 * scale, 600.0).lh(27.0 * scale))
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(spacer())
+                .child(
+                    text(card.secondary.clone())
+                        .font(TextStyle::new(12.5 * scale, 400.0))
+                        .color(p.text_muted)
+                        .truncate(),
+                ),
+        );
+
+    let columns = if card.zones.len() > 3 { 2 } else { 1 };
+    let per_column = card.zones.len().div_ceil(columns);
+    let mut grid = row().w_full().gap(8.0).items_start();
+    for chunk in card.zones.chunks(per_column) {
+        let mut column = col().grow(1.0).w(0.0).min_w(0.0).gap(6.0);
+        for zone in chunk {
+            column = column.child(render_zone_tile(zone, scale, p));
+        }
+        grid = grid.child(column);
+    }
+
+    col()
+        .key("answer-card")
+        .role("option")
+        .label(format!(
+            "{}: {}",
+            card.badge,
+            card.copy_value.replace('\n', ", ")
+        ))
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(bg)
+        .border(1.0, p.border)
+        .hover(p.row_hover(selected))
+        .preserve_focus_on_press(true)
+        .on_press_tx(on_press)
+        .on_double_press_tx(on_double_press)
+        .on_secondary_press(on_secondary_press)
+        .child(header)
+        .child(grid)
+}
+
+fn render_zone_tile(zone: &ZoneClock, scale: f32, p: &Palette) -> El {
+    row()
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(10.0)
+        .center_y()
+        .radius(7.0)
+        .fill(p.badge_bg)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .items_start()
+                .child(
+                    text(zone.place.clone())
+                        .font(TextStyle::new(13.0 * scale, 600.0))
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(
+                    text(zone.detail.clone())
+                        .font(TextStyle::new(11.0 * scale, 400.0))
+                        .color(p.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(zone.time.clone())
+                .font(
+                    TextStyle::new(16.0 * scale, 600.0)
+                        .family(MONO_FAMILY)
+                        .features("'tnum' 1"),
+                )
+                .color(p.text),
+        )
 }
 
 /// Dictionary answer: headword + first sense on the left, part-of-speech inset on the right
