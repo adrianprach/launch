@@ -39,17 +39,18 @@ mod imp {
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use jiff::ZonedDateTime;
     use launch_core::{ClipboardOpGuard, SnippetExpandTrigger};
+    use objc2::MainThreadMarker;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
-        NSApplicationActivationOptions, NSPasteboard, NSPasteboardItem, NSPasteboardWriting,
-        NSRunningApplication, NSWorkspace,
+        NSApplication, NSApplicationActivationOptions, NSPanel, NSPasteboard, NSPasteboardItem,
+        NSPasteboardWriting, NSRunningApplication, NSWorkspace,
     };
     use objc2_core_graphics::{
         CGPreflightListenEventAccess, CGPreflightPostEventAccess, CGRequestListenEventAccess,
         CGRequestPostEventAccess,
     };
-    use objc2_foundation::{NSArray, NSData, NSString};
+    use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSString};
 
     use super::{ExpansionStatus, LAUNCH_EVENT_TAG};
     use crate::Snippet;
@@ -86,8 +87,86 @@ mod imp {
         })
     }
 
+    fn activate_options() -> NSApplicationActivationOptions {
+        if NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion
+            >= 14
+        {
+            NSApplicationActivationOptions::empty()
+        } else {
+            #[allow(deprecated)]
+            NSApplicationActivationOptions::ActivateIgnoringOtherApps
+        }
+    }
+
+    /// Relinquishes AppKit key-window focus from Launch's non-activating panels back to the
+    /// previously active application.
+    ///
+    /// Must run on the main thread *after* the launcher panel orders out. When another
+    /// non-activating panel (such as the virtual notch) is visible on screen, AppKit transfers
+    /// key-window status to that panel on `orderOut:` and keeps `NSApp.isActive() == true` even
+    /// while `NSRunningApplication.currentApplication().isActive()` is `false` and the target app
+    /// is still `frontmostApplication`. `NSApp.deactivate()` drops key status from Launch's panels
+    /// without hiding other windows (Notch, Notes, Settings) and restores key focus to the target
+    /// application so both synthetic ⌘V and typing work immediately.
+    pub fn release_app_focus(target_pid: Option<i32>) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        autoreleasepool(|_| {
+            let ns_app = NSApplication::sharedApplication(mtm);
+            let self_running_active = NSRunningApplication::currentApplication().isActive();
+            let cur_front = frontmost_external_app_pid();
+
+            if let Some(pid) = target_pid
+                && (self_running_active || cur_front != Some(pid))
+                && let Some(app) =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                && !app.isTerminated()
+            {
+                if self_running_active
+                    && NSProcessInfo::processInfo()
+                        .operatingSystemVersion()
+                        .majorVersion
+                        >= 14
+                {
+                    ns_app.yieldActivationToApplication(&app);
+                }
+                let _ = app.activateWithOptions(activate_options());
+            }
+
+            if ns_app.isActive() {
+                ns_app.deactivate();
+            }
+        });
+    }
+
+    /// Deactivates `NSApp` if it is currently active with no key window or a non-activating
+    /// `NSPanel` key window (such as the collapsed virtual notch), leaving ordinary windows
+    /// (Settings, Floating Notes) undisturbed.
+    pub fn deactivate_if_panel_key() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        autoreleasepool(|_| {
+            let ns_app = NSApplication::sharedApplication(mtm);
+            if !ns_app.isActive() {
+                return;
+            }
+            let panel_or_none = match ns_app.keyWindow() {
+                None => true,
+                Some(win) => win.downcast_ref::<NSPanel>().is_some(),
+            };
+            if panel_or_none {
+                ns_app.deactivate();
+            }
+        });
+    }
+
     pub fn activate_app_and_wait(target_pid: Option<i32>) {
-        // Give Rune's Host::close() a moment to order out the floating panel first.
+        // Give Rune's Host::close() and on_close focus release a moment to order out the
+        // floating panel and deactivate Launch's panels first.
         std::thread::sleep(Duration::from_millis(40));
 
         let (self_active, cur_front) = autoreleasepool(|_| {
@@ -104,12 +183,9 @@ mod imp {
                     && let Some(app) =
                         NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                     && !app.isTerminated()
-                    && app.activateWithOptions(NSApplicationActivationOptions::empty())
+                    && app.activateWithOptions(activate_options())
                 {
                     wait_pid = Some(pid);
-                }
-                if wait_pid.is_none() && self_active {
-                    let _ = NSRunningApplication::currentApplication().hide();
                 }
                 wait_pid
             });
@@ -770,6 +846,10 @@ mod imp {
         None
     }
 
+    pub fn release_app_focus(_target_pid: Option<i32>) {}
+
+    pub fn deactivate_if_panel_key() {}
+
     pub fn activate_app_and_wait(_target_pid: Option<i32>) {}
 
     pub fn read_clipboard_text() -> Option<String> {
@@ -834,8 +914,8 @@ mod imp {
 }
 
 pub use imp::{
-    KeywordExpander, activate_app_and_wait, frontmost_external_app_pid,
+    KeywordExpander, activate_app_and_wait, deactivate_if_panel_key, frontmost_external_app_pid,
     has_input_monitoring_access, has_post_event_access, paste_rendered_delayed,
-    read_clipboard_text, request_input_monitoring_access, request_post_event_access,
-    write_expanded_to_pasteboard,
+    read_clipboard_text, release_app_focus, request_input_monitoring_access,
+    request_post_event_access, write_expanded_to_pasteboard,
 };

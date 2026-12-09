@@ -56,9 +56,10 @@ use launch_quicklinks::{OpenTarget, QuicklinkStore, resolve_target};
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
-    TemplateContext, extract_arguments, frontmost_external_app_pid, has_input_monitoring_access,
-    has_post_event_access, parse_tags_csv, paste_rendered_delayed, read_clipboard_text,
-    render_template, request_post_event_access, sample_snippets, write_expanded_to_pasteboard,
+    TemplateContext, deactivate_if_panel_key, extract_arguments, frontmost_external_app_pid,
+    has_input_monitoring_access, has_post_event_access, parse_tags_csv, paste_rendered_delayed,
+    read_clipboard_text, release_app_focus, render_template, request_post_event_access,
+    sample_snippets, write_expanded_to_pasteboard,
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::tok;
@@ -487,6 +488,20 @@ pub struct Launcher {
     pub(crate) close_after_drag: bool,
     /// PID of the last frontmost external app observed before or while Launch opened.
     pub(crate) last_active_app_pid: Option<i32>,
+    /// What to do with AppKit key-window focus right after the launcher panel orders out.
+    pub(crate) close_focus_policy: CloseFocusPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CloseFocusPolicy {
+    /// Leave focus with whatever window/app just took it (blur click, Settings, Notes).
+    #[default]
+    LeaveFocus,
+    /// Return key-window focus to the previously active external app (paste, copy, Esc, toggle).
+    RestorePrevious,
+    /// Drop stray key focus from Launch's non-activating panels without pulling focus back to the
+    /// old app (when launching another app, URL, file, or system command).
+    DeactivateIfPanelKey,
 }
 
 fn builtin_command_items(
@@ -1168,15 +1183,43 @@ impl Launcher {
             dragging_out: false,
             close_after_drag: false,
             last_active_app_pid: None,
+            close_focus_policy: CloseFocusPolicy::LeaveFocus,
         }
     }
 
     pub(crate) fn capture_active_app(&mut self) {
+        if !cfg!(test) && !rune::is_headless() {
+            self.last_active_app_pid = frontmost_external_app_pid();
+        }
+    }
+
+    pub(crate) fn refresh_active_app_if_external(&mut self) {
         if !cfg!(test)
             && !rune::is_headless()
             && let Some(pid) = frontmost_external_app_pid()
         {
             self.last_active_app_pid = Some(pid);
+        }
+    }
+
+    /// Runs on the main thread right after `Host::close` orders out the launcher panel.
+    pub(crate) fn on_launcher_closed(&mut self) {
+        let policy = std::mem::take(&mut self.close_focus_policy);
+        if cfg!(test) || rune::is_headless() {
+            return;
+        }
+        match policy {
+            CloseFocusPolicy::LeaveFocus => {}
+            CloseFocusPolicy::DeactivateIfPanelKey => {
+                deactivate_if_panel_key();
+            }
+            CloseFocusPolicy::RestorePrevious => {
+                if let Some(pid) = self.last_active_app_pid {
+                    release_app_focus(Some(pid));
+                } else {
+                    deactivate_if_panel_key();
+                }
+            }
         }
     }
 
@@ -2789,6 +2832,7 @@ impl Launcher {
         self.close_after_drag = false;
         if should_close {
             self.last_hidden_at = Some(Instant::now());
+            self.close_focus_policy = CloseFocusPolicy::DeactivateIfPanelKey;
             tx.close_window();
         }
     }
@@ -2919,6 +2963,7 @@ impl Launcher {
             self.clip_zoom = false;
             self.sync_window_size(tx);
             self.last_hidden_at = Some(Instant::now());
+            self.close_focus_policy = CloseFocusPolicy::DeactivateIfPanelKey;
             tx.close_window();
             true
         } else {
@@ -3346,7 +3391,8 @@ pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() {
         s.keyword_expander.set_suppressed(false);
         s.last_hidden_at = Some(Instant::now());
-        s.me.hide();
+        s.close_focus_policy = CloseFocusPolicy::RestorePrevious;
+        tx.close_window();
     } else {
         s.capture_active_app();
         s.prepare_reopen_at(Instant::now(), Some(tx));
@@ -3359,7 +3405,8 @@ pub(crate) fn open_clipboard_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() && s.mode == LauncherMode::Clipboard {
         s.keyword_expander.set_suppressed(false);
         s.last_hidden_at = Some(Instant::now());
-        s.me.hide();
+        s.close_focus_policy = CloseFocusPolicy::RestorePrevious;
+        tx.close_window();
     } else {
         s.capture_active_app();
         s.recheck_theme_on_show();
@@ -3374,7 +3421,8 @@ pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() && s.mode == LauncherMode::Snippets {
         s.keyword_expander.set_suppressed(false);
         s.last_hidden_at = Some(Instant::now());
-        s.me.hide();
+        s.close_focus_policy = CloseFocusPolicy::RestorePrevious;
+        tx.close_window();
     } else {
         s.capture_active_app();
         s.recheck_theme_on_show();
@@ -3481,6 +3529,7 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                 }
                 notch::NotchCommand::Open(target) => open_launcher_for(s, tx, target),
                 notch::NotchCommand::OpenMySchedule => {
+                    s.capture_active_app();
                     s.enter_schedule_mode(Some(tx));
                     s.place_launcher();
                     s.me.open();
@@ -3498,6 +3547,18 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
 }
 
 pub(crate) fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
+    reset_and_close_with_policy(s, tx, CloseFocusPolicy::RestorePrevious);
+}
+
+pub(crate) fn reset_and_close_launching(s: &mut Launcher, tx: &mut Tx) {
+    reset_and_close_with_policy(s, tx, CloseFocusPolicy::DeactivateIfPanelKey);
+}
+
+pub(crate) fn reset_and_close_for_own_window(s: &mut Launcher, tx: &mut Tx) {
+    reset_and_close_with_policy(s, tx, CloseFocusPolicy::LeaveFocus);
+}
+
+fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocusPolicy) {
     s.keyword_expander.set_suppressed(false);
     s.action_panel.close();
     s.clip_zoom = false;
@@ -3535,6 +3596,7 @@ pub(crate) fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     }
     s.sync_window_size(tx);
     s.last_hidden_at = Some(Instant::now());
+    s.close_focus_policy = policy;
     tx.close_window();
 }
 
@@ -3572,7 +3634,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::OpenPath(path)) => {
             s.record_recent(&item.id.0);
             let _ = tx.open_path(path);
-            reset_and_close(s, tx);
+            reset_and_close_launching(s, tx);
         }
         Some(Action::SetTheme(theme)) => {
             s.record_recent(&item.id.0);
@@ -3627,7 +3689,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::OpenNotes) => {
             s.record_recent(&item.id.0);
             s.notes.open();
-            reset_and_close(s, tx);
+            reset_and_close_for_own_window(s, tx);
         }
         Some(Action::CreateNote) => {
             s.record_recent(&item.id.0);
@@ -3719,7 +3781,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::SystemCommand(cmd)) => {
             let cmd = *cmd;
             let immediate = alt && cmd.supports_immediate();
-            reset_and_close(s, tx);
+            reset_and_close_launching(s, tx);
             let _ = system_cmd::run(cmd, immediate);
         }
         _ => {
@@ -4876,7 +4938,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         }
         PanelActionId::RootRevealInFinder(path) => {
             let _ = tx.reveal_path(&path);
-            reset_and_close(s, tx);
+            reset_and_close_launching(s, tx);
         }
         PanelActionId::RootCopyPath(path) => {
             tx.copy(path.display().to_string());
@@ -4913,11 +4975,11 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         }
         PanelActionId::ClipOpenUrl(url) => {
             let _ = tx.open_url(&url);
-            reset_and_close(s, tx);
+            reset_and_close_launching(s, tx);
         }
         PanelActionId::ClipRevealInFinder(path) => {
             let _ = tx.reveal_path(&path);
-            reset_and_close(s, tx);
+            reset_and_close_launching(s, tx);
         }
         PanelActionId::ClipDelete => {
             s.delete_selected_clipboard();
@@ -5476,7 +5538,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .cloned()
     {
         let _ = tx.reveal_path(&path);
-        reset_and_close(s, tx);
+        reset_and_close_launching(s, tx);
         return true;
     }
     if ev.key == Key::Enter && ev.mods.shift {
@@ -5519,6 +5581,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
         s.action_panel.close();
         s.last_hidden_at = Some(Instant::now());
+        s.close_focus_policy = CloseFocusPolicy::RestorePrevious;
         tx.close_window();
         return true;
     }
@@ -6889,7 +6952,8 @@ fn main() {
             .on_focus(|s, focused, tx| {
                 s.keyword_expander.set_suppressed(focused);
                 if focused {
-                    s.capture_active_app();
+                    s.close_focus_policy = CloseFocusPolicy::LeaveFocus;
+                    s.refresh_active_app_if_external();
                     s.close_after_drag = false;
                     s.recheck_theme_on_show();
                     if !cfg!(test)
@@ -6905,6 +6969,9 @@ fn main() {
                     s.last_hidden_at = Some(Instant::now());
                     tx.close_window();
                 }
+            })
+            .on_close(|s, _| {
+                s.on_launcher_closed();
             });
 
         let launcher_opts = if cfg!(target_os = "macos") {
@@ -10475,5 +10542,49 @@ mod tests {
         t += 0.016;
         rt.frame(t);
         assert_eq!(rt.state.ai.store.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn close_focus_policy_distinguishes_dismiss_launch_and_own_window() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.close_focus_policy, CloseFocusPolicy::LeaveFocus);
+
+        rt.update(reset_and_close);
+        assert_eq!(
+            rt.state.close_focus_policy,
+            CloseFocusPolicy::RestorePrevious
+        );
+        rt.state.on_launcher_closed();
+        assert_eq!(rt.state.close_focus_policy, CloseFocusPolicy::LeaveFocus);
+
+        rt.update(reset_and_close_launching);
+        assert_eq!(
+            rt.state.close_focus_policy,
+            CloseFocusPolicy::DeactivateIfPanelKey
+        );
+        rt.state.on_launcher_closed();
+        assert_eq!(rt.state.close_focus_policy, CloseFocusPolicy::LeaveFocus);
+
+        rt.update(reset_and_close_for_own_window);
+        assert_eq!(rt.state.close_focus_policy, CloseFocusPolicy::LeaveFocus);
+        rt.frame(0.016);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            rt.state.close_focus_policy,
+            CloseFocusPolicy::RestorePrevious
+        );
     }
 }

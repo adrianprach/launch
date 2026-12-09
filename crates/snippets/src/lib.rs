@@ -9,10 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub use macos::{
-    ExpansionStatus, KeywordExpander, activate_app_and_wait, frontmost_external_app_pid,
-    has_input_monitoring_access, has_post_event_access, paste_rendered_delayed,
-    read_clipboard_text, request_input_monitoring_access, request_post_event_access,
-    write_expanded_to_pasteboard,
+    ExpansionStatus, KeywordExpander, activate_app_and_wait, deactivate_if_panel_key,
+    frontmost_external_app_pid, has_input_monitoring_access, has_post_event_access,
+    paste_rendered_delayed, read_clipboard_text, release_app_focus,
+    request_input_monitoring_access, request_post_event_access, write_expanded_to_pasteboard,
 };
 pub use matcher::{DelimiterKind, ExpansionMatch, KeyInput, KeywordEngine, KeywordTable};
 pub use store::{ImportSummary, SnippetStore};
