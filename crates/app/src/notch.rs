@@ -1460,7 +1460,7 @@ impl NotchState {
                 self.leave_due = None;
             } else if clock >= due {
                 self.leave_due = None;
-                self.collapse_inner();
+                self.collapse_inner(true);
                 resync = true;
             } else {
                 tx.wake_at(due);
@@ -1543,23 +1543,31 @@ impl NotchState {
         self.sync(tx);
     }
 
-    fn collapse_inner(&mut self) {
+    fn collapse_inner(&mut self, release_focus: bool) {
         self.expanded = None;
         self.keyboard_focus = false;
         self.leave_due = None;
         self.hover_due = None;
-        if self.has_keys
-            && let Some(host) = &self.host
-        {
-            host.release_keys();
+        if self.has_keys {
+            if let Some(host) = &self.host {
+                host.release_keys();
+            }
+            self.has_keys = false;
+            if release_focus && !cfg!(test) && !rune::is_headless() {
+                launch_snippets::deactivate_if_panel_key();
+            }
         }
     }
 
     pub fn collapse(&mut self, tx: &mut Tx) {
+        self.collapse_with_focus(tx, true);
+    }
+
+    fn collapse_with_focus(&mut self, tx: &mut Tx, release_focus: bool) {
         if self.expanded.is_none() {
             return;
         }
-        self.collapse_inner();
+        self.collapse_inner(release_focus);
         self.sync(tx);
     }
 
@@ -1568,19 +1576,26 @@ impl NotchState {
         if !focused {
             // A click outside: the panel lost the keys.
             self.collapse(tx);
+        } else if self.expanded.is_none() {
+            // A collapsed notch never takes keyboard input. If AppKit handed key-window status to
+            // this visible panel after another Launch panel hid, release focus immediately so
+            // keystrokes and synthetic pastes reach the active app instead.
+            self.has_keys = false;
+            if !cfg!(test) && !rune::is_headless() {
+                launch_snippets::deactivate_if_panel_key();
+            }
         }
     }
 
     fn run(&mut self, cmd: NotchCommand, tx: &mut Tx) {
-        let closes = matches!(
-            cmd,
-            NotchCommand::Open(_)
-                | NotchCommand::PasteLastCopied
-                | NotchCommand::OpenMySchedule
-                | NotchCommand::OpenScheduleEvent(_)
-        );
+        let opens_launcher = matches!(cmd, NotchCommand::Open(_) | NotchCommand::OpenMySchedule);
+        let closes = opens_launcher
+            || matches!(
+                cmd,
+                NotchCommand::PasteLastCopied | NotchCommand::OpenScheduleEvent(_)
+            );
         if closes {
-            self.collapse(tx);
+            self.collapse_with_focus(tx, !opens_launcher);
         }
         if let Some(sink) = &self.commands {
             sink(cmd);
@@ -3991,5 +4006,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn collapsed_notch_rejects_stray_focus_and_clears_has_keys_on_collapse() {
+        let mut rt = rune::Runtime::new(
+            state(NOTCH),
+            notch_view,
+            (320.0, 260.0),
+            rune::Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Stray focus while collapsed must immediately drop `has_keys`.
+        rt.update(|s, tx| s.on_focus(true, tx));
+        assert!(!rt.state.has_keys);
+
+        // Expanding and gaining focus keeps `has_keys` until collapse clears it.
+        rt.update(|s, tx| {
+            s.expand(OpenedBy::Hotkey, tx);
+            s.on_focus(true, tx);
+        });
+        assert!(rt.state.has_keys);
+        rt.update(|s, tx| s.collapse(tx));
+        assert!(!rt.state.has_keys);
+        assert!(rt.state.expanded.is_none());
     }
 }

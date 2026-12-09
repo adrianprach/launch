@@ -219,7 +219,7 @@ mod imp {
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGKeyCode,
     };
-    use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+    use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSString, NSURL};
 
     use crate::filter::has_concealed_marker;
     use crate::{CapturedImage, ClipboardCapture, ImageFormat};
@@ -426,8 +426,22 @@ mod imp {
         })
     }
 
+    fn activate_options() -> NSApplicationActivationOptions {
+        if NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion
+            >= 14
+        {
+            NSApplicationActivationOptions::empty()
+        } else {
+            #[allow(deprecated)]
+            NSApplicationActivationOptions::ActivateIgnoringOtherApps
+        }
+    }
+
     fn activate_app_and_wait(target_pid: Option<i32>) {
-        // Give Rune's Host::close() a moment to order out the floating panel first.
+        // Give Rune's Host::close() and on_close focus release a moment to order out the
+        // floating panel and deactivate Launch's panels first.
         std::thread::sleep(std::time::Duration::from_millis(40));
 
         let (self_active, cur_front) = autoreleasepool(|_| {
@@ -444,12 +458,9 @@ mod imp {
                     && let Some(app) =
                         NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
                     && !app.isTerminated()
-                    && app.activateWithOptions(NSApplicationActivationOptions::empty())
+                    && app.activateWithOptions(activate_options())
                 {
                     wait_pid = Some(pid);
-                }
-                if wait_pid.is_none() && self_active {
-                    let _ = NSRunningApplication::currentApplication().hide();
                 }
                 wait_pid
             });

@@ -130,7 +130,7 @@ impl Launcher {
         };
         if preview.definition.is_none() {
             open_in_dictionary_app(&preview.term);
-            crate::reset_and_close(self, tx);
+            crate::reset_and_close_launching(self, tx);
             return;
         }
         self.enter_dictionary_mode(Some(&preview.term), Some(tx));
@@ -170,7 +170,7 @@ impl Launcher {
             return;
         }
         open_in_dictionary_app(&term);
-        crate::reset_and_close(self, tx);
+        crate::reset_and_close_launching(self, tx);
     }
 
     /// ↵: copy the first definition; with no entry, search Dictionary.app.

@@ -322,7 +322,7 @@ impl Launcher {
         };
         let url = event_open_url(&ev);
         let _ = url_open::open(&OpenTarget::Url(url), None);
-        crate::reset_and_close(self, tx);
+        crate::reset_and_close_launching(self, tx);
     }
 
     fn open_picked_meeting_url(&mut self, tx: &mut Tx) {
@@ -330,7 +330,7 @@ impl Launcher {
             return;
         };
         let _ = url_open::open(&OpenTarget::Url(url), None);
-        crate::reset_and_close(self, tx);
+        crate::reset_and_close_launching(self, tx);
     }
 
     fn copy_picked_schedule_event(&mut self, tx: &mut Tx) {

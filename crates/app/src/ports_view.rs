@@ -188,7 +188,7 @@ impl Launcher {
     fn open_picked_port(&mut self, tx: &mut Tx) {
         if let Some(url) = picked_row(self).and_then(PortRow::local_url) {
             let _ = tx.open_url(&url);
-            crate::reset_and_close(self, tx);
+            crate::reset_and_close_launching(self, tx);
         }
     }
 

@@ -594,7 +594,7 @@ impl Launcher {
                 self.record_recent(&format!("{ITEM_PREFIX}{}", q.id));
                 self.ql.prompt = None;
                 self.ql.flash = None;
-                crate::reset_and_close(self, tx);
+                crate::reset_and_close_launching(self, tx);
             }
             Err(err) => self.ql.flash = Some(err),
         }
@@ -603,7 +603,7 @@ impl Launcher {
     /// Opens a web search row's URL (explicit user action only).
     pub(crate) fn open_web_url(&mut self, url: &str, tx: &mut Tx) {
         match crate::url_open::open(&OpenTarget::Url(url.to_owned()), None) {
-            Ok(()) => crate::reset_and_close(self, tx),
+            Ok(()) => crate::reset_and_close_launching(self, tx),
             Err(err) => self.ql.flash = Some(err),
         }
     }

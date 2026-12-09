@@ -1462,13 +1462,13 @@ impl crate::Launcher {
     pub(crate) fn open_picked_note(&mut self, tx: &mut Tx) {
         if let Some(id) = self.picked_note_id() {
             self.notes.open_note(id);
-            crate::reset_and_close(self, tx);
+            crate::reset_and_close_for_own_window(self, tx);
         }
     }
 
     pub(crate) fn new_note_from_launcher(&mut self, tx: &mut Tx) {
         self.notes.new_note();
-        crate::reset_and_close(self, tx);
+        crate::reset_and_close_for_own_window(self, tx);
     }
 
     pub(crate) fn toggle_pin_picked_note(&mut self) {
