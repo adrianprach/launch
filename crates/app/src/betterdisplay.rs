@@ -9,6 +9,8 @@
 //! Requests address a display by its `displayID`, the same `CGDirectDisplayID` the notch uses
 //! for its slots. Brightness is BetterDisplay's normalised 0..=1 value.
 
+// Linux sets the backlight through logind instead; only the reply parsing is wired there.
+
 use serde_json::{Value, json};
 
 pub const REQUEST: &str = "pro.betterdisplay.BetterDisplay.request";

@@ -24,6 +24,8 @@ const CONCEALED_TYPES: &[&str] = &[
     "com.typeit4me.clipping",
     "pasteboard generator type",
     "net.antelle.keeweb",
+    // KeePassXC and KDE password managers on Linux.
+    "x-kde-passwordmanagerhint",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

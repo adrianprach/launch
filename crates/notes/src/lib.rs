@@ -6,6 +6,7 @@
 
 pub mod autosave;
 pub mod markdown;
+pub mod md_dir;
 pub mod store;
 
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -371,19 +370,12 @@ impl ClipboardStore {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(STORE_FILE);
-        let tmp = dir.join(format!("{STORE_FILE}.tmp"));
         let payload = PersistedStore {
             schema_version: 1,
             items: self.items.clone(),
         };
         let json = serde_json::to_vec(&payload).map_err(std::io::Error::other)?;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(tmp, path)
+        launch_core::write_atomic(&dir.join(STORE_FILE), &json)
     }
 }
 
@@ -416,13 +408,5 @@ fn best_item_score(
 }
 
 fn write_blob_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, path)
+    launch_core::write_atomic_via(path, &path.with_extension("tmp"), bytes)
 }

@@ -52,8 +52,57 @@ pub(super) const KEYWORDS: &[&str] = &[
     "tinted",
     "theme",
     "appearance",
+    "waybar",
+    "bar",
+    "tray",
+    "hyprland",
+    "hyprsunset",
+    "night light",
+    "gamma",
+    "keyboard layout",
 ];
 
+/// Linux: the panel drops down under the bar, opened by `launch --panel`. Hover and the
+/// built-in/all-displays choice don't apply (it opens on the focused monitor), and the hotkey
+/// is a compositor binding rather than a recorded shortcut.
+const LINUX: bool = cfg!(target_os = "linux");
+
+/// A Waybar module that opens the panel (`~/.config/waybar/config.jsonc`).
+pub(crate) const WAYBAR_MODULE: &str = r#""custom/launch": {
+  "format": "󰀻",
+  "tooltip-format": "Launch",
+  "on-click": "launch --panel"
+}"#;
+
+/// A Hyprland (Lua config) binding for the panel.
+pub(crate) const HYPRLAND_PANEL_BIND: &str =
+    r#"hl.bind("SUPER + N", hl.dsp.exec_cmd("launch --panel"))"#;
+
+#[cfg(target_os = "linux")]
+pub(super) const ROW_LABELS: &[&str] = &[
+    "Show notch panel",
+    "Colour variant",
+    "Position",
+    "Edge alignment",
+    "Open from your bar",
+    "Key binding",
+    "Caffeinate",
+    "Copy confirmations",
+    "Snippet expansions",
+    "Caffeinate controls",
+    "Now playing",
+    "Sound and brightness",
+    "Quick launch tiles",
+    "Last copied",
+    "Clipboard tile",
+    "Snippets tile",
+    "Notes tile",
+    "Quicklinks tile",
+    "At rest",
+    "Software brightness (hyprsunset)",
+];
+
+#[cfg(not(target_os = "linux"))]
 pub(super) const ROW_LABELS: &[&str] = &[
     "Show virtual notch",
     "Colour variant",
@@ -97,6 +146,10 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         NotchPosition::Bottom => 3,
     };
     let pos_hint = match n.position {
+        NotchPosition::Top if LINUX => "Under your bar — drops down",
+        NotchPosition::Left if LINUX => "Left edge — opens to the right",
+        NotchPosition::Right if LINUX => "Right edge — opens to the left",
+        NotchPosition::Bottom if LINUX => "Bottom edge — opens upward",
         NotchPosition::Top => "Camera notch or top edge — expands downward",
         NotchPosition::Left => "Left side taskbar — hovers open to the right",
         NotchPosition::Right => "Right side taskbar — hovers open to the left",
@@ -118,156 +171,207 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         NotchColorVariant::Accent => "Bold shell in your active theme's accent colour",
     };
 
-    let main_card = settings_card(
-        "notch-main-card",
-        vec![
-            setting_row(
-                "Show virtual notch",
-                Some("Live status beside the camera, or docked at a screen edge".to_owned()),
-                toggle_switch(
-                    "toggle-notch",
-                    "Show virtual notch",
-                    on,
-                    true,
-                    p,
-                    |st, _| {
-                        update_notch(st, |n| n.enabled = !n.enabled);
-                    },
-                ),
+    let mut main_rows = vec![
+        setting_row(
+            if LINUX {
+                "Show notch panel"
+            } else {
+                "Show virtual notch"
+            },
+            Some(
+                if LINUX {
+                    "A drop-down panel under your bar, opened from a bar button, the tray \
+                         icon or a key binding"
+                } else {
+                    "Live status beside the camera, or docked at a screen edge"
+                }
+                .to_owned(),
+            ),
+            toggle_switch(
+                "toggle-notch",
+                if LINUX {
+                    "Show notch panel"
+                } else {
+                    "Show virtual notch"
+                },
+                on,
                 true,
                 p,
+                |st, _| {
+                    update_notch(st, |n| n.enabled = !n.enabled);
+                },
             ),
-            setting_row(
-                "Colour variant",
-                Some(color_hint.to_owned()),
-                color_variant_control(n.color_variant, on, p),
+            true,
+            p,
+        ),
+        setting_row(
+            "Colour variant",
+            Some(color_hint.to_owned()),
+            color_variant_control(n.color_variant, on, p),
+            on,
+            p,
+        ),
+    ];
+    if !LINUX {
+        main_rows.push(setting_row(
+            "Show on",
+            Some("Built-in display only, or every connected display".to_owned()),
+            segmented_control(
+                "notch-displays",
+                &["Built-in display", "All displays"],
+                usize::from(n.displays == NotchDisplays::All),
                 on,
                 p,
+                |st, idx, _| {
+                    update_notch(st, |n| {
+                        n.displays = if idx == 1 {
+                            NotchDisplays::All
+                        } else {
+                            NotchDisplays::BuiltIn
+                        };
+                    });
+                },
             ),
-            setting_row(
-                "Show on",
-                Some("Built-in display only, or every connected display".to_owned()),
-                segmented_control(
-                    "notch-displays",
-                    &["Built-in display", "All displays"],
-                    usize::from(n.displays == NotchDisplays::All),
-                    on,
-                    p,
-                    |st, idx, _| {
-                        update_notch(st, |n| {
-                            n.displays = if idx == 1 {
-                                NotchDisplays::All
-                            } else {
-                                NotchDisplays::BuiltIn
-                            };
-                        });
-                    },
-                ),
-                on,
-                p,
-            ),
-            setting_row(
-                "Position",
-                Some(pos_hint.to_owned()),
-                segmented_control(
-                    "notch-position",
-                    &["Top", "Left", "Right", "Bottom"],
-                    pos_idx,
-                    on,
-                    p,
-                    |st, idx, _| {
-                        update_notch(st, |n| {
-                            n.position = match idx {
-                                1 => NotchPosition::Left,
-                                2 => NotchPosition::Right,
-                                3 => NotchPosition::Bottom,
-                                _ => NotchPosition::Top,
-                            };
-                        });
-                    },
-                ),
-                on,
-                p,
-            ),
-            setting_row(
-                "Edge alignment",
-                Some(
-                    "Position along the screen edge (hardware notch always stays centred)"
-                        .to_owned(),
-                ),
-                segmented_control(
-                    "notch-alignment",
-                    &align_labels,
-                    align_idx,
-                    on,
-                    p,
-                    |st, idx, _| {
-                        update_notch(st, |n| {
-                            n.alignment = match idx {
-                                0 => NotchAlignment::Start,
-                                2 => NotchAlignment::End,
-                                _ => NotchAlignment::Center,
-                            };
-                        });
-                    },
-                ),
-                on,
-                p,
-            ),
-            setting_row(
-                "Open panel on",
-                Some("Hover waits 300 ms before opening; click always works".to_owned()),
-                segmented_control(
-                    "notch-open-on",
-                    &["Hover", "Click"],
-                    usize::from(n.open_on == NotchOpenOn::Click),
-                    on,
-                    p,
-                    |st, idx, _| {
-                        update_notch(st, |n| {
-                            n.open_on = if idx == 1 {
-                                NotchOpenOn::Click
-                            } else {
-                                NotchOpenOn::Hover
-                            };
-                        });
-                    },
-                ),
-                on,
-                p,
-            ),
-            setting_row(
-                "Panel hotkey",
-                Some("Opens the panel with keyboard focus".to_owned()),
-                render_shortcut_recorder_hug(
-                    "shortcut-notch",
-                    "Notch panel hotkey",
-                    &s.notch_recorder,
-                    p,
-                    |st: &mut SettingsState| &mut st.notch_recorder,
-                    |st: &mut SettingsState, next, _tx| {
-                        if let Some(sc) = next {
-                            super::check_shortcut_collision(st, super::ShortcutSlot::Notch, sc)?;
-                        }
-                        st.notch.rebind_shortcut(&st.launcher, next)?;
-                        let canonical = next.map(ToString::to_string).unwrap_or_default();
-                        update_notch(st, |n| n.shortcut = canonical);
-                        Ok(())
-                    },
-                ),
-                on,
-                p,
-            ),
-        ],
+            on,
+            p,
+        ));
+    }
+    main_rows.push(setting_row(
+        "Position",
+        Some(pos_hint.to_owned()),
+        segmented_control(
+            "notch-position",
+            &["Top", "Left", "Right", "Bottom"],
+            pos_idx,
+            on,
+            p,
+            |st, idx, _| {
+                update_notch(st, |n| {
+                    n.position = match idx {
+                        1 => NotchPosition::Left,
+                        2 => NotchPosition::Right,
+                        3 => NotchPosition::Bottom,
+                        _ => NotchPosition::Top,
+                    };
+                });
+            },
+        ),
+        on,
         p,
-    );
+    ));
+    main_rows.push(setting_row(
+        "Edge alignment",
+        Some(
+            if LINUX {
+                "Where along the edge it opens"
+            } else {
+                "Position along the screen edge (hardware notch always stays centred)"
+            }
+            .to_owned(),
+        ),
+        segmented_control(
+            "notch-alignment",
+            &align_labels,
+            align_idx,
+            on,
+            p,
+            |st, idx, _| {
+                update_notch(st, |n| {
+                    n.alignment = match idx {
+                        0 => NotchAlignment::Start,
+                        2 => NotchAlignment::End,
+                        _ => NotchAlignment::Center,
+                    };
+                });
+            },
+        ),
+        on,
+        p,
+    ));
+    if LINUX {
+        main_rows.push(setting_row(
+            "Open from your bar",
+            Some(
+                "Run `launch --panel` from a bar button; the tray icon opens it too. Copies a \
+                 Waybar module for ~/.config/waybar/config.jsonc"
+                    .to_owned(),
+            ),
+            super::small_button("notch-copy-waybar", "Copy Waybar module", p, |_, tx| {
+                tx.copy(WAYBAR_MODULE.to_owned());
+            }),
+            true,
+            p,
+        ));
+        main_rows.push(setting_row(
+            "Key binding",
+            Some(format!("Hyprland: {HYPRLAND_PANEL_BIND}")),
+            super::small_button("notch-copy-bind", "Copy", p, |_, tx| {
+                tx.copy(HYPRLAND_PANEL_BIND.to_owned());
+            }),
+            true,
+            p,
+        ));
+    } else {
+        main_rows.push(setting_row(
+            "Open panel on",
+            Some("Hover waits 300 ms before opening; click always works".to_owned()),
+            segmented_control(
+                "notch-open-on",
+                &["Hover", "Click"],
+                usize::from(n.open_on == NotchOpenOn::Click),
+                on,
+                p,
+                |st, idx, _| {
+                    update_notch(st, |n| {
+                        n.open_on = if idx == 1 {
+                            NotchOpenOn::Click
+                        } else {
+                            NotchOpenOn::Hover
+                        };
+                    });
+                },
+            ),
+            on,
+            p,
+        ));
+        main_rows.push(setting_row(
+            "Panel hotkey",
+            Some("Opens the panel with keyboard focus".to_owned()),
+            render_shortcut_recorder_hug(
+                "shortcut-notch",
+                "Notch panel hotkey",
+                &s.notch_recorder,
+                p,
+                |st: &mut SettingsState| &mut st.notch_recorder,
+                |st: &mut SettingsState, next, _tx| {
+                    if let Some(sc) = next {
+                        super::check_shortcut_collision(st, super::ShortcutSlot::Notch, sc)?;
+                    }
+                    st.notch.rebind_shortcut(&st.launcher, next)?;
+                    let canonical = next.map(ToString::to_string).unwrap_or_default();
+                    update_notch(st, |n| n.shortcut = canonical);
+                    Ok(())
+                },
+            ),
+            on,
+            p,
+        ));
+    }
+    let main_card = settings_card("notch-main-card", main_rows, p);
 
     let shows_card = settings_card(
         "notch-shows-card",
         vec![
             setting_row(
                 "Caffeinate",
-                Some("Cup and time left while your Mac is kept awake".to_owned()),
+                Some(
+                    if LINUX {
+                        "Cup and time left while sleep is blocked"
+                    } else {
+                        "Cup and time left while your Mac is kept awake"
+                    }
+                    .to_owned(),
+                ),
                 toggle_switch(
                     "toggle-notch-caffeinate",
                     "Show Caffeinate",
@@ -316,42 +420,78 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         NotchWithoutNotch::FloatingPill => 1,
         NotchWithoutNotch::Hide => 2,
     };
-    let displays_card = settings_card(
-        "notch-displays-card",
-        vec![setting_row(
+    let (without_label, without_hint, without_options) = if LINUX {
+        (
+            "At rest",
+            "Panel only shows nothing until you open it; Status pill also shows Caffeinate \
+             and copies; Edge tab stays visible",
+            ["Edge tab", "Status pill", "Panel only"],
+        )
+    } else {
+        (
             "Displays without a notch",
+            "Edge tab stays at the edge to reveal on hover; Floating pill shows only while active",
+            ["Edge tab", "Floating pill", "Hide"],
+        )
+    };
+    let mut display_rows = vec![setting_row(
+        without_label,
+        Some(without_hint.to_owned()),
+        segmented_control(
+            "notch-without",
+            &without_options,
+            without_idx,
+            on,
+            p,
+            |st, idx, _| {
+                update_notch(st, |n| {
+                    n.without_notch = match idx {
+                        0 => NotchWithoutNotch::EdgeBar,
+                        2 => NotchWithoutNotch::Hide,
+                        _ => NotchWithoutNotch::FloatingPill,
+                    };
+                });
+            },
+        ),
+        on,
+        p,
+    )];
+    if LINUX {
+        display_rows.push(setting_row(
+            "Software brightness (hyprsunset)",
             Some(
-                "Edge tab stays at the edge to reveal on hover; Floating pill shows only while active"
+                "Fall back to hyprsunset gamma when there is no laptop backlight (external \
+                 monitors, VMs). Lowers colour accuracy."
                     .to_owned(),
             ),
-            segmented_control(
-                "notch-without",
-                &["Edge tab", "Floating pill", "Hide"],
-                without_idx,
+            toggle_switch(
+                "toggle-notch-hyprsunset-brightness",
+                "Software brightness (hyprsunset)",
+                n.hyprsunset_brightness,
                 on,
                 p,
-                |st, idx, _| {
+                |st, _| {
                     update_notch(st, |n| {
-                        n.without_notch = match idx {
-                            0 => NotchWithoutNotch::EdgeBar,
-                            2 => NotchWithoutNotch::Hide,
-                            _ => NotchWithoutNotch::FloatingPill,
-                        };
+                        n.hyprsunset_brightness = !n.hyprsunset_brightness;
                     });
                 },
             ),
             on,
             p,
-        )],
-        p,
-    );
+        ));
+    }
+    let displays_card = settings_card("notch-displays-card", display_rows, p);
 
     vec![
         group("Virtual notch", main_card, p),
         group("What it shows", shows_card, p),
         group("Panel widgets", widgets_card(n, on, p), p),
         group("Quick launch tiles", tiles_card(n, on, p), p),
-        group("Displays", displays_card, p),
+        group(
+            if LINUX { "Appearance" } else { "Displays" },
+            displays_card,
+            p,
+        ),
     ]
 }
 
@@ -362,6 +502,9 @@ fn widget_hint(widget: NotchWidget) -> &'static str {
             "What Music or Spotify is playing, with previous, play/pause and next"
         }
         NotchWidget::Schedule => "Upcoming Calendar events; opens My Schedule",
+        NotchWidget::Sound if LINUX => {
+            "Volume and mute (PipeWire or PulseAudio); screen brightness and night light (hyprsunset)"
+        }
         NotchWidget::Sound => "Volume and mute; display brightness needs BetterDisplay running",
         NotchWidget::QuickLaunch => "Open Clipboard, Snippets, Notes or Quicklinks",
         NotchWidget::LastCopied => "Your newest clipboard item, pasted on click",
@@ -390,7 +533,10 @@ fn tile_name(tile: NotchTile) -> (&'static str, &'static str) {
 
 /// The panel's sections in order: a switch each, and arrows to move them up or down.
 fn widgets_card(n: &NotchSettings, on: bool, p: &Palette) -> El {
-    let list = n.widget_list();
+    let mut list = n.widget_list();
+    if LINUX {
+        list.retain(|e| e.item != NotchWidget::Schedule);
+    }
     let last = list.len().saturating_sub(1);
     let rows = list
         .iter()

@@ -7,6 +7,8 @@ use launch_core::theme_file::{
     parse_ghostty_config_theme,
 };
 use launch_core::{IconTheme, NotchColorVariant, ThemeRef, ThemeSource, UserPrefs};
+
+use crate::desktop_theme::{self, DesktopEnv, DesktopTheme, Fingerprint};
 use rune::color::srgb_decode;
 use rune::{Color, Family};
 
@@ -19,9 +21,13 @@ const GRAPHITE_CONF: &str = include_str!("../themes/Graphite.conf");
 const LIGHT_CONF: &str = include_str!("../themes/Light.conf");
 const NIGHT_CITY_CONF: &str = include_str!("../themes/NightCity.conf");
 
-const MAX_THEME_FILE_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_THEME_FILE_BYTES: u64 = 512 * 1024;
 
+#[cfg(not(target_os = "linux"))]
 const GHOSTTY_APP_THEMES_DIR: &str = "/Applications/Ghostty.app/Contents/Resources/ghostty/themes";
+/// Where distro packages put Ghostty's bundled themes (Arch: `ghostty`).
+#[cfg(target_os = "linux")]
+const GHOSTTY_APP_THEMES_DIR: &str = "/usr/share/ghostty/themes";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
@@ -299,11 +305,61 @@ pub struct ThemeEntry {
     pub path: Option<PathBuf>,
 }
 
+thread_local! {
+    /// Desktop sources found last time, with what that depended on: the theme list is built on
+    /// every Settings render while Themes shows and on each launcher catalog rebuild.
+    static DESKTOP_SOURCES: std::cell::RefCell<Option<(Fingerprint, Vec<desktop_theme::Source>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The desktop sources that have colours now, re-detected only when their files change.
+fn available_desktop_sources(paths: &ThemePaths, env: &DesktopEnv) -> Vec<desktop_theme::Source> {
+    let print = desktop_theme::fingerprint(env, None);
+    DESKTOP_SOURCES.with_borrow_mut(|cache| {
+        if let Some((seen, sources)) = cache.as_ref()
+            && *seen == print
+        {
+            return sources.clone();
+        }
+        let sources: Vec<_> = desktop_theme::available(env, &ghostty_lookup(paths))
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect();
+        *cache = Some((print, sources.clone()));
+        sources
+    })
+}
+
 /// Lists the 5 bundled themes first, followed by alphabetically sorted custom theme files
 /// from `<data_dir>/themes` (stripping `.conf` if present and deduplicating case-insensitively).
 pub fn list_available_themes(data_dir: &Path) -> Vec<ThemeEntry> {
-    let mut entries = Vec::with_capacity(ThemeRef::BUNDLED.len());
+    let mut entries = Vec::with_capacity(ThemeRef::BUNDLED.len() + 1);
     let mut seen = HashSet::new();
+
+    if cfg!(target_os = "linux") {
+        seen.insert(ThemeRef::DESKTOP.to_ascii_lowercase());
+        entries.push(ThemeEntry {
+            id: ThemeRef::DESKTOP.to_owned(),
+            label: ThemeRef::DESKTOP.to_owned(),
+            bundled: true,
+            path: None,
+        });
+        // One entry per desktop source that has colours now ("Desktop · GTK", …), so the user
+        // can follow a particular one instead of the first found.
+        let paths = ThemePaths::for_app(data_dir);
+        if let Some(env) = &paths.desktop {
+            for source in available_desktop_sources(&paths, env) {
+                let id = format!("{}:{}", ThemeRef::DESKTOP, source.key());
+                seen.insert(id.to_ascii_lowercase());
+                entries.push(ThemeEntry {
+                    id,
+                    label: format!("Desktop · {}", source.label()),
+                    bundled: true,
+                    path: None,
+                });
+            }
+        }
+    }
 
     for id in ThemeRef::BUNDLED {
         seen.insert(id.to_ascii_lowercase());
@@ -358,6 +414,8 @@ pub fn list_available_themes(data_dir: &Path) -> Vec<ThemeEntry> {
 pub struct ThemePaths {
     pub ghostty_config: Option<PathBuf>,
     pub search_dirs: Vec<PathBuf>,
+    /// Where the "Desktop" theme looks (Linux, real runs only).
+    pub desktop: Option<DesktopEnv>,
 }
 
 impl ThemePaths {
@@ -367,6 +425,7 @@ impl ThemePaths {
             return Self {
                 ghostty_config: None,
                 search_dirs: vec![launch_themes],
+                desktop: None,
             };
         }
 
@@ -381,6 +440,11 @@ impl ThemePaths {
         Self {
             ghostty_config,
             search_dirs,
+            desktop: if cfg!(target_os = "linux") {
+                DesktopEnv::from_process()
+            } else {
+                None
+            },
         }
     }
 
@@ -389,6 +453,7 @@ impl ThemePaths {
         Self {
             ghostty_config,
             search_dirs,
+            desktop: None,
         }
     }
 }
@@ -402,6 +467,7 @@ struct ThemeCacheKey {
     theme_light: ThemeRef,
     accent_slot: u8,
     icon_theme: IconTheme,
+    hyprland_accent: bool,
     data_dir: PathBuf,
 }
 
@@ -415,6 +481,7 @@ impl ThemeCacheKey {
             theme_light: prefs.theme_light.clone(),
             accent_slot: prefs.accent_slot.clamp(1, 6),
             icon_theme: prefs.icon_theme,
+            hyprland_accent: prefs.hyprland_accent,
             data_dir: data_dir.to_path_buf(),
         }
     }
@@ -431,6 +498,11 @@ pub struct ThemeCache {
     source_mtime: Option<SystemTime>,
     config_mtime: Option<SystemTime>,
     preview_cache: HashMap<(String, PathBuf, u8), Palette>,
+    /// Hyprland's active border, asked at most once per show (and per `preview_cache` lifetime).
+    live_border: Option<Option<launch_core::theme_file::Rgb>>,
+    /// What the "Desktop" theme was resolved from, and where it came from (for Settings).
+    desktop_fingerprint: Option<Fingerprint>,
+    desktop_source: Option<String>,
 }
 
 impl ThemeCache {
@@ -452,12 +524,26 @@ impl ThemeCache {
         self.cached_key = None;
         self.cached_palette = None;
         self.preview_cache.clear();
+        self.live_border = None;
     }
 
     /// Re-`stat`s the active theme file (and Ghostty config when `ThemeSource::Ghostty`)
     /// when the panel is shown, refreshing the cache only if the path or mtime changed.
     pub fn recheck_on_show(&mut self, prefs: &UserPrefs, data_dir: &Path, system_dark: bool) {
+        self.recheck_on_show_with(prefs, data_dir, system_dark, None);
+    }
+
+    /// [`Self::recheck_on_show`] with Hyprland's border already read (`Some`), so it isn't asked
+    /// for again.
+    pub fn recheck_on_show_with(
+        &mut self,
+        prefs: &UserPrefs,
+        data_dir: &Path,
+        system_dark: bool,
+        border: Option<Option<launch_core::theme_file::Rgb>>,
+    ) {
         self.preview_cache.clear();
+        self.live_border = border;
         let key = ThemeCacheKey::from_prefs(prefs, data_dir);
         if self.cached_key.as_ref() != Some(&(key, system_dark)) || self.cached_palette.is_none() {
             self.resolve_and_cache(prefs, data_dir, system_dark);
@@ -471,6 +557,16 @@ impl ThemeCache {
                 self.resolve_and_cache(prefs, data_dir, system_dark);
                 return;
             }
+        }
+
+        if ThemeRef::new(self.requested_name.as_str()).is_desktop() {
+            if let Some(env) = &paths.desktop {
+                let current = desktop_theme::fingerprint(env, self.border(prefs));
+                if self.desktop_fingerprint.as_ref() != Some(&current) {
+                    self.resolve_and_cache(prefs, data_dir, system_dark);
+                }
+            }
+            return;
         }
 
         let current_path = if self.requested_name.is_empty() {
@@ -525,19 +621,67 @@ impl ThemeCache {
             return cached;
         }
         let paths = self.paths_for(data_dir);
-        let (theme, _, _, _) = load_theme_by_name(&paths, theme_name);
-        let palette = Palette::from_derived(theme.derive(slot));
+        let palette = if ThemeRef::new(theme_name).is_desktop() {
+            let border = self.live_border();
+            let found = load_desktop(&paths, &ThemeRef::new(theme_name), border);
+            Palette::from_derived(derive_desktop(found.as_ref(), slot, IconTheme::Colourful))
+        } else {
+            let (theme, _, _, _) = load_theme_by_name(&paths, theme_name);
+            Palette::from_derived(theme.derive(slot))
+        };
         self.preview_cache.insert(cache_key, palette);
         palette
+    }
+
+    fn live_border(&mut self) -> Option<launch_core::theme_file::Rgb> {
+        *self
+            .live_border
+            .get_or_insert_with(desktop_theme::hyprland_border)
+    }
+
+    /// Hyprland's active border when the user wants it as the accent.
+    fn border(&mut self, prefs: &UserPrefs) -> Option<launch_core::theme_file::Rgb> {
+        if prefs.hyprland_accent {
+            self.live_border()
+        } else {
+            None
+        }
     }
 
     fn resolve_and_cache(&mut self, prefs: &UserPrefs, data_dir: &Path, system_dark: bool) {
         let paths = self.paths_for(data_dir);
         let (requested_name, config_mtime) = resolve_requested_theme(prefs, &paths, system_dark);
-        let (theme, resolved_name, source_path, source_mtime) =
-            load_theme_by_name(&paths, &requested_name);
-        let palette =
-            Palette::from_derived(theme.derive_with_icons(prefs.accent_slot, prefs.icon_theme));
+        let requested = ThemeRef::new(requested_name.as_str());
+        let (palette, resolved_name, source_path, source_mtime) = if requested.is_desktop() {
+            let border = self.border(prefs);
+            // Fingerprint first, so a change made while detecting is noticed next show.
+            let fingerprint = paths
+                .desktop
+                .as_ref()
+                .map(|env| desktop_theme::fingerprint(env, border));
+            let found = load_desktop(&paths, &requested, border);
+            let derived = derive_desktop(found.as_ref(), prefs.accent_slot, prefs.icon_theme);
+            self.desktop_fingerprint = fingerprint;
+            self.desktop_source = found.map(|f| f.source);
+            (
+                Palette::from_derived(derived),
+                requested_name.clone(),
+                None,
+                None,
+            )
+        } else {
+            self.desktop_fingerprint = None;
+            self.desktop_source = None;
+            let (theme, resolved_name, source_path, source_mtime) =
+                load_theme_by_name(&paths, &requested_name);
+            let derived = theme.derive_with_icons(prefs.accent_slot, prefs.icon_theme);
+            (
+                Palette::from_derived(derived),
+                resolved_name,
+                source_path,
+                source_mtime,
+            )
+        };
 
         self.cached_key = Some((ThemeCacheKey::from_prefs(prefs, data_dir), system_dark));
         self.cached_palette = Some(palette);
@@ -546,6 +690,54 @@ impl ThemeCache {
         self.source_path = source_path;
         self.source_mtime = source_mtime;
         self.config_mtime = config_mtime;
+    }
+}
+
+impl ThemeCache {
+    /// Where the "Desktop" theme's colours came from ("Omarchy · tokyo-night", "pywal", …),
+    /// once it has been resolved; `None` when it fell back to a bundled theme.
+    pub fn desktop_source(&self) -> Option<&str> {
+        self.desktop_source.as_deref()
+    }
+}
+
+/// Reads a Ghostty theme file by name from Launch's theme search dirs.
+fn ghostty_lookup(paths: &ThemePaths) -> impl Fn(&str) -> Option<String> + '_ {
+    move |name: &str| desktop_theme::read_small(&locate_theme_file(paths, name)?)
+}
+
+/// Resolves a desktop theme ("Desktop" or "Desktop:<source>") and the fingerprint of
+/// everything it read. An unknown or vanished source falls back to the first one found.
+/// The desktop palette `theme` names, falling back to the first source found when the chosen
+/// one has no colours.
+fn load_desktop(
+    paths: &ThemePaths,
+    theme: &ThemeRef,
+    border: Option<launch_core::theme_file::Rgb>,
+) -> Option<DesktopTheme> {
+    let env = paths.desktop.as_ref()?;
+    let lookup = ghostty_lookup(paths);
+    let choice = theme
+        .desktop_source()
+        .and_then(desktop_theme::Source::from_key);
+    desktop_theme::detect(env, choice, border, &lookup)
+        .or_else(|| choice.and_then(|_| desktop_theme::detect(env, None, border, &lookup)))
+}
+
+/// The desktop palette, with its own accent when it has one; Tokyo Night when nothing was found.
+fn derive_desktop(
+    found: Option<&DesktopTheme>,
+    accent_slot: u8,
+    icon_theme: IconTheme,
+) -> DerivedPalette {
+    match found {
+        Some(DesktopTheme {
+            theme,
+            accent: Some(accent),
+            ..
+        }) => theme.derive_with_accent(*accent, icon_theme),
+        Some(found) => found.theme.derive_with_icons(accent_slot, icon_theme),
+        None => GhosttyTheme::parse(TOKYO_NIGHT_CONF).derive_with_icons(accent_slot, icon_theme),
     }
 }
 
@@ -573,19 +765,7 @@ pub fn bundled_palette_with_icons(name: &str, accent_slot: u8, icon_theme: IconT
 }
 
 fn ghostty_config_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("ghostty"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join(".config").join("ghostty"));
-        }
-    }
-    None
+    Some(launch_core::xdg::config_home()?.join("ghostty"))
 }
 
 fn resolve_requested_theme(
@@ -884,7 +1064,10 @@ mod tests {
         // Duplicate of bundled name (case-insensitive) should be deduplicated.
         std::fs::write(themes_dir.join("tokyonight.conf"), "background = #000000\n").unwrap();
 
-        let entries = list_available_themes(&root);
+        let mut entries = list_available_themes(&root);
+        if cfg!(target_os = "linux") {
+            assert_eq!(entries.remove(0).id, ThemeRef::DESKTOP);
+        }
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -991,5 +1174,60 @@ mod tests {
         assert!(import_theme_file(&huge_src, &data_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_theme_uses_desktop_colours_and_accent_then_falls_back() {
+        let root = temp_dir("desktop");
+        let env = DesktopEnv {
+            config_home: root.join("config"),
+            cache_home: root.join("cache"),
+            data_home: root.join("share"),
+        };
+        let mut paths = ThemePaths::custom(None, vec![root.join("data").join("themes")]);
+        paths.desktop = Some(env.clone());
+        let mut cache = ThemeCache::with_paths(paths);
+        let prefs = UserPrefs {
+            theme: ThemeRef::desktop(),
+            ..UserPrefs::default()
+        };
+        let data_dir = root.join("data");
+
+        // Nothing on disk: Tokyo Night, with the user's accent slot.
+        let fallback = cache.palette(&prefs, &data_dir, true);
+        assert_eq!(
+            fallback,
+            bundled_palette(ThemeRef::TOKYO_NIGHT, prefs.accent_slot)
+        );
+        assert_eq!(
+            cache.resolved_name(&prefs, &data_dir, true),
+            ThemeRef::DESKTOP
+        );
+        assert_eq!(cache.desktop_source(), None);
+
+        let colors = env.config_home.join("omarchy/current/theme/colors.toml");
+        std::fs::create_dir_all(colors.parent().unwrap()).unwrap();
+        std::fs::write(
+            &colors,
+            "accent = \"#e0af68\"\nbackground = \"#fafafa\"\nforeground = \"#202020\"\n",
+        )
+        .unwrap();
+        cache.recheck_on_show(&prefs, &data_dir, true);
+        let palette = cache.palette(&prefs, &data_dir, true);
+        assert!(!palette.dark);
+        assert_eq!(palette.derived.bg, Rgb::new(0xfa, 0xfa, 0xfa));
+        assert_eq!(palette.derived.accent, Rgb::new(0xe0, 0xaf, 0x68));
+        assert_eq!(cache.desktop_source(), Some("Omarchy"));
+        let preview = cache.preview_palette(ThemeRef::DESKTOP, &data_dir, 1);
+        assert_eq!(preview.derived.accent, Rgb::new(0xe0, 0xaf, 0x68));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_entry_is_listed_first_on_linux_only() {
+        let root = temp_dir("desktop-list");
+        let first = list_available_themes(&root).remove(0);
+        assert_eq!(first.id == ThemeRef::DESKTOP, cfg!(target_os = "linux"));
     }
 }

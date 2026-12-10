@@ -1,5 +1,8 @@
 //! Settings → Permissions: every macOS privacy permission Launch uses, with live status and
 //! one button that asks for all of them, so the user can allow them in a single pass.
+//!
+//! Linux has no per-app permissions to grant: what works depends on the compositor. There the
+//! section is a status page instead (`render_linux_status`), and nothing asks for a password.
 
 use launch_macos_ffi::CalendarAccess;
 use launch_snippets::{
@@ -27,9 +30,37 @@ pub(super) const KEYWORDS: &[&str] = &[
     "paste",
     "setup",
     "set up",
+    "status",
+    "wayland",
+    "hyprland",
 ];
 
+#[cfg(not(target_os = "linux"))]
 pub(super) const ROW_LABELS: &[&str] = &["Accessibility", "Input Monitoring", "Calendar"];
+#[cfg(target_os = "linux")]
+pub(super) const ROW_LABELS: &[&str] = &LINUX_LABELS;
+
+/// The Linux status rows, `(key, label)`, in display order; `render_linux_status` fills in each
+/// row's hint and pill in the same order.
+const LINUX_ROWS: [(&str, &str); 6] = [
+    ("status-hotkey", "Launch hotkey"),
+    ("status-clipboard", "Clipboard history"),
+    ("status-paste", "Paste into apps"),
+    ("status-open-apps", "Opening apps"),
+    ("status-snippet-keywords", "Snippet keywords"),
+    ("status-calendar", "Calendar"),
+];
+
+#[cfg(target_os = "linux")]
+const LINUX_LABELS: [&str; LINUX_ROWS.len()] = {
+    let mut out = [""; LINUX_ROWS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = LINUX_ROWS[i].1;
+        i += 1;
+    }
+    out
+};
 
 /// Pane anchors in System Settings → Privacy & Security.
 const PANE_ACCESSIBILITY: &str = "Privacy_Accessibility";
@@ -49,7 +80,7 @@ impl SettingsState {
     /// its list in System Settings (the first time, with a system prompt), so the user only has
     /// to switch them on; then the first pane still missing is opened.
     pub(crate) fn request_all_permissions(&mut self) {
-        if cfg!(test) || rune::is_headless() {
+        if cfg!(test) || rune::is_headless() || cfg!(target_os = "linux") {
             return;
         }
         if !has_post_event_access() {
@@ -104,6 +135,14 @@ fn permission_row(
 }
 
 pub(super) fn render_permissions_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    if cfg!(target_os = "linux") {
+        render_linux_status(s, &linux_facts(), p)
+    } else {
+        render_macos_permissions(s, p)
+    }
+}
+
+fn render_macos_permissions(s: &SettingsState, p: &Palette) -> Vec<El> {
     let calendar = calendar_status();
     let calendar_state = match calendar {
         CalendarAccess::Full => None,
@@ -205,4 +244,135 @@ pub(super) fn render_permissions_section(s: &SettingsState, p: &Palette) -> Vec<
         group_with("Permissions", None, None, list_card, p),
         hint,
     ]
+}
+
+/// What this Linux session offers Launch.
+struct LinuxFacts {
+    /// The compositor shares the clipboard (a data-control protocol).
+    clipboard: bool,
+    /// Running under Hyprland, which opens apps and sends the paste shortcut for Launch.
+    hyprland: bool,
+    /// A compositor key binding (`launch --toggle` …) has reached Launch since it started.
+    hotkey_seen: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_facts() -> LinuxFacts {
+    if cfg!(test) || rune::is_headless() {
+        return LinuxFacts {
+            clipboard: true,
+            hyprland: true,
+            hotkey_seen: false,
+        };
+    }
+    LinuxFacts {
+        clipboard: launch_clipboard::history_supported(),
+        hyprland: crate::hyprland::socket().is_some(),
+        hotkey_seen: crate::single_instance::command_received(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_facts() -> LinuxFacts {
+    LinuxFacts {
+        clipboard: false,
+        hyprland: false,
+        hotkey_seen: false,
+    }
+}
+
+/// Linux: one row per capability, saying whether it works here and, if not, what would make it.
+fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Vec<El> {
+    let hotkey = if facts.hotkey_seen {
+        (
+            "Your compositor's key binding reaches Launch.",
+            ("Working", p.success),
+        )
+    } else {
+        (
+            "Bind a key to `launch --toggle` in your compositor (also `--clipboard`, \
+             `--snippets`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd(\"launch --toggle\"))",
+            ("Not used yet", p.text_muted),
+        )
+    };
+    let clipboard = if !s.prefs.clipboard_enabled {
+        ("Turned off in Clipboard History.", ("Off", p.text_muted))
+    } else if facts.clipboard {
+        (
+            "Launch sees each copy through the compositor. Nothing to allow.",
+            ("Available", p.success),
+        )
+    } else {
+        (
+            "This compositor doesn't share the clipboard with apps (no data-control protocol).",
+            ("Unavailable", p.warning),
+        )
+    };
+    let (paste, open_apps) = if facts.hyprland {
+        (
+            (
+                "Hyprland sends Ctrl+V (Ctrl+Shift+V in terminals) to the app you were using.",
+                ("Via Hyprland", p.success),
+            ),
+            (
+                "Hyprland starts the apps you pick.",
+                ("Via Hyprland", p.success),
+            ),
+        )
+    } else {
+        (
+            (
+                "Outside Hyprland, items are copied and you paste them yourself.",
+                ("Copy only", p.text_muted),
+            ),
+            (
+                "Opening apps needs Hyprland for now.",
+                ("Unavailable", p.warning),
+            ),
+        )
+    };
+
+    let states: [(&str, (&str, rune::Color)); LINUX_ROWS.len()] = [
+        hotkey,
+        clipboard,
+        paste,
+        open_apps,
+        (
+            "Wayland doesn't let apps see what you type in other apps, so typed keywords \
+             don't expand. Run snippets from the Snippets view.",
+            ("Not on Wayland", p.text_muted),
+        ),
+        (
+            "My Schedule reads the macOS calendar; Linux calendars aren't supported yet.",
+            ("Not yet", p.text_muted),
+        ),
+    ];
+    let rows = LINUX_ROWS
+        .iter()
+        .zip(states)
+        .map(|(&(key, label), (hint, (pill, color)))| {
+            setting_row(
+                label,
+                Some(hint.to_owned()),
+                row().key(key).center_y().child(status_pill(pill, color, p)),
+                true,
+                p,
+            )
+        })
+        .collect();
+    let card = settings_card("permissions-status-card", rows, p);
+
+    let hint = col().w_full().px(2.0).child(
+        text(
+            "Linux has no per-app permission prompts like macOS: what Launch can do depends on \
+             your compositor, and none of it needs your password.",
+        )
+        .font(TextStyle::new(11.5, 400.0).lh(17.0))
+        .color(p.text_faint)
+        .wrap()
+        .w_full()
+        .min_w(0.0),
+    );
+
+    vec![group_with("Status", None, None, card, p), hint]
 }

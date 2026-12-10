@@ -4,7 +4,7 @@
 # `Launch-<version>-universal.dmg` line from the release SHA256SUMS.txt.
 
 cask "launch" do
-  version "0.2.3"
+  version "0.3.0"
   sha256 "REPLACE_WITH_DMG_SHA256_FROM_SHA256SUMS"
 
   url "https://github.com/adrianprach/launch/releases/download/v#{version}/Launch-#{version}-universal.dmg"

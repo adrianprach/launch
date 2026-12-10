@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_AI_SYSTEM_PROMPT: &str = "You are a concise, helpful assistant inside a macOS launcher. Answer directly and clearly using brief Markdown when useful.";
+pub const DEFAULT_AI_SYSTEM_PROMPT: &str = if cfg!(target_os = "macos") {
+    "You are a concise, helpful assistant inside a macOS launcher. Answer directly and clearly using brief Markdown when useful."
+} else {
+    "You are a concise, helpful assistant inside a Linux desktop launcher. Answer directly and clearly using brief Markdown when useful."
+};
 pub const DEFAULT_AI_RETENTION_DAYS: u32 = 30;
 
 /// Built-in OpenAI-compatible provider presets.

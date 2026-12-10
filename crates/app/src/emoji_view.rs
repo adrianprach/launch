@@ -365,8 +365,9 @@ impl Launcher {
 
         let target_pid = self.paste_target_pid();
         if paste && !cfg!(test) && !rune::is_headless() && self.ensure_post_paste_access() {
-            crate::reset_and_close(self, tx);
-            launch_snippets::paste_rendered_delayed(
+            crate::paste_rendered_after_hide(
+                self,
+                tx,
                 launch_snippets::RenderedSnippet {
                     plain: glyph,
                     html: None,

@@ -457,7 +457,10 @@ pub(super) fn render_ai_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         vec![
             setting_row(
                 "Save conversation history",
-                Some("Keep Quick AI chats locally on this Mac so you can resume them".to_owned()),
+                Some(format!(
+                    "Keep Quick AI chats locally on this {} so you can resume them",
+                    launch_core::DEVICE
+                )),
                 toggle_switch(
                     "toggle-ai-save-history",
                     "Save conversation history",

@@ -40,7 +40,7 @@ const BROWSERS: [(&str, &str); 8] = [
 
 impl Player {
     /// The app answering Apple Events (`None` for a browser tab).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     fn bundle_id(self) -> Option<&'static str> {
         match self {
             Player::Music => Some("com.apple.Music"),
@@ -67,7 +67,7 @@ impl Player {
     }
 
     /// Event class of the player's own commands (`next track`, `playpause`, …).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     fn command_class(self) -> [u8; 4] {
         match self {
             Player::Spotify => *b"spfy",
@@ -76,6 +76,7 @@ impl Player {
     }
 
     /// Music reports a track's duration in seconds, Spotify in milliseconds.
+    #[cfg(any(target_os = "macos", test))]
     fn duration_secs(self, raw: f64) -> f64 {
         match self {
             Player::Spotify => raw / 1000.0,
@@ -93,6 +94,7 @@ pub enum Control {
 }
 
 impl Control {
+    #[cfg(target_os = "macos")]
     fn event_id(self) -> [u8; 4] {
         match self {
             Control::Previous => *b"Prev",

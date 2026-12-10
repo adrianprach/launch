@@ -1,14 +1,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use launch_clipboard::{ClipboardStore, now_unix_secs};
 use launch_core::{
-    ClipboardPrimaryAction, DataDir, IconTheme, NavStyle, SearchSensitivity, SnippetExpandTrigger,
-    TextScale, ThemeRef, ThemeSource, TimeFormat, UserPrefs, WeekStart, WindowMode, WindowPosition,
-    save_prefs,
+    ClipboardPrimaryAction, DataDir, IconTheme, LauncherStyle, NavStyle, SearchSensitivity,
+    SnippetExpandTrigger, TextScale, ThemeRef, ThemeSource, TimeFormat, UserPrefs, WeekStart,
+    WindowMode, WindowPosition, save_prefs,
 };
 use launch_snippets::{
     ExpansionStatus, SnippetStore, has_input_monitoring_access, has_post_event_access,
@@ -29,6 +29,13 @@ use crate::shortcut_ui::{
 use crate::theme::{
     MONO_FAMILY, Palette, ThemeCache, ThemeEntry, ghostty_detected_theme, import_theme_file,
     list_available_themes,
+};
+
+/// Whose Dark and Light mode "Match system appearance" follows.
+const APPEARANCE_SOURCE: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "the desktop's"
 };
 
 pub(super) const RETENTION_OPTIONS: &[(u32, &str)] = &[
@@ -168,10 +175,17 @@ impl SettingsSection {
             }
             SettingsSection::Notch => "Live status around the camera, toasts and the quick panel.",
             SettingsSection::Caffeinate => {
-                "Keep your Mac awake without a background helper. State resets when Launch quits."
+                if cfg!(target_os = "macos") {
+                    "Keep your Mac awake without a background helper. State resets when Launch quits."
+                } else {
+                    "Keep your computer awake without a background helper. State resets when Launch quits."
+                }
             }
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
+            }
+            SettingsSection::Permissions if cfg!(target_os = "linux") => {
+                "What Launch can do in this session. Linux has no permission prompts to answer."
             }
             SettingsSection::Permissions => {
                 "Accessibility, Input Monitoring and Calendar access, allowed in one pass."
@@ -368,6 +382,7 @@ impl SettingsSection {
                 "Match system appearance",
                 "Accent colour",
                 "Icon style",
+                "Wallpapers folder",
                 "Theme library",
                 "Themes folder",
             ],
@@ -683,6 +698,17 @@ pub struct SettingsUiState {
     pub raycast_import_status: Option<(String, bool)>,
     /// True while dragging a `.json` file over the Settings window.
     pub raycast_drop_hover: bool,
+    /// A data folder picked but not applied yet: asking whether to bring the items along.
+    pub library_pending: Option<LibraryChoice>,
+    /// Last data-folder change: status text and whether it is an error.
+    pub library_status: Option<(String, bool)>,
+}
+
+/// A data folder change waiting for the user's answer (`None` = back to the default place).
+#[derive(Clone, Debug)]
+pub struct LibraryChoice {
+    pub target: Option<PathBuf>,
+    pub contents: crate::library::Contents,
 }
 
 impl Default for SettingsUiState {
@@ -700,6 +726,8 @@ impl Default for SettingsUiState {
             theme_import_status: None,
             raycast_import_status: None,
             raycast_drop_hover: false,
+            library_pending: None,
+            library_status: None,
         }
     }
 }
@@ -749,8 +777,8 @@ pub struct SettingsState {
 
 impl SettingsState {
     pub(crate) fn refresh_permissions(&mut self) {
-        self.post_access_granted = has_post_event_access();
-        self.input_access_granted = has_input_monitoring_access();
+        self.post_access_granted = crate::paste_access();
+        self.input_access_granted = crate::keystroke_access();
         self.launcher.update(|launcher, _| {
             launcher.sync_keyword_expander();
         });
@@ -1200,6 +1228,24 @@ pub(super) fn setting_row_styled_hint(
     r
 }
 
+/// A setting row whose switch flips one `bool` pref (`field`), then saves it and updates the
+/// launcher.
+fn pref_toggle_row(
+    key: &'static str,
+    label: &'static str,
+    hint: &str,
+    on: bool,
+    field: fn(&mut UserPrefs) -> &mut bool,
+    p: &Palette,
+) -> El {
+    let switch = toggle_switch(key, label, on, true, p, move |st, tx| {
+        let value = field(&mut st.prefs);
+        *value = !*value;
+        sync_prefs_and_launcher(st, tx);
+    });
+    setting_row(label, Some(hint.to_owned()), switch, true, p)
+}
+
 pub(super) fn toggle_switch(
     key: impl Into<String>,
     a11y_label: impl Into<String>,
@@ -1577,6 +1623,29 @@ fn text_button(
         )
 }
 
+/// A full-width result line under a card's rows: a dot and the message, green for success,
+/// red for an error (`(message, is_error)`).
+fn status_message_row(key: &str, (msg, is_err): &(String, bool), p: &Palette) -> El {
+    let color = if *is_err { p.danger } else { p.success };
+    row()
+        .key(key)
+        .w_full()
+        .min_h(36.0)
+        .px(ROW_PAD_X)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(el().w(6.0).h(6.0).radius(3.0).fill(color))
+        .child(
+            text(msg.clone())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(color)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 fn status_pill(label: impl Into<String>, color: Color, p: &Palette) -> El {
     row()
         .h(24.0)
@@ -1731,6 +1800,39 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
         )
 }
 
+/// The strip above the sidebar search box. On macOS it clears the traffic lights over the
+/// transparent titlebar. Linux compositors such as Hyprland draw no window frame, so it carries
+/// a close button there. Either way it drags the window.
+fn sidebar_titlebar(p: &Palette) -> El {
+    let strip = row()
+        .key("settings-sidebar-titlebar")
+        .w_full()
+        .h(SIDEBAR_TITLEBAR_H)
+        .center_y()
+        .window_drag();
+    if !cfg!(target_os = "linux") {
+        return strip;
+    }
+    strip.child(
+        row()
+            .key("settings-close")
+            .role("button")
+            .label("Close Settings")
+            .focusable(true)
+            .w(22.0)
+            .h(22.0)
+            .center()
+            .radius(11.0)
+            .hover(p.hover)
+            .on_press_tx(|_: &mut SettingsState, tx: &mut Tx| tx.close_window())
+            .child(
+                text("×")
+                    .font(TextStyle::new(17.0, 400.0))
+                    .color(p.text_muted),
+            ),
+    )
+}
+
 fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
     let query = s.ui.sidebar_query.text.as_str();
     let searching = !query.trim().is_empty();
@@ -1779,13 +1881,7 @@ fn render_sidebar(s: &SettingsState, p: &Palette) -> El {
         .gap(2.0)
         // Keeps the search box clear of the traffic lights, which sit over
         // the transparent titlebar, and lets the strip drag the window.
-        .child(
-            row()
-                .key("settings-sidebar-titlebar")
-                .w_full()
-                .h(SIDEBAR_TITLEBAR_H)
-                .window_drag(),
-        )
+        .child(sidebar_titlebar(p))
         .child(search_box);
 
     let hits = search_settings(query);
@@ -1943,21 +2039,12 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 false,
                 p,
             ),
-            setting_row(
+            pref_toggle_row(
+                "toggle-show-menu-bar",
                 "Show in menu bar",
-                Some("When hidden, open Launch with the hotkey or ⌘,".to_owned()),
-                toggle_switch(
-                    "toggle-show-menu-bar",
-                    "Show in menu bar",
-                    s.prefs.show_menu_bar,
-                    true,
-                    p,
-                    |st, tx| {
-                        st.prefs.show_menu_bar = !st.prefs.show_menu_bar;
-                        sync_prefs_and_launcher(st, tx);
-                    },
-                ),
-                true,
+                "When hidden, open Launch with the hotkey or ⌘,",
+                s.prefs.show_menu_bar,
+                |prefs| &mut prefs.show_menu_bar,
                 p,
             ),
         ],
@@ -1966,6 +2053,7 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
 
     let text_size_idx = usize::from(s.prefs.text_scale == TextScale::Large);
     let window_mode_idx = usize::from(s.prefs.window_mode == WindowMode::Compact);
+    let launcher_style_idx = usize::from(s.prefs.launcher_style == LauncherStyle::Minimal);
     let window_pos_idx = match s.prefs.window_position {
         WindowPosition::Cursor => 0,
         WindowPosition::Center => 1,
@@ -2011,6 +2099,29 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                             WindowMode::Compact
                         } else {
                             WindowMode::Default
+                        };
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Launcher style",
+                Some(
+                    "Minimal is a dense list with an accent border, like walker or wofi".to_owned(),
+                ),
+                segmented_control(
+                    "seg-launcher-style",
+                    &["Standard", "Minimal"],
+                    launcher_style_idx,
+                    true,
+                    p,
+                    |st, idx, tx| {
+                        st.prefs.launcher_style = if idx == 1 {
+                            LauncherStyle::Minimal
+                        } else {
+                            LauncherStyle::Standard
                         };
                         sync_prefs_and_launcher(st, tx);
                     },
@@ -2085,6 +2196,91 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ]
 }
 
+/// Linux: how much of Hyprland's own look Launch follows. Nothing elsewhere.
+fn hyprland_theme_rows(s: &SettingsState, p: &Palette) -> Vec<El> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    vec![
+        pref_toggle_row(
+            "toggle-hyprland-accent",
+            "Hyprland border as accent",
+            "Use your active window border colour (when you've set one) instead of the \
+             theme's accent or the swatch above",
+            s.prefs.hyprland_accent,
+            |prefs| &mut prefs.hyprland_accent,
+            p,
+        ),
+        pref_toggle_row(
+            "toggle-hyprland-shape",
+            "Match Hyprland corners and gaps",
+            "The launcher and notch panel use your window rounding, and the panel sits your \
+             outer gap below the bar",
+            s.prefs.hyprland_shape,
+            |prefs| &mut prefs.hyprland_shape,
+            p,
+        ),
+        setting_row(
+            "Wallpapers folder",
+            Some(match &s.prefs.wallpaper_dir {
+                Some(dir) => abbreviate_home(dir),
+                None => "Default · ~/Pictures/Wallpapers, Omarchy, ~/.local/share/backgrounds"
+                    .to_owned(),
+            }),
+            {
+                let mut controls = row().gap(8.0).center_y().child(secondary_button(
+                    "themes-wallpaper-choose",
+                    "Choose…",
+                    false,
+                    s.persist_prefs,
+                    p,
+                    choose_wallpaper_folder,
+                ));
+                if s.prefs.wallpaper_dir.is_some() {
+                    controls = controls.child(secondary_button(
+                        "themes-wallpaper-default",
+                        "Use default",
+                        false,
+                        true,
+                        p,
+                        |st, tx| {
+                            st.prefs.wallpaper_dir = None;
+                            sync_prefs_and_launcher(st, tx);
+                        },
+                    ));
+                }
+                controls
+            },
+            true,
+            p,
+        ),
+    ]
+}
+
+fn choose_wallpaper_folder(st: &mut SettingsState, tx: &mut Tx) {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) || rune::is_headless() {
+            return;
+        }
+        let options = rune::FileDialogOptions {
+            title: "Choose a wallpapers folder".to_owned(),
+            directory: st.prefs.wallpaper_dir.clone(),
+            ..rune::FileDialogOptions::default()
+        };
+        tx.open_folder(options, |st: &mut SettingsState, result, tx| {
+            if let Ok(Some(dir)) = result {
+                st.prefs.wallpaper_dir = Some(dir);
+                sync_prefs_and_launcher(st, tx);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (st, tx);
+    }
+}
+
 fn render_themes_section(
     s: &SettingsState,
     available_themes: &[ThemeEntry],
@@ -2100,6 +2296,19 @@ fn render_themes_section(
         match ghostty_detected_theme(system_dark) {
             Some(name) => format!("Detected: {name}"),
             None => "No theme set in ~/.config/ghostty/config".to_owned(),
+        }
+    } else if ThemeRef::new(s.theme_cache.borrow_mut().resolved_name(
+        &s.prefs,
+        &s.data_dir,
+        system_dark,
+    ))
+    .is_desktop()
+    {
+        match s.theme_cache.borrow().desktop_source() {
+            Some(source) => format!("Desktop colours from {source}"),
+            None => "No desktop theme found (Omarchy, pywal, base16, terminal, GTK, Waybar, \
+                 launcher); using Tokyo Night"
+                .to_owned(),
         }
     } else {
         "Bundled and imported Ghostty-format themes".to_owned()
@@ -2208,9 +2417,9 @@ fn render_themes_section(
             setting_row(
                 "Match system appearance",
                 Some(if match_on {
-                    "Follows macOS Dark and Light mode".to_owned()
+                    format!("Follows {APPEARANCE_SOURCE} Dark and Light mode")
                 } else {
-                    "Switch themes with macOS Dark and Light mode".to_owned()
+                    format!("Switch themes with {APPEARANCE_SOURCE} Dark and Light mode")
                 }),
                 match_controls,
                 true,
@@ -2243,7 +2452,10 @@ fn render_themes_section(
                 true,
                 p,
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(hyprland_theme_rows(s, p))
+        .collect(),
         p,
     );
 
@@ -2361,27 +2573,8 @@ fn render_themes_section(
         true,
         p,
     )];
-    if let Some((msg, is_err)) = &s.ui.theme_import_status {
-        let color = if *is_err { p.danger } else { p.success };
-        folder_rows.push(
-            row()
-                .key("theme-import-status")
-                .w_full()
-                .min_h(36.0)
-                .px(ROW_PAD_X)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().w(6.0).h(6.0).radius(3.0).fill(color))
-                .child(
-                    text(msg.clone())
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(color)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        );
+    if let Some(status) = &s.ui.theme_import_status {
+        folder_rows.push(status_message_row("theme-import-status", status, p));
     }
     let folder_card = settings_card("themes-folder-card", folder_rows, p);
 
@@ -2508,21 +2701,12 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             true,
             p,
         ),
-        setting_row(
+        pref_toggle_row(
+            "toggle-clip-bump",
             "Move item to top after use",
-            Some("Bring recently pasted entries back to the top".to_owned()),
-            toggle_switch(
-                "toggle-clip-bump",
-                "Move item to top after use",
-                s.prefs.clipboard_bump_on_use,
-                true,
-                p,
-                |st, tx| {
-                    st.prefs.clipboard_bump_on_use = !st.prefs.clipboard_bump_on_use;
-                    sync_prefs_and_launcher(st, tx);
-                },
-            ),
-            true,
+            "Bring recently pasted entries back to the top",
+            s.prefs.clipboard_bump_on_use,
+            |prefs| &mut prefs.clipboard_bump_on_use,
             p,
         ),
         setting_row(
@@ -2543,7 +2727,12 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             p,
         ),
     ];
-    if !s.post_access_granted && s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste {
+    // macOS only: on Linux nothing can be granted (Hyprland pastes, elsewhere Launch copies),
+    // and Settings → Permissions says which.
+    if cfg!(target_os = "macos")
+        && !s.post_access_granted
+        && s.prefs.clipboard_primary == ClipboardPrimaryAction::Paste
+    {
         behavior_rows.push(setting_row(
             "Paste permission",
             Some(
@@ -2785,11 +2974,15 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         )
     };
 
-    let needs_both = s.prefs.snippets_expansion_enabled
+    let expansion_supported = crate::KEYWORD_EXPANSION_SUPPORTED;
+    let needs_both = expansion_supported
+        && s.prefs.snippets_expansion_enabled
         && snip_kw > 0
         && !s.input_access_granted
         && !s.post_access_granted;
-    let (status_label, status_color) = if needs_both {
+    let (status_label, status_color) = if !expansion_supported {
+        ("Unavailable", p.text_muted)
+    } else if needs_both {
         ("Needs Permissions", p.warning)
     } else {
         match s.expansion_status {
@@ -2801,12 +2994,13 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         }
     };
 
-    let access_needed = !s.post_access_granted
-        || (snip_kw > 0 && !s.input_access_granted)
-        || matches!(
-            s.expansion_status,
-            ExpansionStatus::NeedsInputMonitoring | ExpansionStatus::NeedsAccessibility
-        );
+    let access_needed = expansion_supported
+        && (!s.post_access_granted
+            || (snip_kw > 0 && !s.input_access_granted)
+            || matches!(
+                s.expansion_status,
+                ExpansionStatus::NeedsInputMonitoring | ExpansionStatus::NeedsAccessibility
+            ));
 
     let counts_summary = format!(
         "{snip_total} {} · {snip_kw} {} · {snip_sc} {}",
@@ -2920,12 +3114,20 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Keyword expansion",
-                Some("Expand typed snippet keywords in any app".to_owned()),
+                Some(
+                    if expansion_supported {
+                        "Expand typed snippet keywords in any app"
+                    } else {
+                        "Not available on Wayland: apps can't see what you type in other apps. \
+                         Run snippets from the Snippets view instead"
+                    }
+                    .to_owned(),
+                ),
                 toggle_switch(
                     "toggle-snippet-expansion",
                     "Keyword expansion",
                     s.prefs.snippets_expansion_enabled,
-                    true,
+                    expansion_supported,
                     p,
                     |st, _| {
                         st.prefs.snippets_expansion_enabled = !st.prefs.snippets_expansion_enabled;
@@ -2997,21 +3199,16 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 true,
                 p,
             ),
-            setting_row(
+            pref_toggle_row(
+                "toggle-snip-restore-clip",
                 "Restore clipboard after expanding",
-                Some("Put back what you had copied after pasting".to_owned()),
-                toggle_switch(
-                    "toggle-snip-restore-clip",
-                    "Restore clipboard after expanding",
-                    s.prefs.snippets_restore_clipboard,
-                    true,
-                    p,
-                    |st, tx| {
-                        st.prefs.snippets_restore_clipboard = !st.prefs.snippets_restore_clipboard;
-                        sync_prefs_and_launcher(st, tx);
-                    },
-                ),
-                true,
+                if cfg!(target_os = "linux") {
+                    "macOS only: on Linux the pasted text stays on the clipboard"
+                } else {
+                    "Put back what you had copied after pasting"
+                },
+                s.prefs.snippets_restore_clipboard,
+                |prefs| &mut prefs.snippets_restore_clipboard,
                 p,
             ),
         ],
@@ -3156,10 +3353,13 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     };
 
     let mut command_rows = vec![table_header("cmd-list-header")];
+    let mut hypr_rows = vec![table_header("cmd-hyprland-list-header")];
     let mut system_rows = vec![table_header("cmd-system-list-header")];
     for cmd in crate::BUILTIN_COMMANDS {
         let target = if cmd.id.starts_with("system:") {
             &mut system_rows
+        } else if cmd.id.starts_with("hypr:") {
+            &mut hypr_rows
         } else {
             &mut command_rows
         };
@@ -3239,32 +3439,48 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             },
         ));
 
-    vec![
-        group_with(
-            "Built-in commands",
-            Some("Exact aliases rank first · hotkeys work globally".to_owned()),
+    let mut sections = vec![group_with(
+        "Built-in commands",
+        Some("Exact aliases rank first · hotkeys work globally".to_owned()),
+        None,
+        commands_card,
+        p,
+    )];
+    if hypr_rows.len() > 1 {
+        let hypr_card = settings_card("commands-hyprland-card", hypr_rows, p);
+        sections.push(group_with(
+            "Hyprland",
+            Some("Window switcher, bindings, workspaces, layouts, wallpapers & config".to_owned()),
             None,
-            commands_card,
+            hypr_card,
             p,
+        ));
+    }
+    sections.push(group_with(
+        "System commands",
+        Some(
+            if cfg!(target_os = "linux") {
+                "Lock, log out, restart, shut down, sleep & session utilities"
+            } else {
+                "Log out, restart, shut down, sleep & macOS utilities"
+            }
+            .to_owned(),
         ),
-        group_with(
-            "System commands",
-            Some("Log out, restart, shut down, sleep & macOS utilities".to_owned()),
-            None,
-            system_card,
-            p,
-        ),
-        group_with(
-            "Application search scope",
-            Some(format!(
-                "{} apps · indexed in {:.1} ms",
-                s.app_count, s.discovery_ms
-            )),
-            Some(scope_controls),
-            scope_card,
-            p,
-        ),
-    ]
+        None,
+        system_card,
+        p,
+    ));
+    sections.push(group_with(
+        "Application search scope",
+        Some(format!(
+            "{} apps · indexed in {:.1} ms",
+            s.app_count, s.discovery_ms
+        )),
+        Some(scope_controls),
+        scope_card,
+        p,
+    ));
+    sections
 }
 
 fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
@@ -3457,12 +3673,224 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ));
 
     let data_card = settings_card("advanced-data-card", data_rows, p);
+    let library_card = settings_card("advanced-library-card", library_rows(s, p), p);
 
     vec![
+        group("Storage", library_card, p),
         group("Search & answer cards", search_card, p),
         group("Calendar & calculator", locale_card, p),
         group("Import, export & reset", data_card, p),
     ]
+}
+
+/// Settings → Advanced → Storage: where snippets, quicklinks and notes live.
+fn library_rows(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let place = match &s.prefs.library_dir {
+        Some(dir) => format!(
+            "{} · notes are Markdown files in its Notes folder",
+            dir.display()
+        ),
+        None => format!("Default · {}", s.data_dir.display()),
+    };
+    let mut controls = row().gap(8.0).center_y().child(secondary_button(
+        "adv-library-choose",
+        "Choose…",
+        false,
+        s.persist_prefs,
+        p,
+        choose_library_folder,
+    ));
+    if s.prefs.library_dir.is_some() {
+        controls = controls.child(secondary_button(
+            "adv-library-default",
+            "Use default",
+            false,
+            true,
+            p,
+            |st, _| {
+                st.ui.library_status = None;
+                propose_library(st, None);
+            },
+        ));
+    }
+    let mut rows = vec![setting_row(
+        "Data folder",
+        Some(format!(
+            "Where snippets, quicklinks and notes are kept, e.g. a synced folder. {place}"
+        )),
+        controls,
+        true,
+        p,
+    )];
+
+    if let Some(choice) = &s.ui.library_pending {
+        let where_ = crate::library::place_label(choice.target.as_deref());
+        let where_ = where_[..1].to_uppercase() + &where_[1..];
+        let (msg, keep_label, bring_label) = if choice.contents.is_empty() {
+            (
+                format!("{where_} is empty. Move your snippets, quicklinks and notes there?"),
+                "Start empty",
+                "Move my items here",
+            )
+        } else {
+            (
+                format!(
+                    "{where_} already has {}. Use it as it is, or merge your current items in?",
+                    choice.contents.summary()
+                ),
+                "Use what's there",
+                "Merge mine in",
+            )
+        };
+        rows.push(
+            col()
+                .key("adv-library-confirm")
+                .w_full()
+                .px(ROW_PAD_X)
+                .py(10.0)
+                .gap(8.0)
+                .child(
+                    text(format!("{msg} Nothing is deleted from where they are now."))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(p.text)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(secondary_button(
+                            "adv-library-bring",
+                            bring_label,
+                            false,
+                            true,
+                            p,
+                            |st, tx| apply_library_choice(st, true, tx),
+                        ))
+                        .child(secondary_button(
+                            "adv-library-keep",
+                            keep_label,
+                            false,
+                            true,
+                            p,
+                            |st, tx| apply_library_choice(st, false, tx),
+                        ))
+                        .child(secondary_button(
+                            "adv-library-cancel",
+                            "Cancel",
+                            false,
+                            true,
+                            p,
+                            |st, _| st.ui.library_pending = None,
+                        )),
+                ),
+        );
+    }
+
+    if let Some(status) = &s.ui.library_status {
+        rows.push(status_message_row("adv-library-status", status, p));
+    }
+    rows
+}
+
+/// Opens the folder picker (AppKit on macOS, the FileChooser portal on Linux).
+fn choose_library_folder(st: &mut SettingsState, tx: &mut Tx) {
+    st.ui.library_status = None;
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) || rune::is_headless() {
+            return;
+        }
+        let options = rune::FileDialogOptions {
+            title: "Choose a data folder".to_owned(),
+            directory: st.prefs.library_dir.clone(),
+            ..rune::FileDialogOptions::default()
+        };
+        tx.open_folder(
+            options,
+            |st: &mut SettingsState, result, _tx| match result {
+                Ok(Some(dir)) => propose_library_folder(st, &dir),
+                Ok(None) => {}
+                Err(e) => {
+                    st.ui.library_status =
+                        Some((format!("Couldn't open the folder picker: {e}"), true))
+                }
+            },
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tx;
+        if let Some(dir) = crate::platform_dialogs::pick_folder("Choose a data folder") {
+            propose_library_folder(st, &dir);
+        }
+    }
+}
+
+fn propose_library_folder(st: &mut SettingsState, picked: &Path) {
+    let target = crate::library::normalize_choice(&st.data_dir, picked);
+    propose_library(st, target);
+}
+
+/// Asks what to do with the items before switching to `target` (no-op when it's the current place).
+fn propose_library(st: &mut SettingsState, target: Option<PathBuf>) {
+    if target == st.prefs.library_dir {
+        st.ui.library_pending = None;
+        return;
+    }
+    let contents = crate::library::contents(&st.data_dir, target.as_deref());
+    st.ui.library_pending = Some(LibraryChoice { target, contents });
+}
+
+/// Switches to the pending data folder, first copying the current items there when `bring`.
+fn apply_library_choice(st: &mut SettingsState, bring: bool, tx: &mut Tx) {
+    let Some(choice) = st.ui.library_pending.take() else {
+        return;
+    };
+    let data_dir = st.data_dir.clone();
+    if bring {
+        let result = {
+            let snippets = st.snippet_store.lock().unwrap_or_else(|e| e.into_inner());
+            let quicklinks = st.quicklinks.lock();
+            let mut notes = st.notes.as_ref().map(|n| n.lock());
+            let mut fallback = launch_notes::NoteStore::in_memory(Vec::new());
+            let notes = notes.as_deref_mut().unwrap_or(&mut fallback);
+            crate::library::bring_items(
+                &data_dir,
+                choice.target.as_deref(),
+                &snippets,
+                &quicklinks,
+                notes,
+            )
+        };
+        if let Err(e) = result {
+            st.ui.library_status = Some((e, true));
+            return;
+        }
+    }
+    st.prefs.library_dir = choice.target.clone();
+    if let Some(notes) = &st.notes {
+        let mut store = notes.lock();
+        let _ = store.flush();
+        *store = crate::library::open_notes(&data_dir, &st.prefs);
+    }
+    *st.snippet_store.lock().unwrap_or_else(|e| e.into_inner()) =
+        crate::library::open_snippets(&data_dir, &st.prefs);
+    *st.quicklinks.lock() = crate::library::open_quicklinks(&data_dir, &st.prefs);
+    st.quicklinks.bump();
+    if let Some(notes) = &st.notes {
+        notes.reload();
+    }
+    sync_prefs_and_refresh_items(st, tx);
+    st.launcher.update(|l, _| {
+        l.sync_snippets_from_settings();
+        l.sync_keyword_expander();
+        l.recompute_notes_filter();
+    });
+    sync_quicklinks_to_launcher(st);
+    let now = crate::library::contents(&data_dir, choice.target.as_deref());
+    let place = crate::library::place_label(choice.target.as_deref());
+    st.ui.library_status = Some((format!("Using {place} · {}", now.summary()), false));
 }
 
 fn render_raycast_import_rows(
@@ -3485,27 +3913,8 @@ fn render_raycast_import_rows(
         p,
     )];
 
-    if let Some((msg, is_err)) = &s.ui.raycast_import_status {
-        let color = if *is_err { p.danger } else { p.success };
-        rows.push(
-            row()
-                .key("adv-raycast-status")
-                .w_full()
-                .min_h(36.0)
-                .px(ROW_PAD_X)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().w(6.0).h(6.0).radius(3.0).fill(color))
-                .child(
-                    text(msg.clone())
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(color)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        );
+    if let Some(status) = &s.ui.raycast_import_status {
+        rows.push(status_message_row("adv-raycast-status", status, p));
     }
 
     rows
@@ -3793,9 +4202,13 @@ fn render_about_section(p: &Palette) -> Vec<El> {
                         ),
                 )
                 .child(
-                    text("A local-first launcher for macOS, written in Rust")
-                        .font(TextStyle::new(12.5, 400.0))
-                        .color(p.text_muted),
+                    text(if cfg!(target_os = "macos") {
+                        "A local-first launcher for macOS, written in Rust"
+                    } else {
+                        "A local-first launcher for Linux, written in Rust"
+                    })
+                    .font(TextStyle::new(12.5, 400.0))
+                    .color(p.text_muted),
                 ),
         )
         .child(secondary_button(
@@ -3808,7 +4221,14 @@ fn render_about_section(p: &Palette) -> Vec<El> {
         ));
 
     let privacy_rows = [
-        ("No network requests", "Nothing leaves this Mac"),
+        (
+            "No network requests",
+            if cfg!(target_os = "macos") {
+                "Nothing leaves this Mac"
+            } else {
+                "Nothing leaves this computer"
+            },
+        ),
         ("No telemetry", "No analytics or crash reporting"),
         ("No cloud sync", "History, snippets and notes stay local"),
         ("One native process", "No helper apps or child processes"),
@@ -5542,6 +5962,90 @@ mod tests {
     }
 
     #[test]
+    fn data_folder_asks_then_moves_items_and_back() {
+        let mut h = Harness::new("library");
+        h.rt.state
+            .snippet_store
+            .lock()
+            .unwrap()
+            .create(
+                launch_snippets::SnippetDraft {
+                    title: "Hello".into(),
+                    keyword: ";hi".into(),
+                    content: "Hello there".into(),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        h.open_section(SettingsSection::Advanced);
+        assert!(h.has_key("adv-library-choose"));
+        assert!(!h.has_key("adv-library-default"));
+
+        // An empty folder: offered to move the items there.
+        let folder = h.dir.join("Sync");
+        let f = folder.clone();
+        h.rt.update(move |st, _| propose_library_folder(st, &f));
+        h.frame();
+        assert!(h.has_key("adv-library-confirm"));
+        h.click("adv-library-cancel");
+        assert!(h.rt.state.prefs.library_dir.is_none());
+        let f = folder.clone();
+        h.rt.update(move |st, _| propose_library_folder(st, &f));
+        h.frame();
+        assert!(
+            h.rt.state
+                .ui
+                .library_pending
+                .as_ref()
+                .unwrap()
+                .contents
+                .is_empty()
+        );
+        h.click("adv-library-bring");
+        assert_eq!(
+            h.rt.state.prefs.library_dir.as_deref(),
+            Some(folder.as_path())
+        );
+        assert!(folder.join("snippets.json").exists());
+        assert!(matches!(h.rt.state.ui.library_status, Some((_, false))));
+        assert_eq!(
+            h.rt.state
+                .snippet_store
+                .lock()
+                .unwrap()
+                .items()
+                .iter()
+                .filter(|s| s.keyword == ";hi")
+                .count(),
+            1
+        );
+        assert_eq!(
+            load_prefs(&h.dir).library_dir.as_deref(),
+            Some(folder.as_path())
+        );
+
+        // Back to the default place (empty here: the harness keeps its stores in memory);
+        // "Start empty" switches without copying.
+        h.click("adv-library-default");
+        assert!(
+            h.rt.state
+                .ui
+                .library_pending
+                .as_ref()
+                .unwrap()
+                .contents
+                .is_empty()
+        );
+        h.click("adv-library-keep");
+        assert!(h.rt.state.prefs.library_dir.is_none());
+        assert!(
+            folder.join("snippets.json").exists(),
+            "the folder keeps its copy"
+        );
+    }
+
+    #[test]
     fn advanced_controls_update_prefs_and_phase3_stays_disabled() {
         let mut h = Harness::new("advanced");
         h.open_section(SettingsSection::Advanced);
@@ -5586,16 +6090,18 @@ mod tests {
     fn search_matches_section_titles_and_row_labels() {
         let hits = search_settings("clip");
         let sections: Vec<SettingsSection> = hits.iter().map(|h| h.section).collect();
-        assert_eq!(
-            sections,
-            vec![
-                SettingsSection::Clipboard,
-                SettingsSection::Snippets,
-                // Its "Clipboard tile" row.
-                SettingsSection::Notch,
-                SettingsSection::Commands
-            ]
-        );
+        let mut expected = vec![
+            SettingsSection::Clipboard,
+            SettingsSection::Snippets,
+            // Its "Clipboard tile" row.
+            SettingsSection::Notch,
+            SettingsSection::Commands,
+        ];
+        if cfg!(target_os = "linux") {
+            // The status page's "Clipboard history" row.
+            expected.push(SettingsSection::Permissions);
+        }
+        assert_eq!(sections, expected);
         let snippets = &hits[1];
         assert_eq!(
             snippets.rows,
@@ -6630,6 +7136,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "linux"))]
     fn snippets_section_shows_accessibility_status_and_grant_button() {
         let mut h = Harness::new("snip-access");
         h.open_section(SettingsSection::Snippets);
@@ -6650,6 +7157,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "linux"))]
     fn permissions_section_lists_each_permission_and_offers_allow_all() {
         let mut h = Harness::new("permissions");
         h.open_section(SettingsSection::Permissions);
@@ -6678,6 +7186,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn clipboard_section_shows_grant_button_only_when_paste_lacks_accessibility() {
         let mut h = Harness::new("clip-access");
         h.open_section(SettingsSection::Clipboard);
@@ -6691,5 +7200,72 @@ mod tests {
         h.rt.state.prefs.clipboard_primary = ClipboardPrimaryAction::Copy;
         h.frame();
         assert!(!h.has_key("grant-clipboard-access"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_permissions_section_is_a_status_page_without_prompts() {
+        let mut h = Harness::new("linux-status");
+        h.open_section(SettingsSection::Permissions);
+        for key in [
+            "status-hotkey",
+            "status-clipboard",
+            "status-paste",
+            "status-open-apps",
+            "status-snippet-keywords",
+            "status-calendar",
+        ] {
+            assert!(h.has_key(key), "missing {key}");
+        }
+        assert!(!h.has_key("permissions-allow-all"));
+        assert!(
+            search_settings("wayland")
+                .iter()
+                .any(|hit| hit.section == SettingsSection::Permissions)
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_snippets_and_clipboard_never_ask_for_access() {
+        let mut h = Harness::new("linux-no-grant");
+        h.rt.state.post_access_granted = false;
+        h.rt.state.input_access_granted = false;
+        h.rt.state.prefs.clipboard_primary = ClipboardPrimaryAction::Paste;
+        h.open_section(SettingsSection::Snippets);
+        assert!(!h.has_key("grant-snippet-access"));
+        let tree = h.rt.accessibility_tree();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Unavailable") || n.value() == Some("Unavailable")),
+            "keyword expansion should read as unavailable on Wayland"
+        );
+        h.open_section(SettingsSection::Clipboard);
+        assert!(!h.has_key("grant-clipboard-access"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_hyprland_and_hyprsunset_settings_render_and_persist() {
+        let mut h = Harness::new("linux-hypr-settings");
+
+        h.open_section(SettingsSection::Notch);
+        assert!(h.has_key("toggle-notch-hyprsunset-brightness"));
+        assert!(!h.rt.state.prefs.notch.hyprsunset_brightness);
+        h.click("toggle-notch-hyprsunset-brightness");
+        assert!(h.rt.state.prefs.notch.hyprsunset_brightness);
+        assert!(h.saved().notch.hyprsunset_brightness);
+        assert!(
+            search_settings("hyprsunset")
+                .iter()
+                .any(|hit| hit.section == SettingsSection::Notch)
+        );
+
+        h.open_section(SettingsSection::Commands);
+        assert!(h.has_key("commands-hyprland-card"));
+
+        h.open_section(SettingsSection::Themes);
+        assert!(h.has_key("themes-wallpaper-choose"));
     }
 }

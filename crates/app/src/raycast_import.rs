@@ -9,7 +9,7 @@ use launch_core::raycast_import::{
 };
 use launch_core::{UserPrefs, load_prefs, save_prefs};
 use launch_notes::NoteStore;
-use launch_quicklinks::{QuicklinkDraft, QuicklinkIcon, QuicklinkStore, validate_alias};
+use launch_quicklinks::{QuicklinkDraft, QuicklinkIcon, QuicklinkStore};
 use launch_snippets::{SnippetDraft, SnippetStore, validate_keyword};
 use rune::Shortcut;
 
@@ -57,17 +57,21 @@ impl RaycastApplyReport {
             }
             return "Nothing new to import".to_owned();
         }
-        let joined = match parts.as_slice() {
-            [one] => one.clone(),
-            [a, b] => format!("{a} and {b}"),
-            [head @ .., last] => format!("{} and {last}", head.join(", ")),
-            [] => String::new(),
-        };
-        format!("Imported {joined}")
+        format!("Imported {}", join_and(&parts))
     }
 }
 
-fn plural(n: usize, singular: &str, plural: &str) -> String {
+/// "a", "a and b", "a, b and c".
+pub(crate) fn join_and(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// "1 snippet", "3 snippets".
+pub(crate) fn plural(n: usize, singular: &str, plural: &str) -> String {
     if n == 1 {
         format!("1 {singular}")
     } else {
@@ -185,41 +189,15 @@ pub fn apply_raycast_bundle(
     }
 
     for ql in &bundle.quicklinks {
-        let name_trimmed = ql.name.trim();
-        let url_trimmed = ql.url_template.trim();
-        if name_trimmed.is_empty() || url_trimmed.is_empty() {
-            report.quicklinks_skipped += 1;
-            continue;
-        }
-        let dup = quicklinks.items().iter().any(|existing| {
-            existing.url_template.eq_ignore_ascii_case(url_trimmed)
-                || existing.name.eq_ignore_ascii_case(name_trimmed)
-        });
-        if dup {
-            report.quicklinks_skipped += 1;
-            continue;
-        }
-        let alias = match validate_alias(&ql.alias) {
-            Ok(a)
-                if !a.is_empty()
-                    && !quicklinks
-                        .items()
-                        .iter()
-                        .any(|e| e.alias.eq_ignore_ascii_case(&a)) =>
-            {
-                a
-            }
-            _ => String::new(),
-        };
         let draft = QuicklinkDraft {
-            name: name_trimmed.to_owned(),
-            url_template: url_trimmed.to_owned(),
+            name: ql.name.clone(),
+            url_template: ql.url_template.clone(),
             open_with: ql.open_with.clone(),
             open_with_name: None,
             icon: QuicklinkIcon::Auto,
-            alias,
+            alias: ql.alias.clone(),
         };
-        if quicklinks.create(draft, now_secs).is_ok() {
+        if quicklinks.merge_in(draft, now_secs) {
             report.quicklinks_added += 1;
         } else {
             report.quicklinks_skipped += 1;
@@ -347,9 +325,9 @@ pub fn import_raycast_file_into_data_dir(
 
     std::fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
     let mut prefs = load_prefs(data_dir);
-    let mut snippets = SnippetStore::open(data_dir.to_path_buf());
-    let mut quicklinks = QuicklinkStore::open(data_dir.to_path_buf());
-    let mut notes = NoteStore::open(data_dir.to_path_buf());
+    let mut snippets = crate::library::open_snippets(data_dir, &prefs);
+    let mut quicklinks = crate::library::open_quicklinks(data_dir, &prefs);
+    let mut notes = crate::library::open_notes(data_dir, &prefs);
 
     let report = apply_raycast_bundle(
         &bundle,

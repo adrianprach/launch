@@ -1,13 +1,20 @@
 mod ai_view;
 mod answer_card;
+#[cfg(not(target_os = "linux"))]
 mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
 mod currency_rates;
+mod desktop_theme;
 mod dictionary_view;
 mod emoji_view;
+#[cfg(target_os = "linux")]
+mod hypr_view;
+#[cfg(target_os = "linux")]
+mod hyprland;
 mod icons;
+mod library;
 mod notch;
 mod notch_host;
 mod notes_view;
@@ -22,6 +29,8 @@ mod raycast_import;
 mod schedule_view;
 mod settings;
 mod shortcut_ui;
+#[cfg(target_os = "linux")]
+mod single_instance;
 mod snippets_view;
 mod system_cmd;
 mod theme;
@@ -40,26 +49,29 @@ use std::time::Instant;
 
 use jiff::ZonedDateTime;
 use launch_ai::AiConversationStore;
+#[cfg(not(target_os = "linux"))]
+use launch_clipboard::post_cmd_v_delayed;
 use launch_clipboard::{
     ClipboardConfig, ClipboardFilter, ClipboardItem, ClipboardKind, ClipboardStore,
-    ClipboardWatcher, current_change_count, now_unix_secs, post_cmd_v_delayed,
-    write_files_to_pasteboard, write_gif_to_pasteboard, write_png_to_pasteboard,
-    write_text_to_pasteboard,
+    ClipboardWatcher, current_change_count, now_unix_secs, write_files_to_pasteboard,
+    write_gif_to_pasteboard, write_png_to_pasteboard, write_text_to_pasteboard,
 };
+#[cfg(target_os = "linux")]
+use launch_core::HyprCommand;
 use launch_core::{
     Action, AnswerCard, AnswerKind, ClipboardOpGuard, ClipboardPrimaryAction, DataDir, IconRef,
-    ItemId, ItemKind, NavStyle, RecentsStore, SearchItem, SystemCommand, ThemeRef, UserPrefs,
-    WindowMode, WindowPosition, default_app_search_paths, load_prefs, load_recents, save_prefs,
-    save_recents,
+    ItemId, ItemKind, LauncherStyle, NavStyle, RecentsStore, SearchItem, SystemCommand, ThemeRef,
+    UserPrefs, WindowMode, WindowPosition, default_app_search_paths, load_prefs, load_recents,
+    save_prefs, save_recents,
 };
 use launch_quicklinks::{OpenTarget, QuicklinkStore, resolve_target};
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
 use launch_snippets::{
     ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
     TemplateContext, deactivate_if_panel_key, extract_arguments, frontmost_external_app_pid,
-    has_input_monitoring_access, has_post_event_access, parse_tags_csv, paste_rendered_delayed,
-    read_clipboard_text, release_app_focus, render_template, request_post_event_access,
-    sample_snippets, write_expanded_to_pasteboard,
+    has_input_monitoring_access, has_post_event_access, parse_tags_csv, read_clipboard_text,
+    release_app_focus, render_template, request_post_event_access, sample_snippets,
+    write_expanded_to_pasteboard,
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::tok;
@@ -168,21 +180,33 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "builtin:toggle-caffeinate",
         title: "Toggle Caffeinate",
-        subtitle: "Keep this Mac awake or let it sleep",
+        subtitle: if cfg!(target_os = "macos") {
+            "Keep this Mac awake or let it sleep"
+        } else {
+            "Keep this computer awake or let it sleep"
+        },
         glyph: icons::Glyph::Cup,
         tile_idx: CAFFEINATE_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:caffeinate-for",
         title: "Caffeinate for…",
-        subtitle: "Keep Mac awake for a chosen duration",
+        subtitle: if cfg!(target_os = "macos") {
+            "Keep Mac awake for a chosen duration"
+        } else {
+            "Keep this computer awake for a chosen duration"
+        },
         glyph: icons::Glyph::Cup,
         tile_idx: CAFFEINATE_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:decaffeinate",
         title: "Decaffeinate",
-        subtitle: "Allow this Mac to sleep again",
+        subtitle: if cfg!(target_os = "macos") {
+            "Allow this Mac to sleep again"
+        } else {
+            "Allow this computer to sleep again"
+        },
         glyph: icons::Glyph::Cup,
         tile_idx: CAFFEINATE_TILE,
     },
@@ -270,34 +294,155 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Download,
         tile_idx: 1,
     },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:windows",
+        title: "Switch Windows",
+        subtitle: "Search and focus open Hyprland windows",
+        glyph: icons::Glyph::Window,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:binds",
+        title: "Key Bindings",
+        subtitle: "Search your Hyprland key bindings",
+        glyph: icons::Glyph::Keyboard,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:workspaces",
+        title: "Workspaces",
+        subtitle: "Switch workspaces and scratchpads",
+        glyph: icons::Glyph::Grid,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:window-actions",
+        title: "Window Actions",
+        subtitle: "Float, fullscreen, pin, centre or move the last window",
+        glyph: icons::Glyph::Expand,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:layouts",
+        title: "Keyboard Layouts",
+        subtitle: "Switch the active keyboard layout",
+        glyph: icons::Glyph::Keyboard,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:wallpapers",
+        title: "Wallpapers",
+        subtitle: "Pick a wallpaper with hyprpaper",
+        glyph: icons::Glyph::Image,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:config-errors",
+        title: "Hyprland Config",
+        subtitle: "Check config errors and reload Hyprland",
+        glyph: icons::Glyph::Info,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:scratchpad",
+        title: "Toggle Scratchpad",
+        subtitle: "Show or hide the Hyprland special workspace",
+        glyph: icons::Glyph::EyeOff,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:reload-config",
+        title: "Reload Hyprland Config",
+        subtitle: "Re-read your Hyprland configuration",
+        glyph: icons::Glyph::Restart,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:toggle-gaps",
+        title: "Toggle Gaps",
+        subtitle: "Turn Hyprland window gaps off or back on",
+        glyph: icons::Glyph::Grid,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:toggle-animations",
+        title: "Toggle Animations",
+        subtitle: "Turn Hyprland animations off or back on",
+        glyph: icons::Glyph::Sparkle,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:night-light",
+        title: "Toggle Night Light",
+        subtitle: "Toggle warmer display colours via hyprsunset",
+        glyph: icons::Glyph::Moon,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "system:lock-screen",
+        title: "Lock Screen",
+        subtitle: "Lock this session",
+        glyph: icons::Glyph::Lock,
+        tile_idx: 4,
+    },
     BuiltinCommandMeta {
         id: "system:log-out",
         title: "Log Out",
-        subtitle: "Log out of the current macOS account",
+        subtitle: if cfg!(target_os = "linux") {
+            "End this desktop session"
+        } else {
+            "Log out of the current macOS account"
+        },
         glyph: icons::Glyph::LogOut,
         tile_idx: 3,
     },
     BuiltinCommandMeta {
         id: "system:restart",
         title: "Restart",
-        subtitle: "Restart this Mac",
+        subtitle: if cfg!(target_os = "linux") {
+            "Restart this computer"
+        } else {
+            "Restart this Mac"
+        },
         glyph: icons::Glyph::Restart,
         tile_idx: 3,
     },
     BuiltinCommandMeta {
         id: "system:shut-down",
         title: "Shut Down",
-        subtitle: "Shut down this Mac",
+        subtitle: if cfg!(target_os = "linux") {
+            "Shut down this computer"
+        } else {
+            "Shut down this Mac"
+        },
         glyph: icons::Glyph::Power,
         tile_idx: 0,
     },
     BuiltinCommandMeta {
         id: "system:sleep",
         title: "Sleep",
-        subtitle: "Put this Mac to sleep",
+        subtitle: if cfg!(target_os = "linux") {
+            "Suspend this computer"
+        } else {
+            "Put this Mac to sleep"
+        },
         glyph: icons::Glyph::Moon,
         tile_idx: 4,
     },
+    #[cfg(target_os = "macos")]
     BuiltinCommandMeta {
         id: "system:screen-saver",
         title: "Start Screen Saver",
@@ -308,7 +453,11 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:empty-trash",
         title: "Empty Trash",
-        subtitle: "Empty the macOS Trash",
+        subtitle: if cfg!(target_os = "linux") {
+            "Empty the Trash"
+        } else {
+            "Empty the macOS Trash"
+        },
         glyph: icons::Glyph::Trash,
         tile_idx: 0,
     },
@@ -319,6 +468,7 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::XCircle,
         tile_idx: 0,
     },
+    #[cfg(target_os = "macos")]
     BuiltinCommandMeta {
         id: "system:hide-all-apps",
         title: "Hide All Apps",
@@ -343,6 +493,8 @@ pub(crate) enum LauncherMode {
     Schedule,
     Emoji,
     QuickAi,
+    #[cfg(target_os = "linux")]
+    Hypr,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -400,6 +552,14 @@ impl<K: Eq + Hash + Clone> ImageLru<K> {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct HyprShowSnapshot {
+    config_rev: u64,
+    border: Option<launch_core::theme_file::Rgb>,
+    rounding: Option<f32>,
+}
+
 pub struct Launcher {
     mode: LauncherMode,
     query: TextEdit,
@@ -432,6 +592,21 @@ pub struct Launcher {
     width_drag: Option<(f32, f32)>,
     pub(crate) theme_cache: RefCell<ThemeCache>,
     last_system_dark: Cell<bool>,
+    /// Linux: Hyprland's window rounding while "Match Hyprland corners and gaps" is on; read
+    /// each time the launcher shows (or reused when the live event thread says config hasn't reloaded).
+    hypr_rounding: Cell<Option<f32>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) hypr: hypr_view::HyprUi,
+    #[cfg(target_os = "linux")]
+    pub(crate) hypr_events: Option<Arc<hyprland::events::Revisions>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) hypr_top: Option<SearchItem>,
+    #[cfg(target_os = "linux")]
+    pub(crate) hypr_config_errors: usize,
+    #[cfg(target_os = "linux")]
+    hypr_show_cache: RefCell<Option<HyprShowSnapshot>>,
+    pending_system_confirm: Option<SystemCommand>,
+    root_flash: Option<String>,
     pub(crate) clipboard_query: TextEdit,
     pub(crate) clipboard_store: Arc<Mutex<ClipboardStore>>,
     pub(crate) clipboard_revision: Arc<AtomicU64>,
@@ -504,11 +679,43 @@ pub(crate) enum CloseFocusPolicy {
     DeactivateIfPanelKey,
 }
 
+#[cfg(target_os = "linux")]
+fn hypr_command_for_id(id: &str, night_light_kelvin: u32) -> Option<HyprCommand> {
+    Some(match id {
+        "hypr:windows" => HyprCommand::SwitchWindows,
+        "hypr:binds" => HyprCommand::KeyBindings,
+        "hypr:workspaces" => HyprCommand::Workspaces,
+        "hypr:window-actions" => HyprCommand::WindowActions,
+        "hypr:layouts" => HyprCommand::KeyboardLayouts,
+        "hypr:wallpapers" => HyprCommand::Wallpapers,
+        "hypr:config-errors" => HyprCommand::ConfigErrors,
+        "hypr:scratchpad" => HyprCommand::ToggleScratchpad,
+        "hypr:reload-config" => HyprCommand::ReloadConfig,
+        "hypr:toggle-gaps" => HyprCommand::ToggleGaps,
+        "hypr:toggle-animations" => HyprCommand::ToggleAnimations,
+        "hypr:night-light" => HyprCommand::ToggleNightLight {
+            kelvin: night_light_kelvin,
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
 fn builtin_command_items(
     data_dir: &Path,
     prefs: &UserPrefs,
     caffeine: &CaffeinateLink,
     now_secs: i64,
+) -> Vec<SearchItem> {
+    builtin_command_items_with(data_dir, prefs, caffeine, now_secs, 0)
+}
+
+fn builtin_command_items_with(
+    data_dir: &Path,
+    prefs: &UserPrefs,
+    caffeine: &CaffeinateLink,
+    now_secs: i64,
+    hypr_config_errors: usize,
 ) -> Vec<SearchItem> {
     let caff_status = caffeine.state_at(now_secs).status_label(now_secs);
     let mut items: Vec<SearchItem> = list_available_themes(data_dir)
@@ -811,6 +1018,17 @@ fn builtin_command_items(
                 Action::ImportFromRaycast,
                 "I",
             ),
+            "system:lock-screen" => (
+                vec![
+                    "lock".to_owned(),
+                    "lock screen".to_owned(),
+                    "screen lock".to_owned(),
+                    "system".to_owned(),
+                    "session".to_owned(),
+                ],
+                Action::SystemCommand(SystemCommand::LockScreen),
+                "L",
+            ),
             "system:log-out" => (
                 vec![
                     "log out".to_owned(),
@@ -899,13 +1117,108 @@ fn builtin_command_items(
                 Action::SystemCommand(SystemCommand::HideAllApps),
                 "H",
             ),
+            #[cfg(target_os = "linux")]
+            id if id.starts_with("hypr:") => {
+                let Some(cmd) = hypr_command_for_id(id, prefs.notch.night_light_kelvin) else {
+                    continue;
+                };
+                let kws: Vec<&str> = match id {
+                    "hypr:windows" => vec![
+                        "windows",
+                        "switch windows",
+                        "window switcher",
+                        "focus",
+                        "hyprland",
+                    ],
+                    "hypr:binds" => vec![
+                        "key bindings",
+                        "keybindings",
+                        "keybinds",
+                        "shortcuts",
+                        "binds",
+                        "hyprland",
+                    ],
+                    "hypr:workspaces" => vec![
+                        "workspaces",
+                        "workspace",
+                        "scratchpad",
+                        "special",
+                        "hyprland",
+                    ],
+                    "hypr:window-actions" => vec![
+                        "window actions",
+                        "float",
+                        "fullscreen",
+                        "pin",
+                        "center",
+                        "move window",
+                        "hyprland",
+                    ],
+                    "hypr:layouts" => vec![
+                        "keyboard layout",
+                        "layouts",
+                        "xkb",
+                        "keymap",
+                        "input",
+                        "hyprland",
+                    ],
+                    "hypr:wallpapers" => vec![
+                        "wallpaper",
+                        "wallpapers",
+                        "background",
+                        "hyprpaper",
+                        "hyprland",
+                    ],
+                    "hypr:config-errors" => vec![
+                        "hyprland config",
+                        "config errors",
+                        "errors",
+                        "reload",
+                        "hyprland",
+                    ],
+                    "hypr:scratchpad" => vec![
+                        "scratchpad",
+                        "special workspace",
+                        "toggle scratchpad",
+                        "hyprland",
+                    ],
+                    "hypr:reload-config" => vec!["reload config", "reload hyprland", "hyprland"],
+                    "hypr:toggle-gaps" => vec!["toggle gaps", "gaps", "hyprland"],
+                    "hypr:toggle-animations" => vec!["toggle animations", "animations", "hyprland"],
+                    "hypr:night-light" => vec![
+                        "night light",
+                        "hyprsunset",
+                        "blue light",
+                        "temperature",
+                        "warm",
+                        "hyprland",
+                    ],
+                    _ => vec!["hyprland"],
+                };
+                (
+                    kws.into_iter().map(str::to_owned).collect(),
+                    Action::Hypr(cmd),
+                    "H",
+                )
+            }
             _ => continue,
         };
+        if let Action::SystemCommand(cmd) = action
+            && !system_cmd::supported(cmd)
+        {
+            continue;
+        }
         let subtitle = match (meta.id, caff_status.as_deref()) {
             ("builtin:toggle-caffeinate", Some(label)) => {
                 format!("{label} — press Enter to stop")
             }
             ("builtin:decaffeinate", Some(label)) => format!("Stop ({label})"),
+            ("hypr:config-errors", _) if hypr_config_errors == 1 => {
+                "Hyprland config has 1 error".to_owned()
+            }
+            ("hypr:config-errors", _) if hypr_config_errors > 1 => {
+                format!("Hyprland config has {hypr_config_errors} errors")
+            }
             _ => meta.subtitle.to_owned(),
         };
         let kind = if matches!(action, Action::SystemCommand(_)) {
@@ -974,6 +1287,7 @@ fn snippet_search_items(store: &Arc<Mutex<SnippetStore>>) -> Vec<SearchItem> {
         .collect()
 }
 
+#[expect(clippy::too_many_arguments)]
 fn merge_items(
     apps: &[SearchItem],
     snippet_store: &Arc<Mutex<SnippetStore>>,
@@ -982,10 +1296,17 @@ fn merge_items(
     now_secs: i64,
     data_dir: &Path,
     prefs: &UserPrefs,
+    hypr_config_errors: usize,
 ) -> (usize, Arc<Vec<SearchItem>>) {
     let app_count = apps.len();
     let mut combined = apps.to_vec();
-    combined.extend(builtin_command_items(data_dir, prefs, caffeine, now_secs));
+    combined.extend(builtin_command_items_with(
+        data_dir,
+        prefs,
+        caffeine,
+        now_secs,
+        hypr_config_errors,
+    ));
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
     combined.extend(updates::update_command_items(prefs));
@@ -1000,8 +1321,69 @@ pub(crate) fn is_compact_collapsed(s: &Launcher) -> bool {
         && s.ql.prompt.is_none()
 }
 
-pub(crate) fn compact_launcher_height(scale: f32) -> f32 {
-    (56.0 * scale).round() + 2.0
+/// The root view's sizes for a launcher style, already scaled. Minimal is walker / wofi /
+/// fuzzel-like: a tighter header, short icon-and-name rows and an accent border.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LauncherMetrics {
+    pub minimal: bool,
+    pub header_h: f32,
+    pub header_px: f32,
+    pub query_size: f32,
+    pub query_lh: f32,
+    pub row_h: f32,
+    pub row_px: f32,
+    pub row_radius: f32,
+    pub title_size: f32,
+    pub icon_scale: f32,
+    /// Padding around the result list, and the gap between its sections.
+    pub body_pad: f32,
+    pub body_gap: f32,
+    pub panel_radius: f32,
+    pub border_w: f32,
+}
+
+impl LauncherMetrics {
+    pub(crate) fn for_style(style: LauncherStyle, scale: f32) -> Self {
+        match style {
+            LauncherStyle::Standard => Self {
+                minimal: false,
+                header_h: (56.0 * scale).round(),
+                header_px: 18.0,
+                query_size: 17.0 * scale,
+                query_lh: 24.0 * scale,
+                row_h: (ROW_HEIGHT * scale).round(),
+                row_px: 10.0,
+                row_radius: 8.0,
+                title_size: 14.0 * scale,
+                icon_scale: scale,
+                body_pad: 8.0,
+                body_gap: 6.0,
+                panel_radius: 12.0,
+                border_w: 1.0,
+            },
+            LauncherStyle::Minimal => Self {
+                minimal: true,
+                header_h: (44.0 * scale).round(),
+                header_px: 14.0,
+                query_size: 15.0 * scale,
+                query_lh: 22.0 * scale,
+                row_h: (30.0 * scale).round(),
+                row_px: 8.0,
+                row_radius: 4.0,
+                title_size: 13.5 * scale,
+                icon_scale: scale * 0.82,
+                body_pad: 6.0,
+                body_gap: 2.0,
+                panel_radius: 8.0,
+                border_w: 2.0,
+            },
+        }
+    }
+
+    /// The collapsed Compact-mode panel: the header plus its border.
+    pub(crate) fn collapsed_height(self) -> f32 {
+        self.header_h + 2.0 * self.border_w
+    }
 }
 
 pub(crate) fn should_pop_to_root(
@@ -1036,7 +1418,48 @@ pub(crate) fn snippet_paste_on_enter(s: &Launcher, shift: bool) -> bool {
 
 /// Whether a synthetic ⌘V will reach the active app. Without post-event access macOS drops it
 /// silently, so this asks for it (a system prompt the first time) and the caller copies instead.
+/// Opens an http(s)/mailto link. Rune's `open_url` runs `xdg-open` itself on Linux (a child
+/// process), so there Hyprland opens it instead (`url_open`).
+pub(crate) fn open_web_link(tx: &mut Tx, url: &str) {
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) && !rune::is_headless() {
+        if let Err(err) = url_open::open(&launch_quicklinks::OpenTarget::Url(url.to_owned()), None)
+        {
+            eprintln!("launch: {err}");
+        }
+        return;
+    }
+    let _ = tx.open_url(url);
+}
+
+/// Whether Launch can paste into other apps: Accessibility (post-event access) on macOS,
+/// Hyprland sending the shortcut on Linux.
+pub(crate) fn paste_access() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !rune::is_headless() && hyprland::socket().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        has_post_event_access()
+    }
+}
+
+/// Whether Launch can notice keys typed in other apps (snippet keywords): Input Monitoring on
+/// macOS. Wayland never lets an app see another app's keystrokes, so never on Linux.
+pub(crate) fn keystroke_access() -> bool {
+    cfg!(not(target_os = "linux")) && has_input_monitoring_access()
+}
+
+/// Snippet keyword expansion needs [`keystroke_access`], which Linux/Wayland doesn't offer.
+pub(crate) const KEYWORD_EXPANSION_SUPPORTED: bool = cfg!(not(target_os = "linux"));
+
 pub(crate) fn can_post_paste() -> bool {
+    // Linux: Hyprland sends the paste shortcut (`hyprland::paste_into_active_window`).
+    #[cfg(target_os = "linux")]
+    if !rune::is_headless() {
+        return paste_access();
+    }
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     has_post_event_access() || {
         // Ask once per run: the system prompt takes keyboard focus, so asking on every paste
@@ -1084,6 +1507,7 @@ impl Launcher {
             caffeinate::now_unix_secs(),
             &data_dir,
             &prefs,
+            0,
         );
         let initial_filtered = if prefs.show_suggestions {
             recents.rank_indices(&items, app_count)
@@ -1133,6 +1557,19 @@ impl Launcher {
             width_drag: None,
             theme_cache: RefCell::new(ThemeCache::default()),
             last_system_dark: Cell::new(true),
+            hypr_rounding: Cell::new(None),
+            #[cfg(target_os = "linux")]
+            hypr: hypr_view::HyprUi::default(),
+            #[cfg(target_os = "linux")]
+            hypr_events: None,
+            #[cfg(target_os = "linux")]
+            hypr_top: None,
+            #[cfg(target_os = "linux")]
+            hypr_config_errors: 0,
+            #[cfg(target_os = "linux")]
+            hypr_show_cache: RefCell::new(None),
+            pending_system_confirm: None,
+            root_flash: None,
             clipboard_query: TextEdit::new(""),
             clipboard_store,
             clipboard_revision,
@@ -1262,7 +1699,8 @@ impl Launcher {
 
     pub(crate) fn target_launcher_height(&self) -> f32 {
         if is_compact_collapsed(self) {
-            compact_launcher_height(self.prefs.text_scale.factor())
+            LauncherMetrics::for_style(self.prefs.launcher_style, self.prefs.text_scale.factor())
+                .collapsed_height()
         } else {
             LAUNCHER_HEIGHT
         }
@@ -1508,6 +1946,13 @@ impl Launcher {
                     }
                 }
             },
+            #[cfg(target_os = "linux")]
+            LauncherMode::Hypr => {
+                self.hypr.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("hypr-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1528,44 +1973,26 @@ impl Launcher {
     }
 
     pub(crate) fn prepare_reopen_at(&mut self, now: Instant, mut tx: Option<&mut Tx>) {
+        self.pending_system_confirm = None;
+        self.root_flash = None;
         self.recheck_theme_on_show();
         let should_reset =
             should_pop_to_root(self.prefs.pop_to_root_secs, self.last_hidden_at, now);
         self.last_hidden_at = None;
         self.clip_zoom = false;
         if should_reset {
-            self.action_panel.close();
-            self.clipboard_filter_open = false;
-            self.snippet_filter_open = false;
-            self.mode = LauncherMode::Root;
-            self.snippet_subview = SnippetSubview::Browse;
-            self.ql.prompt = None;
-            self.ql.editor = None;
-            self.ql.flash = None;
-            self.clipboard_query.clear();
-            self.snippet_query.clear();
-            self.caff.query.clear();
-            self.caff.picked = 0;
-            self.procs.reset();
-            self.ports.reset();
-            self.dict.reset();
-            self.emoji.reset_view();
-            self.ai.reset_view();
-            self.query.clear();
-            self.search.cancel();
-            self.clear_all_field_focus();
-            self.query.focused = true;
-            self.recompute_filter_sync();
-            if let Some(tx) = tx {
-                tx.focus_when_shown("query", false);
-                self.sync_window_size(tx);
-            }
+            self.reset_to_root(tx);
         } else {
             if self.mode == LauncherMode::Processes {
                 // Apps may have launched or quit while the panel was hidden.
                 self.resume_process_sampling(tx.as_deref_mut());
             } else if self.mode == LauncherMode::Ports {
                 self.resume_ports_scan(tx.as_deref_mut());
+            } else {
+                #[cfg(target_os = "linux")]
+                if self.mode == LauncherMode::Hypr {
+                    self.resume_hypr();
+                }
             }
             self.refocus_active_input(tx.as_deref_mut());
             if let Some(tx) = tx {
@@ -1574,11 +2001,131 @@ impl Launcher {
         }
     }
 
+    /// Runs a system command from its hotkey. On Linux, Log Out / Restart / Shut Down and Quit
+    /// All Apps ask first, like the launcher's ↵: the launcher opens on that command with "Press ↵ again", so one
+    /// stray key press never ends the session.
+    fn run_system_command_from_shortcut(&mut self, cmd: SystemCommand, tx: &mut Tx) {
+        if !(cfg!(target_os = "linux") && cmd.confirms_on_linux()) {
+            if let Err(err) = system_cmd::run(cmd, false) {
+                // Say why in the launcher rather than failing silently.
+                self.last_hidden_at = None;
+                self.recheck_theme_on_show();
+                self.reset_to_root(Some(tx));
+                self.root_flash = Some(err);
+                self.sync_window_size(tx);
+                self.place_launcher();
+                self.me.open();
+            }
+            return;
+        }
+        self.last_hidden_at = None;
+        self.recheck_theme_on_show();
+        self.reset_to_root(Some(tx));
+        self.query = TextEdit::new(cmd.primary_label().trim_end_matches('…'));
+        self.query.focused = true;
+        self.recompute_filter_sync();
+        let pos = (0..self.list_len()).find(|&i| {
+            matches!(
+                self.list_item(i).and_then(|it| it.actions.first()),
+                Some(Action::SystemCommand(c)) if *c == cmd
+            )
+        });
+        if let Some(pos) = pos {
+            self.picked = self.answer_slots() + pos;
+            self.pending_system_confirm = Some(cmd);
+        }
+        self.sync_window_size(tx);
+        self.place_launcher();
+        self.me.open();
+    }
+
+    /// Back to the root search with an empty query, as after the pop-to-root timeout.
+    fn reset_to_root(&mut self, tx: Option<&mut Tx>) {
+        self.action_panel.close();
+        self.clipboard_filter_open = false;
+        self.snippet_filter_open = false;
+        self.mode = LauncherMode::Root;
+        self.snippet_subview = SnippetSubview::Browse;
+        self.ql.prompt = None;
+        self.ql.editor = None;
+        self.ql.flash = None;
+        self.clipboard_query.clear();
+        self.snippet_query.clear();
+        self.caff.query.clear();
+        self.caff.picked = 0;
+        self.procs.reset();
+        self.ports.reset();
+        self.dict.reset();
+        self.emoji.reset_view();
+        self.ai.reset_view();
+        #[cfg(target_os = "linux")]
+        self.hypr.reset();
+        self.query.clear();
+        self.search.cancel();
+        self.clear_all_field_focus();
+        self.query.focused = true;
+        self.recompute_filter_sync();
+        if let Some(tx) = tx {
+            tx.focus_when_shown("query", false);
+            self.sync_window_size(tx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn invalidate_hypr_show_cache(&self) {
+        *self.hypr_show_cache.borrow_mut() = None;
+    }
+
     pub(crate) fn recheck_theme_on_show(&self) {
-        self.theme_cache.borrow_mut().recheck_on_show(
+        // Linux: Hyprland's border and window shape come in one request per show, unless the
+        // live event listener says the config hasn't reloaded since the last read.
+        #[cfg(target_os = "linux")]
+        let border = {
+            let wanted = self.prefs.hyprland_accent || self.prefs.hyprland_shape;
+            if !wanted || rune::is_headless() {
+                self.hypr_rounding.set(None);
+                Some(None)
+            } else {
+                let running_rev = self
+                    .hypr_events
+                    .as_ref()
+                    .filter(|e| e.running())
+                    .map(|ev| ev.get(hyprland::events::Topic::Config));
+                let cached = running_rev.and_then(|rev| {
+                    self.hypr_show_cache
+                        .borrow()
+                        .as_ref()
+                        .filter(|s| s.config_rev == rev)
+                        .map(|s| (s.border, s.rounding))
+                });
+                let (border, rounding) = cached.unwrap_or_else(|| {
+                    let opts = crate::hyprland::show_options();
+                    let rounding = opts.shape.map(|s| s.rounding);
+                    let border = opts
+                        .border
+                        .as_deref()
+                        .and_then(crate::desktop_theme::parse_hypr_option_reply);
+                    if let Some(rev) = running_rev {
+                        *self.hypr_show_cache.borrow_mut() = Some(HyprShowSnapshot {
+                            config_rev: rev,
+                            border,
+                            rounding,
+                        });
+                    }
+                    (border, rounding)
+                });
+                self.hypr_rounding
+                    .set(rounding.filter(|_| self.prefs.hyprland_shape));
+                Some(border.filter(|_| self.prefs.hyprland_accent))
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let border = None;
+        self.theme_cache.borrow_mut().recheck_on_show_with(
             &self.prefs,
             &self.data_dir,
             self.last_system_dark.get(),
+            border,
         );
     }
 
@@ -1612,6 +2159,8 @@ impl Launcher {
     }
 
     pub(crate) fn select_root_item_by_id(&mut self, id: &str) -> bool {
+        self.pending_system_confirm = None;
+        self.root_flash = None;
         if let Some(pos) =
             (0..self.list_len()).position(|j| self.list_item(j).is_some_and(|it| it.id.0 == id))
         {
@@ -1736,6 +2285,11 @@ impl Launcher {
                     Some("ai-history-query")
                 }
             },
+            #[cfg(target_os = "linux")]
+            LauncherMode::Hypr => {
+                self.hypr.query.focused = true;
+                Some("hypr-query")
+            }
             LauncherMode::Snippets => match self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -1768,7 +2322,14 @@ impl Launcher {
             != prefs.snippets_expansion_enabled
             || self.prefs.snippets_expand_trigger != prefs.snippets_expand_trigger
             || self.prefs.snippets_restore_clipboard != prefs.snippets_restore_clipboard;
-        let commands_changed = self.prefs.commands != prefs.commands;
+        let commands_changed = self.prefs.commands != prefs.commands
+            || self.prefs.notch.night_light_kelvin != prefs.notch.night_light_kelvin;
+        #[cfg(target_os = "linux")]
+        let (hypr_look_changed, wallpaper_dir_changed) = (
+            self.prefs.hyprland_accent != prefs.hyprland_accent
+                || self.prefs.hyprland_shape != prefs.hyprland_shape,
+            self.prefs.wallpaper_dir != prefs.wallpaper_dir,
+        );
         let ai_retention_changed = self.prefs.ai.retention_days != prefs.ai.retention_days;
         let search_or_cal_changed = self.prefs.search_sensitivity != prefs.search_sensitivity
             || self.prefs.show_suggestions != prefs.show_suggestions
@@ -1777,6 +2338,19 @@ impl Launcher {
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
+        #[cfg(target_os = "linux")]
+        {
+            if hypr_look_changed {
+                self.invalidate_hypr_show_cache();
+                self.recheck_theme_on_show();
+            }
+            if wallpaper_dir_changed
+                && self.mode == LauncherMode::Hypr
+                && self.hypr.list == hypr_view::HyprList::Wallpapers
+            {
+                self.reload_hypr_rows();
+            }
+        }
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
         tx.color_motion(tok::motion::CALM);
@@ -1831,6 +2405,17 @@ impl Launcher {
         self.sync_window_size(tx);
     }
 
+    fn config_errors_count(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.hypr_config_errors
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     pub(crate) fn refresh_items_from_prefs(&mut self) {
         let now_secs = self.current_now_secs();
         let (app_count, combined) = merge_items(
@@ -1841,6 +2426,7 @@ impl Launcher {
             now_secs,
             &self.data_dir,
             &self.prefs,
+            self.config_errors_count(),
         );
         self.app_count = app_count;
         self.items = combined;
@@ -1948,29 +2534,52 @@ impl Launcher {
                 self.place_launcher();
                 self.me.open();
             }
+            "system:lock-screen" => {
+                self.run_system_command_from_shortcut(SystemCommand::LockScreen, tx);
+            }
             "system:log-out" => {
-                let _ = system_cmd::run(SystemCommand::LogOut, false);
+                self.run_system_command_from_shortcut(SystemCommand::LogOut, tx);
             }
             "system:restart" => {
-                let _ = system_cmd::run(SystemCommand::Restart, false);
+                self.run_system_command_from_shortcut(SystemCommand::Restart, tx);
             }
             "system:shut-down" => {
-                let _ = system_cmd::run(SystemCommand::ShutDown, false);
+                self.run_system_command_from_shortcut(SystemCommand::ShutDown, tx);
             }
             "system:sleep" => {
-                let _ = system_cmd::run(SystemCommand::Sleep, false);
+                self.run_system_command_from_shortcut(SystemCommand::Sleep, tx);
             }
             "system:screen-saver" => {
-                let _ = system_cmd::run(SystemCommand::ScreenSaver, false);
+                self.run_system_command_from_shortcut(SystemCommand::ScreenSaver, tx);
             }
             "system:empty-trash" => {
-                let _ = system_cmd::run(SystemCommand::EmptyTrash, false);
+                self.run_system_command_from_shortcut(SystemCommand::EmptyTrash, tx);
             }
             "system:quit-all-apps" => {
-                let _ = system_cmd::run(SystemCommand::QuitAllApps, false);
+                self.run_system_command_from_shortcut(SystemCommand::QuitAllApps, tx);
             }
             "system:hide-all-apps" => {
-                let _ = system_cmd::run(SystemCommand::HideAllApps, false);
+                self.run_system_command_from_shortcut(SystemCommand::HideAllApps, tx);
+            }
+            #[cfg(target_os = "linux")]
+            id if id.starts_with("hypr:") => {
+                if let Some(cmd) = hypr_command_for_id(id, self.prefs.notch.night_light_kelvin) {
+                    if let Some(list) = hypr_view::list_for(cmd) {
+                        self.recheck_theme_on_show();
+                        self.last_hidden_at = None;
+                        self.enter_hypr_mode(list, Some(tx));
+                        self.place_launcher();
+                        self.me.open();
+                    } else if hypr_view::run_quick_command(cmd).is_ok()
+                        && !cfg!(test)
+                        && !rune::is_headless()
+                        && cmd == HyprCommand::ReloadConfig
+                    {
+                        self.hypr_config_errors = hyprland::config::errors().len();
+                        self.invalidate_hypr_show_cache();
+                        self.refresh_items_from_prefs();
+                    }
+                }
             }
             _ => {}
         }
@@ -2096,6 +2705,10 @@ impl Launcher {
         self.dict.query.focused = false;
         self.emoji.query.focused = false;
         self.ai.clear_focus();
+        #[cfg(target_os = "linux")]
+        {
+            self.hypr.query.focused = false;
+        }
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
             SnippetSubview::Browse => {}
@@ -2472,8 +3085,7 @@ impl Launcher {
         let target_pid = self.paste_target_pid();
         if paste && !cfg!(test) && !rune::is_headless() && self.ensure_post_paste_access() {
             let restore = self.prefs.snippets_restore_clipboard;
-            reset_and_close(self, tx);
-            paste_rendered_delayed(rendered, restore, target_pid);
+            paste_rendered_after_hide(self, tx, rendered, restore, target_pid);
         } else {
             if let Some(html) = &rendered.html
                 && !cfg!(test)
@@ -2499,6 +3111,7 @@ impl Launcher {
             now_secs,
             &self.data_dir,
             &self.prefs,
+            self.config_errors_count(),
         );
         self.app_count = app_count;
         self.items = combined;
@@ -2550,8 +3163,8 @@ impl Launcher {
         );
         self.expansion_status = self.keyword_expander.status();
         let status = self.expansion_status;
-        let post_ok = has_post_event_access();
-        let input_ok = has_input_monitoring_access();
+        let post_ok = paste_access();
+        let input_ok = keystroke_access();
         self.settings.update(move |st, _| {
             st.expansion_status = status;
             st.post_access_granted = post_ok;
@@ -2633,6 +3246,9 @@ impl Launcher {
             .ok()
             .and_then(|sc| self.notch.rebind_shortcut(&self.me, Some(&sc)).err());
 
+        for (slot, err) in &init_errors {
+            eprintln!("launch: {slot:?} shortcut not registered: {err}");
+        }
         if !init_errors.is_empty()
             || !command_errors.is_empty()
             || notes_error.is_some()
@@ -3059,13 +3675,21 @@ impl Launcher {
         self.fx.set_waker(waker.clone());
         self.dict.set_waker(waker.clone());
         self.schedule.set_waker(waker.clone());
+        self.ports.set_waker(waker.clone());
+        self.procs.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
         // Real dictionary offline; headless scenes install a sample lookup themselves.
         if self.use_latest {
-            launch_search::dictionary::set_lookup(Some(launch_macos_ffi::dictionary_definition));
+            // macOS: Dictionary Services. Linux: installed StarDict dictionaries.
+            let lookup: launch_search::dictionary::LookupFn = if cfg!(target_os = "linux") {
+                launch_search::stardict::installed_lookup
+            } else {
+                launch_macos_ffi::dictionary_definition
+            };
+            launch_search::dictionary::set_lookup(Some(lookup));
             if self.prefs.clipboard_enabled {
                 self.start_watcher_if_ready();
             }
@@ -3122,6 +3746,35 @@ impl Launcher {
         );
     }
 
+    fn refresh_hypr_top(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.hypr_top = hypr_view::query_workspace_item(&self.query.text);
+        }
+    }
+
+    fn has_hypr_top(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.hypr_top.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn hypr_top_item(&self) -> Option<&SearchItem> {
+        #[cfg(target_os = "linux")]
+        {
+            self.hypr_top.as_ref()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn recompute_filter_sync(&mut self) {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let now = self.current_now();
@@ -3136,6 +3789,7 @@ impl Launcher {
         };
         self.fx.after_evaluate(&now, self.use_latest);
         self.refresh_caff_top();
+        self.refresh_hypr_top();
         self.refresh_web_rows();
         self.filtered = if self.query.text.trim().is_empty() {
             if self.prefs.show_suggestions {
@@ -3181,6 +3835,7 @@ impl Launcher {
         let sensitivity = self.prefs.search_sensitivity;
         let aliases = self.all_aliases();
         self.refresh_caff_top();
+        self.refresh_hypr_top();
         self.refresh_web_rows();
         self.search.request(q, move |query| {
             let mut matcher = Matcher::new(Config::DEFAULT);
@@ -3215,6 +3870,7 @@ impl Launcher {
             now_secs,
             &self.data_dir,
             &self.prefs,
+            self.config_errors_count(),
         );
         self.app_count = app_count;
         self.items = combined;
@@ -3229,9 +3885,10 @@ impl Launcher {
         self.answer_slots() + self.list_len()
     }
 
-    /// Rows in the root list: Caffeinate natural-language row, `!bang` rows, filtered items, then the web fallback.
+    /// Rows in the root list: Caffeinate natural-language row, Hyprland workspace row, `!bang` rows, filtered items, then the web fallback.
     pub(crate) fn list_len(&self) -> usize {
         usize::from(self.caff_top.is_some())
+            + usize::from(self.has_hypr_top())
             + self.web_top.len()
             + self.filtered.len()
             + self.web_bottom.len()
@@ -3242,6 +3899,12 @@ impl Launcher {
         if let Some(caff) = self.caff_top.as_ref() {
             if i == 0 {
                 return Some(caff);
+            }
+            i -= 1;
+        }
+        if let Some(hypr) = self.hypr_top_item() {
+            if i == 0 {
+                return Some(hypr);
             }
             i -= 1;
         }
@@ -3257,7 +3920,9 @@ impl Launcher {
 
     /// Tile colour slot for row `i`: the item's catalogue index, so colours stay put.
     fn list_tile_idx(&self, i: usize) -> usize {
-        let prefix = usize::from(self.caff_top.is_some()) + self.web_top.len();
+        let prefix = usize::from(self.caff_top.is_some())
+            + usize::from(self.has_hypr_top())
+            + self.web_top.len();
         i.checked_sub(prefix)
             .and_then(|j| self.filtered.get(j).copied())
             .unwrap_or(i)
@@ -3387,6 +4052,17 @@ pub(crate) fn launcher_placement_for(
     }
 }
 
+/// Opens an app item: macOS bundles through Rune (`NSWorkspace`); on Linux a `.desktop` entry
+/// is started through Hyprland. Headless runs record the request instead.
+fn open_app_path(tx: &mut Tx, path: &Path) {
+    #[cfg(target_os = "linux")]
+    if !rune::is_headless() && path.extension().is_some_and(|e| e == "desktop") {
+        hyprland::launch_desktop_entry(path);
+        return;
+    }
+    let _ = tx.open_path(path);
+}
+
 pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() {
         s.keyword_expander.set_suppressed(false);
@@ -3459,8 +4135,9 @@ fn newest_clip_preview(store: &Mutex<ClipboardStore>) -> Option<String> {
 
 /// Keycaps for the notch's quick-launch tiles (Clipboard, Snippets, Notes, Quicklinks).
 pub(crate) fn notch_tile_hotkeys(prefs: &UserPrefs, notes: &notes_view::NotesLink) -> [String; 4] {
+    // Compositor key bindings, not Launch, own hotkeys on Linux: no keycaps to show there.
     let caps = |raw: &str| {
-        if raw.trim().is_empty() {
+        if cfg!(target_os = "linux") || raw.trim().is_empty() {
             String::new()
         } else {
             format_shortcut_hint(raw)
@@ -3501,6 +4178,9 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                 | notch::NotchCommand::SetVolume(_)
                 | notch::NotchCommand::SetMuted(_)
                 | notch::NotchCommand::SetBrightness { .. }
+                | notch::NotchCommand::SetNightLight(_)
+                | notch::NotchCommand::RefreshLayout
+                | notch::NotchCommand::CycleKeyboardLayout
                 | notch::NotchCommand::RefreshNowPlaying
                 | notch::NotchCommand::Player(..)
                 | notch::NotchCommand::RefreshSchedule
@@ -3546,6 +4226,43 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
     s.toggle_caffeinate(tx);
 }
 
+/// Hides Launch and pastes `rendered` into the app that gets focus back: Linux copies it and
+/// has Hyprland send the paste shortcut; macOS posts ⌘V to `target_pid`, restoring the
+/// clipboard afterwards when `restore`.
+pub(crate) fn paste_rendered_after_hide(
+    s: &mut Launcher,
+    tx: &mut Tx,
+    rendered: launch_snippets::RenderedSnippet,
+    restore: bool,
+    target_pid: Option<i32>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        // No restore: Wayland apps read the clipboard whenever they like after the paste
+        // shortcut, so putting the old contents back could paste those instead.
+        let _ = (restore, target_pid);
+        tx.copy(&rendered.plain);
+        reset_and_close(s, tx);
+        hyprland::paste_into_active_window();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reset_and_close(s, tx);
+        launch_snippets::paste_rendered_delayed(rendered, restore, target_pid);
+    }
+}
+
+/// Pastes what's already on the clipboard into the app that gets focus once Launch has hidden.
+pub(crate) fn post_paste_after_hide(target_pid: Option<i32>) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = target_pid;
+        hyprland::paste_into_active_window();
+    }
+    #[cfg(not(target_os = "linux"))]
+    post_cmd_v_delayed(target_pid);
+}
+
 pub(crate) fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
     reset_and_close_with_policy(s, tx, CloseFocusPolicy::RestorePrevious);
 }
@@ -3559,6 +4276,8 @@ pub(crate) fn reset_and_close_for_own_window(s: &mut Launcher, tx: &mut Tx) {
 }
 
 fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocusPolicy) {
+    s.pending_system_confirm = None;
+    s.root_flash = None;
     s.keyword_expander.set_suppressed(false);
     s.action_panel.close();
     s.clip_zoom = false;
@@ -3574,7 +4293,9 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
     s.dict.reset();
     s.emoji.reset_view();
     s.ai.cancel_stream();
-    if matches!(
+    #[cfg(target_os = "linux")]
+    s.hypr.reset();
+    let reset_mode = matches!(
         s.mode,
         LauncherMode::Processes
             | LauncherMode::Ports
@@ -3582,7 +4303,17 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
             | LauncherMode::Schedule
             | LauncherMode::Emoji
             | LauncherMode::QuickAi
-    ) {
+    ) || {
+        #[cfg(target_os = "linux")]
+        {
+            s.mode == LauncherMode::Hypr
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    };
+    if reset_mode {
         s.mode = LauncherMode::Root;
     }
     s.exit_snippets_mode(Some(tx));
@@ -3633,7 +4364,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
     match item.actions.first() {
         Some(Action::OpenPath(path)) => {
             s.record_recent(&item.id.0);
-            let _ = tx.open_path(path);
+            open_app_path(tx, path);
             reset_and_close_launching(s, tx);
         }
         Some(Action::SetTheme(theme)) => {
@@ -3781,8 +4512,57 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::SystemCommand(cmd)) => {
             let cmd = *cmd;
             let immediate = alt && cmd.supports_immediate();
+            if cfg!(target_os = "linux")
+                && !immediate
+                && cmd.confirms_on_linux()
+                && s.pending_system_confirm != Some(cmd)
+            {
+                s.pending_system_confirm = Some(cmd);
+                return;
+            }
+            s.pending_system_confirm = None;
+            // Run first: when it can't (logind refuses, no polkit agent …) the launcher stays
+            // open and says why instead of closing on nothing.
+            if let Err(err) = system_cmd::run(cmd, immediate) {
+                s.root_flash = Some(err);
+                return;
+            }
             reset_and_close_launching(s, tx);
-            let _ = system_cmd::run(cmd, immediate);
+        }
+        Some(Action::Hypr(cmd)) => {
+            let cmd = *cmd;
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(list) = hypr_view::list_for(cmd) {
+                    s.record_recent(&item.id.0);
+                    s.enter_hypr_mode(list, Some(tx));
+                } else {
+                    match hypr_view::run_quick_command(cmd) {
+                        Ok(_) => {
+                            if !matches!(cmd, HyprCommand::FocusWorkspace(_)) {
+                                s.record_recent(&item.id.0);
+                            }
+                            if !cfg!(test)
+                                && !rune::is_headless()
+                                && cmd == HyprCommand::ReloadConfig
+                            {
+                                s.hypr_config_errors = hyprland::config::errors().len();
+                                s.invalidate_hypr_show_cache();
+                                s.refresh_items_from_prefs();
+                            }
+                            reset_and_close_launching(s, tx);
+                        }
+                        Err(err) => {
+                            s.root_flash = Some(err);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = cmd;
+                reset_and_close(s, tx);
+            }
         }
         _ => {
             reset_and_close(s, tx);
@@ -3841,6 +4621,9 @@ fn copy_or_paste_clipboard_item(
 ) -> bool {
     let target_pid = s.paste_target_pid();
     let will_paste = paste && !cfg!(test) && !rune::is_headless() && s.ensure_post_paste_access();
+    // macOS writes the pasteboard itself before posting ⌘V; Linux copies through Rune as a plain
+    // copy does, then has the compositor send the paste shortcut.
+    let native_write = will_paste && cfg!(target_os = "macos");
     let (abs_image_path, touched) = {
         let mut store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
         let path = store.resolve_image_path(&item);
@@ -3856,7 +4639,7 @@ fn copy_or_paste_clipboard_item(
     }
     s.watcher.suppress_fingerprint(&item.fingerprint);
 
-    if will_paste {
+    if native_write {
         let _guard = ClipboardOpGuard::acquire();
         let wrote = match item.kind {
             ClipboardKind::Text | ClipboardKind::Link => write_text_to_pasteboard(&item.content),
@@ -3916,7 +4699,7 @@ fn copy_or_paste_clipboard_item(
 
     reset_and_close(s, tx);
     if will_paste {
-        post_cmd_v_delayed(target_pid);
+        post_paste_after_hide(target_pid);
     }
     true
 }
@@ -4111,6 +4894,8 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
 }
 
 fn move_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
+    s.pending_system_confirm = None;
+    s.root_flash = None;
     let n = s.total_slots();
     if n == 0 {
         return;
@@ -4277,8 +5062,12 @@ pub(crate) fn render_action_bar_with_icon(
 
 #[derive(Clone, Debug)]
 enum PanelActionId {
-    RootCopyAnswer { alt: bool },
-    RootExecutePicked { alt: bool },
+    RootCopyAnswer {
+        alt: bool,
+    },
+    RootExecutePicked {
+        alt: bool,
+    },
     RootRevealInFinder(PathBuf),
     RootCopyPath(PathBuf),
     CycleTheme,
@@ -4357,6 +5146,8 @@ enum PanelActionId {
     AiOpenConversation,
     AiDeleteConversation,
     AiOpenSettings,
+    #[cfg(target_os = "linux")]
+    Hypr(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -4374,7 +5165,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
             return if preview.definition.is_some() {
                 "Show Entry"
             } else {
-                "Open in Dictionary"
+                dictionary_view::MISSING_ENTRY_ACTION
             };
         }
         return "Copy Answer";
@@ -4411,7 +5202,14 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::QuickAi) => "Open Quick AI",
         Some(Action::SearchAiChats) => "Browse Chats",
         Some(Action::SetUpPermissions) => "Allow All",
-        Some(Action::SystemCommand(cmd)) => cmd.primary_label(),
+        Some(Action::SystemCommand(cmd)) => {
+            if cfg!(target_os = "linux") && s.pending_system_confirm == Some(*cmd) {
+                "Confirm"
+            } else {
+                cmd.primary_label()
+            }
+        }
+        Some(Action::Hypr(cmd)) => cmd.primary_label(),
         _ => "Open",
     }
 }
@@ -4431,7 +5229,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                     {
                         "Show Full Entry"
                     } else {
-                        "Open in Dictionary"
+                        dictionary_view::MISSING_ENTRY_ACTION
                     };
                     actions.push(PanelActionItem {
                         id: PanelActionId::RootExecutePicked { alt: false },
@@ -4512,7 +5310,12 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                         actions.push(PanelActionItem {
                             id: PanelActionId::RootRevealInFinder(path.clone()),
                             group: 0,
-                            label: "Reveal in Finder".to_owned(),
+                            label: if cfg!(target_os = "macos") {
+                                "Reveal in Finder"
+                            } else {
+                                "Show in Files"
+                            }
+                            .to_owned(),
                             keycaps: &["⌘", "↵"],
                             destructive: false,
                         });
@@ -4771,7 +5574,12 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                     actions.push(PanelActionItem {
                         id: PanelActionId::ClipRevealInFinder(first_path),
                         group: 1,
-                        label: "Reveal in Finder".to_owned(),
+                        label: if cfg!(target_os = "macos") {
+                            "Reveal in Finder"
+                        } else {
+                            "Show in Files"
+                        }
+                        .to_owned(),
                         keycaps: &[],
                         destructive: false,
                     });
@@ -4901,6 +5709,8 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::Schedule => schedule_view::schedule_panel_actions(s),
         LauncherMode::Emoji => emoji_view::emoji_panel_actions(s),
         LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
+        #[cfg(target_os = "linux")]
+        LauncherMode::Hypr => hypr_view::hypr_panel_actions(s),
     }
 }
 
@@ -4974,7 +5784,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
             s.toggle_clip_zoom(tx);
         }
         PanelActionId::ClipOpenUrl(url) => {
-            let _ = tx.open_url(&url);
+            open_web_link(tx, &url);
             reset_and_close_launching(s, tx);
         }
         PanelActionId::ClipRevealInFinder(path) => {
@@ -5077,6 +5887,10 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::AiDeleteConversation
         | PanelActionId::AiOpenSettings) => {
             ai_view::execute_ai_action(s, other, tx);
+        }
+        #[cfg(target_os = "linux")]
+        PanelActionId::Hypr(i) => {
+            hypr_view::execute_hypr_action(s, i, tx);
         }
     }
 }
@@ -5288,6 +6102,13 @@ fn row_subtitle(item: &SearchItem, is_active_theme: bool, alias: Option<&str>) -
         } else {
             String::new()
         }
+    } else if cfg!(target_os = "linux") && item.kind == ItemKind::App {
+        // `.desktop` entries carry their GenericName or Comment.
+        if item.subtitle.is_empty() {
+            "Application".to_owned()
+        } else {
+            item.subtitle.clone()
+        }
     } else if item.kind == ItemKind::App
         && let Some(Action::OpenPath(path)) = item.actions.first()
     {
@@ -5375,6 +6196,11 @@ fn item_icon(
         let (tile_bg, tile_fg) = p.tile_pair(CAFFEINATE_TILE);
         return icons::render_tile_glyph(icons::Glyph::Cup, tile_size, 6.0, tile_bg, tile_fg);
     }
+    #[cfg(target_os = "linux")]
+    if matches!(item.icon, IconRef::Symbol("hypr")) {
+        let (tile_bg, tile_fg) = p.tile_pair(hypr_view::HYPR_TILE);
+        return icons::render_tile_glyph(icons::Glyph::Grid, tile_size, 6.0, tile_bg, tile_fg);
+    }
     if let Some(tile) = quicklinks_view::root_item_tile(item, tile_size, p) {
         return tile;
     }
@@ -5431,6 +6257,8 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Schedule => schedule_view::render_schedule_view(s, &p),
         LauncherMode::Emoji => emoji_view::render_emoji_view(s, &p),
         LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
+        #[cfg(target_os = "linux")]
+        LauncherMode::Hypr => hypr_view::render_hypr_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -5459,9 +6287,10 @@ pub(crate) fn wrapping_query_field(field: El) -> El {
         .child(rune::auto_grow(field, 1, QUERY_MAX_LINES))
 }
 
-/// Vertical padding that keeps a one-line query field centred in a `header_h` header.
-pub(crate) fn query_field_pad_y(header_h: f32, scale: f32) -> f32 {
-    ((header_h - 24.0 * scale) / 2.0).max(0.0).floor()
+/// Vertical padding that keeps a one-line query field (`line_h` tall) centred in a `header_h`
+/// header.
+pub(crate) fn query_field_pad_y(header_h: f32, line_h: f32) -> f32 {
+    ((header_h - line_h) / 2.0).max(0.0).floor()
 }
 
 pub(crate) const QUERY_MAX_LINES: usize = 4;
@@ -5579,6 +6408,9 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return copy_answer(s, tx, false);
     }
     if ev.key == Key::Escape {
+        if s.pending_system_confirm.take().is_some() {
+            return true;
+        }
         s.action_panel.close();
         s.last_hidden_at = Some(Instant::now());
         s.close_focus_policy = CloseFocusPolicy::RestorePrevious;
@@ -5764,6 +6596,17 @@ impl Launcher {
                 }
                 false
             }
+            #[cfg(target_os = "linux")]
+            LauncherMode::Hypr => {
+                if hypr_view::handle_hypr_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_hypr_action(tx);
+                    return true;
+                }
+                false
+            }
             LauncherMode::Root => {
                 if self.ql.prompt.is_some() {
                     if quicklinks_view::handle_prompt_key(self, None, ev, tx) {
@@ -5792,24 +6635,30 @@ impl Launcher {
 fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     let p = *p;
     let scale = s.prefs.text_scale.factor();
-    let header_h = (56.0 * scale).round();
-    let row_h = (ROW_HEIGHT * scale).round();
+    let m = LauncherMetrics::for_style(s.prefs.launcher_style, scale);
+    let minimal = m.minimal;
+    let (header_h, row_h, query_lh) = (m.header_h, m.row_h, m.query_lh);
+    let panel_border = (m.border_w, if minimal { p.accent } else { p.border });
+    // Hyprland's rounding, when the user matches it (capped so the corners never eat content).
+    let panel_radius = s
+        .hypr_rounding
+        .get()
+        .map_or(m.panel_radius, |r| r.clamp(0.0, 24.0));
 
-    let field = text_input(
-        &s.query,
-        TextStyle::new(17.0 * scale, 400.0).lh(24.0 * scale),
-    )
-    .key("query")
-    .label("Search apps, snippets, math, or dates")
-    .color(p.text)
-    .placeholder("Search apps, snippets, math, or dates…", p.text_faint)
-    .on_edit(|s: &mut Launcher| &mut s.query)
-    .on_input_change(|s: &mut Launcher, tx| {
-        s.request_filter();
-        s.sync_window_size(tx);
-    })
-    .on_input_key(handle_root_key)
-    .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
+    let field = text_input(&s.query, TextStyle::new(m.query_size, 400.0).lh(query_lh))
+        .key("query")
+        .label("Search apps, snippets, math, or dates")
+        .color(p.text)
+        .placeholder("Search apps, snippets, math, or dates…", p.text_faint)
+        .on_edit(|s: &mut Launcher| &mut s.query)
+        .on_input_change(|s: &mut Launcher, tx| {
+            s.pending_system_confirm = None;
+            s.root_flash = None;
+            s.request_filter();
+            s.sync_window_size(tx);
+        })
+        .on_input_key(handle_root_key)
+        .on_submit(|s: &mut Launcher, tx| execute_picked(s, tx, false));
     // Long queries (often a question for Quick AI) wrap onto up to four lines, then scroll.
     let field = wrapping_query_field(field);
 
@@ -5817,8 +6666,8 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
     let mut header = row()
         .key("header")
         .min_h(header_h)
-        .py(query_field_pad_y(header_h, scale))
-        .px(18.0)
+        .py(query_field_pad_y(header_h, query_lh))
+        .px(m.header_px)
         .gap(10.0)
         .center_y()
         .window_drag()
@@ -5877,11 +6726,11 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         return col()
             .key("panel")
             .w_full()
-            .h(compact_launcher_height(scale))
-            .radius(12.0)
-            .clip_rounded(12.0)
+            .h(m.collapsed_height())
+            .radius(panel_radius)
+            .clip_rounded(panel_radius)
             .fill(p.bg)
-            .border(1.0, p.border)
+            .border(panel_border.0, panel_border.1)
             .child(header);
     }
 
@@ -5937,9 +6786,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                     .role("option")
                                     .label(item.title.clone())
                                     .h(row_h)
-                                    .px(10.0)
-                                    .gap(10.0)
-                                    .radius(8.0)
+                                    .px(m.row_px)
+                                    .gap(m.row_px)
+                                    .radius(m.row_radius)
                                     .center_y()
                                     .fill(if on { p.hover } else { Color::TRANSPARENT })
                                     .hover(p.row_hover(on))
@@ -5957,13 +6806,17 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                             s.open_action_panel_at(Some([press.x, press.y]), tx);
                                         }
                                     })
-                                    .child(item_icon(s, icon, item, item_idx, scale, &p))
+                                    .child(item_icon(s, icon, item, item_idx, m.icon_scale, &p))
                                     .child(
                                         text(item.title.clone())
-                                            .font(TextStyle::new(14.0 * scale, 500.0))
-                                            .color(p.text)
+                                            .font(TextStyle::new(m.title_size, 500.0))
+                                            .color(if minimal && on { p.accent } else { p.text })
                                             .truncate(),
                                     );
+                                if minimal {
+                                    // walker / wofi rows: icon and name only.
+                                    return r;
+                                }
                                 if !subtitle.is_empty() {
                                     r = r.child(
                                         text(subtitle)
@@ -6003,9 +6856,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         .key("body")
         .grow(1.0)
         .min_h(0.0)
-        .px(8.0)
-        .py(8.0)
-        .gap(6.0);
+        .px(m.body_pad)
+        .py(m.body_pad)
+        .gap(m.body_gap);
     if let Some(card) = &s.answer {
         body = body.child(answer_card::render_answer_card(
             card,
@@ -6025,11 +6878,55 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             },
         ));
     }
-    if s.list_len() > 0 {
+    #[cfg(target_os = "linux")]
+    if s.hypr_config_errors > 0 && s.query.text.trim().is_empty() && !minimal && prompt.is_none() {
+        let label = match s.hypr_config_errors {
+            1 => "Hyprland config has 1 error".to_owned(),
+            n => format!("Hyprland config has {n} errors"),
+        };
+        body = body.child(
+            row()
+                .key("hypr-config-errors-banner")
+                .role("button")
+                .label(label.clone())
+                .w_full()
+                .h((30.0 * scale).round())
+                .px(10.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(p.surface)
+                .border(1.0, p.warning.alpha(0.45))
+                .hover(p.hover)
+                .center_y()
+                .on_press_tx(|s: &mut Launcher, tx| {
+                    s.enter_hypr_mode(hypr_view::HyprList::ConfigErrors, Some(tx));
+                })
+                .child(icons::render_glyph(
+                    icons::Glyph::Info,
+                    (14.0 * scale).round(),
+                    p.warning,
+                ))
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.5 * scale, 500.0))
+                        .color(p.text)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text("Show")
+                        .font(TextStyle::new(12.0 * scale, 500.0))
+                        .color(p.warning),
+                ),
+        );
+    }
+    if s.list_len() > 0 && !minimal {
         let section_title = if s.query.text.trim().is_empty() {
             "Suggestions"
         } else if !s.filtered.is_empty()
             && s.caff_top.is_none()
+            && !s.has_hypr_top()
             && s.web_top.is_empty()
             && s.filtered.iter().all(|&idx| {
                 matches!(
@@ -6068,7 +6965,26 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         (None, 1) => "1 result".to_owned(),
         (None, n) => format!("{n} results"),
     };
-    let context_left = s.ql.flash.clone().unwrap_or(context_left);
+    let confirm_line = s.pending_system_confirm.and_then(|cmd| {
+        matches!(
+            s.picked_app_item().and_then(|it| it.actions.first()),
+            Some(Action::SystemCommand(picked)) if *picked == cmd
+        )
+        .then(|| {
+            let what = match cmd {
+                SystemCommand::LogOut => "log out",
+                SystemCommand::Restart => "restart",
+                SystemCommand::ShutDown => "shut down",
+                SystemCommand::QuitAllApps => "quit all apps",
+                _ => "continue",
+            };
+            format!("Press ↵ again to {what} (Esc to cancel)")
+        })
+    });
+    let context_left = confirm_line
+        .or_else(|| s.root_flash.clone())
+        .or_else(|| s.ql.flash.clone())
+        .unwrap_or(context_left);
     let primary_label = if prompt.is_some() {
         "Open Quicklink"
     } else {
@@ -6089,18 +7005,23 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         &p,
     );
 
-    col()
+    let panel = col()
         .key("panel")
         .w_full()
         .h_full()
-        .radius(12.0)
-        .clip_rounded(12.0)
+        .radius(panel_radius)
+        .clip_rounded(panel_radius)
         .fill(p.bg)
-        .border(1.0, p.border)
+        .border(panel_border.0, panel_border.1)
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))
-        .child(body)
-        .child(footer)
+        .child(body);
+    if minimal && s.pending_system_confirm.is_none() && s.root_flash.is_none() {
+        // No footer: ⌘K / ⌃K still opens the actions panel.
+        panel
+    } else {
+        panel.child(footer)
+    }
 }
 
 fn tray_icon() -> TrayIcon {
@@ -6183,7 +7104,15 @@ fn create_tray(
         .menu(build_tray_menu(prefs, initial_state, now_secs));
     match Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
-            l_tray.update(toggle_launcher);
+            // Linux bars have no notch: a click on the tray icon opens the notch panel there
+            // (when it's on), the launcher otherwise.
+            l_tray.update(|s, tx| {
+                if cfg!(target_os = "linux") && s.notch.enabled() {
+                    s.notch.toggle_panel();
+                } else {
+                    toggle_launcher(s, tx);
+                }
+            });
         }
         TrayEvent::Menu(id) => match id.as_str() {
             "open" => {
@@ -6325,12 +7254,37 @@ fn maybe_run_cli_import() -> Option<i32> {
     }
 }
 
+/// Matches the macOS bundle identifier (`packaging/Info.plist.template`).
+pub(crate) const LINUX_APP_ID: &str = "dev.launch.app";
+
 fn main() {
     if let Some(code) = maybe_run_cli_import() {
         std::process::exit(code);
     }
+    // Wayland `app_id` / X11 `WM_CLASS`, and the id the GlobalShortcuts portal files our
+    // shortcuts under (Hyprland: `bind = …, global, dev.launch.app:toggle`).
+    rune::tooling::set_app_id(LINUX_APP_ID);
     let headless = rune::is_headless();
     let data_dir = DataDir::resolve();
+    // Linux: `launch --toggle` from a compositor key binding hands off to the running instance.
+    #[cfg(target_os = "linux")]
+    let (ipc_socket, startup_command) = {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let command = single_instance::Command::from_args(&args);
+        let socket = single_instance::socket_path(&data_dir);
+        if !headless {
+            if let Some(command) = command
+                && single_instance::send(&socket, command)
+            {
+                std::process::exit(0);
+            }
+            if command.is_none() && single_instance::is_running(&socket) {
+                eprintln!("launch: already running (use `launch --toggle` to show it)");
+                std::process::exit(0);
+            }
+        }
+        (socket, command)
+    };
     let clipboard_dir = DataDir::resolve_clipboard();
     let initial_prefs = if headless {
         UserPrefs::default()
@@ -6357,19 +7311,19 @@ fn main() {
     let initial_snip_store = if headless {
         SnippetStore::in_memory(Vec::new())
     } else {
-        SnippetStore::open(data_dir.clone())
+        library::open_snippets(&data_dir, &initial_prefs)
     };
     let snippet_store = Arc::new(Mutex::new(initial_snip_store));
     let snippet_revision = Arc::new(AtomicU64::new(1));
     let note_store = Arc::new(Mutex::new(if headless {
         launch_notes::NoteStore::in_memory(Vec::new())
     } else {
-        launch_notes::NoteStore::open(data_dir.clone())
+        library::open_notes(&data_dir, &initial_prefs)
     }));
     let ql_link = QuicklinksLink::new(if headless {
         QuicklinkStore::in_memory(Vec::new())
     } else {
-        QuicklinkStore::open(data_dir.clone())
+        library::open_quicklinks(&data_dir, &initial_prefs)
     });
     let ai_store = Arc::new(Mutex::new(if headless {
         AiConversationStore::in_memory(Vec::new())
@@ -6398,7 +7352,8 @@ fn main() {
         AppCatalog::discover_in(&initial_prefs.app_search_paths)
     };
     if headless
-        || (catalog.items.is_empty()
+        || (!cfg!(target_os = "linux")
+            && catalog.items.is_empty()
             && initial_prefs.app_search_paths == default_app_search_paths())
     {
         catalog.items = apps::sample_apps();
@@ -6495,6 +7450,18 @@ fn main() {
                 ("advanced", |st| {
                     st.ui.section = SettingsSection::Advanced;
                 }),
+                ("data-folder", |st| {
+                    st.ui.section = SettingsSection::Advanced;
+                    st.prefs.library_dir = Some(PathBuf::from("/Users/me/Sync/Launch"));
+                    st.ui.library_pending = Some(settings::LibraryChoice {
+                        target: Some(PathBuf::from("/Users/me/Dropbox/Launch")),
+                        contents: library::Contents {
+                            snippets: 12,
+                            quicklinks: 4,
+                            notes: 31,
+                        },
+                    });
+                }),
                 ("about", |st| {
                     st.ui.section = SettingsSection::About;
                 }),
@@ -6568,6 +7535,7 @@ fn main() {
                         now_secs,
                         &s.data_dir,
                         &s.prefs,
+                        s.config_errors_count(),
                     );
                     s.app_count = app_count;
                     s.items = combined;
@@ -6587,6 +7555,11 @@ fn main() {
                     || s.poll_dictionary()
                     || s.poll_schedule(tx)
                 {
+                    tx.instant();
+                    changed = true;
+                }
+                #[cfg(target_os = "linux")]
+                if s.poll_hypr() {
                     tx.instant();
                     changed = true;
                 }
@@ -6721,6 +7694,11 @@ fn main() {
                     s.action_panel.query.focused = true;
                     s.action_panel.picked = 0;
                 }),
+                ("system", |s| {
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::tokyo_night();
+                    set_scene_query(s, "system", false);
+                }),
                 ("theme-search", |s| {
                     s.mode = LauncherMode::Root;
                     s.prefs.theme = ThemeRef::tokyo_night();
@@ -6799,6 +7777,10 @@ fn main() {
                     "quick-ai-history-pinned-empty",
                     ai_view::load_ai_history_pinned_empty_scene,
                 ),
+                #[cfg(target_os = "linux")]
+                ("hypr-windows", hypr_view::load_windows_scene),
+                #[cfg(target_os = "linux")]
+                ("hypr-binds", hypr_view::load_binds_scene),
                 ("stress", |s| {
                     s.mode = LauncherMode::Root;
                     s.fixed_now = None;
@@ -6916,8 +7898,8 @@ fn main() {
                 snippet_store: s_snip_store,
                 shortcut_registry: s_reg,
                 expansion_status: ExpansionStatus::IdleNoKeywords,
-                post_access_granted: has_post_event_access(),
-                input_access_granted: has_input_monitoring_access(),
+                post_access_granted: paste_access(),
+                input_access_granted: keystroke_access(),
             })
             .on_focus(|st, focused, _| {
                 if focused && !cfg!(test) && !rune::is_headless() {
@@ -7005,6 +7987,78 @@ fn main() {
             launcher_handle.update(|s, _| {
                 s.register_startup_shortcuts();
             });
+            #[cfg(target_os = "linux")]
+            {
+                let ipc_handle = launcher_handle.clone();
+                let run = move |command| {
+                    ipc_handle.update(move |s, tx| match command {
+                        single_instance::Command::Toggle => toggle_launcher(s, tx),
+                        single_instance::Command::Clipboard => open_clipboard_launcher(s, tx),
+                        single_instance::Command::Snippets => open_snippets_launcher(s, tx),
+                        single_instance::Command::Panel => s.notch.toggle_panel(),
+                    });
+                };
+                if let Some(command) = startup_command {
+                    run(command);
+                }
+                if let Err(err) = single_instance::listen(&ipc_socket, run) {
+                    eprintln!("launch: `launch --toggle` unavailable: {err}");
+                }
+                let err_count = hyprland::config::errors().len();
+                if err_count > 0 {
+                    launcher_handle.update(move |s, _| {
+                        if s.hypr_config_errors != err_count {
+                            s.hypr_config_errors = err_count;
+                            s.refresh_items_from_prefs();
+                        }
+                    });
+                }
+                let ev_launcher = launcher_handle.clone();
+                let ev_notch = notch_link.clone();
+                let events = hyprland::events::listen(move |topic| {
+                    use hyprland::events::Topic;
+                    match topic {
+                        Topic::Config => {
+                            let errors = hyprland::config::errors().len();
+                            ev_launcher.update(move |s, tx| {
+                                s.invalidate_hypr_show_cache();
+                                s.theme_cache.borrow_mut().invalidate();
+                                if s.hypr_config_errors != errors {
+                                    s.hypr_config_errors = errors;
+                                    s.refresh_items_from_prefs();
+                                }
+                                if s.poll_hypr() {
+                                    tx.instant();
+                                }
+                            });
+                            ev_notch.on_hypr_config_reloaded();
+                        }
+                        Topic::Monitors => {
+                            ev_notch.refresh_displays();
+                        }
+                        Topic::Layout => {
+                            ev_notch.refresh_keyboard_layout();
+                            ev_launcher.update(|s, tx| {
+                                if s.poll_hypr() {
+                                    tx.instant();
+                                }
+                            });
+                        }
+                        Topic::Windows | Topic::Workspaces => {
+                            ev_launcher.update(|s, tx| {
+                                if s.poll_hypr() {
+                                    tx.instant();
+                                }
+                            });
+                        }
+                    }
+                });
+                let ev_copy = events.clone();
+                launcher_handle.update(move |s, _| {
+                    s.hypr_events = ev_copy;
+                });
+                notch_link.set_hypr_events(events);
+            }
             // A timed session can end on the assertion worker thread; wake the launcher so the
             // root rows, tray menu and Settings pick up the new state.
             let caff_wake = launcher_handle.clone();
@@ -7026,6 +8080,7 @@ fn main() {
             notch_link.set_caffeinate(notch_snapshot(&caffeine.state()));
             notch_link.set_last_copied(newest_clip_preview(&clipboard_store_for_notch));
             notch_link.set_tile_hotkeys(notch_tile_hotkeys(&initial_prefs, &notes_link));
+            notch_link.set_theme_prefs(&initial_prefs);
         }
 
         let windows: Vec<AnyWindowSpec> = vec![
@@ -7330,7 +8385,8 @@ mod tests {
         );
         rt.frame(0.0);
 
-        assert_eq!(rt.state.prefs.theme, ThemeRef::tokyo_night());
+        // Tokyo Night on macOS, the Desktop theme on Linux.
+        assert_eq!(rt.state.prefs.theme, UserPrefs::default().theme);
         assert!(
             rt.state
                 .picked_app_item()
@@ -7805,9 +8861,15 @@ mod tests {
             shortcut_ui::RecorderStep::Propose(Some(sc)) => sc,
             other => panic!("expected Propose(Some(_)), got {other:?}"),
         };
-        assert_eq!(shortcut.to_string(), "shift+super+k");
+        // Rune's Cmd is Super on macOS and Ctrl elsewhere.
+        let expected = if cfg!(target_os = "macos") {
+            "shift+super+k"
+        } else {
+            "ctrl+shift+k"
+        };
+        assert_eq!(shortcut.to_string(), expected);
         model.finish(Some(shortcut), Ok(()));
-        assert_eq!(model.canonical(), "shift+super+k");
+        assert_eq!(model.canonical(), expected);
         assert!(!model.recording);
 
         // Release KeyK, then Backspace clears.
@@ -7945,6 +9007,42 @@ mod tests {
         rt.key(ctrl_key("p"));
         rt.frame(0.18);
         assert_eq!(rt.state.picked, 0);
+    }
+
+    #[test]
+    fn minimal_style_is_dense_without_footer_or_section_header() {
+        let mut state = test_launcher(apps::sample_apps(), "");
+        state.prefs.launcher_style = LauncherStyle::Minimal;
+        state.prefs.window_mode = WindowMode::Compact;
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.target_launcher_height(), 48.0);
+
+        rt.key(KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(rt.presented("body").is_some());
+        assert!(rt.presented("footer").is_none());
+        let first = rt.state.list_item(0).expect("a result").id.0.clone();
+        let (rect, _) = rt.presented(&first).expect("first row presented");
+        assert!(
+            (rect[3] - LauncherMetrics::for_style(LauncherStyle::Minimal, 1.0).row_h).abs() < 1.5,
+            "row height {}",
+            rect[3]
+        );
+        let (header, _) = rt.presented("header").expect("header");
+        assert!(
+            (header[3] - 44.0).abs() < 1.5,
+            "header height {}",
+            header[3]
+        );
     }
 
     #[test]
@@ -8808,25 +9906,7 @@ mod tests {
         assert_eq!(rt.state.mode, LauncherMode::Root);
     }
 
-    struct LocalTempDir(PathBuf);
-
-    impl LocalTempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("launch-test-{label}-{}-{seq}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp test dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for LocalTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use launch_core::test_support::TempDir as LocalTempDir;
 
     #[test]
     fn esc_works_without_input_focus_across_modes_and_popovers() {
@@ -9896,6 +10976,7 @@ mod tests {
         rt.frame(t);
 
         for (query, expected) in [
+            ("lock screen", SystemCommand::LockScreen),
             ("log out", SystemCommand::LogOut),
             ("restart", SystemCommand::Restart),
             ("reboot", SystemCommand::Restart),
@@ -9908,6 +10989,9 @@ mod tests {
             ("hide all", SystemCommand::HideAllApps),
             ("show desktop", SystemCommand::HideAllApps),
         ] {
+            if !system_cmd::supported(expected) {
+                continue;
+            }
             rt.update(|s, _| {
                 s.query = TextEdit::new(query);
                 s.recompute_filter_sync();
@@ -9926,13 +11010,72 @@ mod tests {
             );
         }
 
-        // Enter executes non-immediate Restart without recording it in recents.
+        // On Linux the Restart hotkey asks first too: it opens on the command with the confirm
+        // line instead of running it.
+        if cfg!(target_os = "linux") {
+            rt.update(|s, tx| s.trigger_command_by_shortcut("system:restart", tx));
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(
+                rt.state.pending_system_confirm,
+                Some(SystemCommand::Restart)
+            );
+            assert!(system_cmd::take_requests().is_empty());
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(rt.state.pending_system_confirm, None);
+            assert!(system_cmd::take_requests().is_empty());
+        }
+
+        // Enter executes non-immediate Restart without recording it in recents
+        // (on Linux, session-ending commands ask for a second Enter unless cancelled by Esc).
         rt.update(|s, _| {
             s.query = TextEdit::new("restart");
             s.recompute_filter_sync();
         });
         t += 0.016;
         rt.frame(t);
+        if cfg!(target_os = "linux") {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(rt.shell_request, None);
+            assert_eq!(
+                rt.state.pending_system_confirm,
+                Some(SystemCommand::Restart)
+            );
+            assert!(system_cmd::take_requests().is_empty());
+
+            // Escape cancels confirmation without closing the launcher.
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(rt.shell_request, None);
+            assert_eq!(rt.state.pending_system_confirm, None);
+            assert!(system_cmd::take_requests().is_empty());
+
+            // Two Enters execute non-immediate Restart and close.
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(
+                rt.state.pending_system_confirm,
+                Some(SystemCommand::Restart)
+            );
+        }
         rt.key(KeyEvent {
             key: Key::Enter,
             mods: Mods::default(),
@@ -10586,5 +11729,200 @@ mod tests {
             rt.state.close_focus_policy,
             CloseFocusPolicy::RestorePrevious
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hypr_screens_commands_workspace_jump_and_error_banner() {
+        let _ = hypr_view::take_recorded_actions();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+
+        // Config errors banner appears on empty root query when errors > 0 and opens ConfigErrors.
+        rt.update(|s, _| {
+            s.hypr_config_errors = 2;
+        });
+        t += 0.016;
+        rt.frame(t);
+        let (bx, by) = rt
+            .find("hypr-config-errors-banner")
+            .expect("hypr-config-errors-banner");
+        pointer_click(&mut rt, bx, by);
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Hypr);
+        assert_eq!(rt.state.hypr.list, hypr_view::HyprList::ConfigErrors);
+        assert!(!rt.state.hypr.rows.is_empty());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        rt.update(|s, _| {
+            s.hypr_config_errors = 0;
+        });
+        t += 0.016;
+        rt.frame(t);
+
+        // Every Hyprland list command opens its screen from root search with sample rows.
+        for (query, expected) in [
+            ("switch windows", hypr_view::HyprList::Windows),
+            ("key bindings", hypr_view::HyprList::Binds),
+            ("workspaces", hypr_view::HyprList::Workspaces),
+            ("window actions", hypr_view::HyprList::WindowActions),
+            ("keyboard layouts", hypr_view::HyprList::Layouts),
+            ("wallpapers", hypr_view::HyprList::Wallpapers),
+            ("hyprland config", hypr_view::HyprList::ConfigErrors),
+        ] {
+            rt.shell_request = None;
+            rt.update(|s, _| {
+                s.query = TextEdit::new(query);
+                s.recompute_filter_sync();
+            });
+            t += 0.016;
+            rt.frame(t);
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(rt.state.mode, LauncherMode::Hypr, "query '{query}'");
+            assert_eq!(rt.state.hypr.list, expected, "query '{query}'");
+            assert!(
+                !rt.state.hypr.rows.is_empty(),
+                "expected sample rows for '{query}'"
+            );
+            assert!(
+                rt.find("hypr-row-0").is_some(),
+                "expected row 0 for '{query}'"
+            );
+
+            if expected == hypr_view::HyprList::Windows {
+                // ⌘K opens the row action panel; Esc closes panel without leaving Hypr mode.
+                rt.key(KeyEvent {
+                    key: Key::Command('k'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                });
+                t += 0.016;
+                rt.frame(t);
+                assert!(rt.state.is_action_panel_open());
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                t += 0.016;
+                rt.frame(t);
+                assert!(!rt.state.is_action_panel_open());
+                assert_eq!(rt.state.mode, LauncherMode::Hypr);
+            }
+
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(rt.state.mode, LauncherMode::Root, "Esc exits '{query}'");
+        }
+
+        // Pressing Enter in Switch Windows records focusing the picked window and closes.
+        let _ = hypr_view::take_recorded_actions();
+        rt.update(|s, _| {
+            s.query = TextEdit::new("switch windows");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        rt.shell_request = None;
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        let actions = hypr_view::take_recorded_actions();
+        assert!(matches!(
+            actions.as_slice(),
+            [hypr_view::RowAction::Window(
+                addr,
+                crate::hyprland::windows::WindowAction::Focus
+            )] if addr == "0x1"
+        ));
+
+        // Dynamic "ws 3" query places Go to Workspace 3 at top and runs it.
+        rt.shell_request = None;
+        rt.update(|s, _| {
+            s.query = TextEdit::new("ws 3");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            rt.state.picked_app_item().map(|i| i.title.as_str()),
+            Some("Go to Workspace 3")
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            hypr_view::take_recorded_actions(),
+            vec![hypr_view::RowAction::Run("FocusWorkspace(3)".to_owned())]
+        );
+
+        // Quick Hyprland commands execute and record cleanly from Root.
+        for (query, expected_debug) in [
+            ("toggle gaps", "ToggleGaps"),
+            ("toggle animations", "ToggleAnimations"),
+            ("reload hyprland config", "ReloadConfig"),
+            ("toggle scratchpad", "ToggleScratchpad"),
+            ("toggle night light", "ToggleNightLight { kelvin: 4000 }"),
+        ] {
+            rt.shell_request = None;
+            rt.update(|s, _| {
+                s.query = TextEdit::new(query);
+                s.recompute_filter_sync();
+            });
+            t += 0.016;
+            rt.frame(t);
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            t += 0.016;
+            rt.frame(t);
+            assert_eq!(rt.shell_request, Some(Shell::Close), "query '{query}'");
+            assert_eq!(
+                hypr_view::take_recorded_actions(),
+                vec![hypr_view::RowAction::Run(expected_debug.to_owned())],
+                "query '{query}'"
+            );
+        }
     }
 }

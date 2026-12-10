@@ -1,4 +1,7 @@
-//! Native macOS system commands using safe AppKit / Foundation APIs (zero child processes).
+//! System commands (zero child processes).
+//!
+//! macOS: safe AppKit / Foundation APIs. Linux: logind over D-Bus for sleep, restart, shut down
+//! and locking; Hyprland for logging out and closing windows; plain file removal for the trash.
 //!
 //! Power and Finder commands send standard Apple Events (`NSAppleEventDescriptor`) on a
 //! short-lived background thread so a first-time macOS Automation permission prompt never
@@ -40,6 +43,15 @@ pub fn run(command: SystemCommand, immediate: bool) -> Result<(), String> {
         return Ok(());
     }
     platform::run(command, immediate)
+}
+
+/// Whether `command` exists on this platform (the rest are hidden from search and Settings).
+pub fn supported(command: SystemCommand) -> bool {
+    match command {
+        SystemCommand::LockScreen => cfg!(target_os = "linux"),
+        SystemCommand::ScreenSaver | SystemCommand::HideAllApps => cfg!(target_os = "macos"),
+        _ => true,
+    }
 }
 
 /// Takes and clears the system command requests recorded during tests or headless runs.
@@ -85,7 +97,8 @@ mod platform {
             SystemCommand::EmptyTrash => Some((FINDER_BUNDLE_ID, *b"fndr", *b"empt")),
             SystemCommand::ScreenSaver
             | SystemCommand::QuitAllApps
-            | SystemCommand::HideAllApps => None,
+            | SystemCommand::HideAllApps
+            | SystemCommand::LockScreen => None,
         }
     }
 
@@ -157,6 +170,7 @@ mod platform {
                 });
                 Ok(())
             }
+            SystemCommand::LockScreen => Err("Lock Screen isn't available on macOS.".to_owned()),
             SystemCommand::LogOut
             | SystemCommand::Restart
             | SystemCommand::ShutDown
@@ -166,12 +180,145 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use launch_core::SystemCommand;
+    use launch_macos_ffi::{PowerAction, PowerPermission, power, power_permission};
+
+    /// Runs `f` on a short-lived thread (logind may wait for a polkit answer), logging errors.
+    fn in_background(
+        f: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("launch-system-cmd".to_owned())
+            .spawn(move || {
+                if let Err(err) = f() {
+                    eprintln!("launch: system command: {err}");
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| format!("Failed to dispatch system command: {err}"))
+    }
+
+    pub(super) fn run(command: SystemCommand, _immediate: bool) -> Result<(), String> {
+        match command {
+            SystemCommand::Sleep => power_command(PowerAction::Suspend, "sleep"),
+            SystemCommand::Restart => power_command(PowerAction::Reboot, "restart"),
+            SystemCommand::ShutDown => power_command(PowerAction::PowerOff, "shut down"),
+            SystemCommand::LockScreen => in_background(lock),
+            SystemCommand::LogOut => in_background(log_out),
+            SystemCommand::EmptyTrash => in_background(empty_trash),
+            SystemCommand::QuitAllApps => in_background(close_all_windows),
+            SystemCommand::ScreenSaver | SystemCommand::HideAllApps => {
+                Err("Not available on Linux.".to_owned())
+            }
+        }
+    }
+
+    /// Asks logind first (quick, no polkit wait) so a refusal shows in the launcher instead of
+    /// nothing happening: "challenge" means polkit wants a password, which only works with a
+    /// polkit agent running to ask for it.
+    fn power_command(action: PowerAction, what: &'static str) -> Result<(), String> {
+        match power_permission(action) {
+            None => return Err(format!("Can't {what}: systemd-logind isn't reachable.")),
+            Some(PowerPermission::No) => {
+                return Err(format!(
+                    "This computer doesn't let you {what} it from here."
+                ));
+            }
+            Some(PowerPermission::Challenge) if !polkit_agent_running() => {
+                return Err(format!(
+                    "To {what}, logind wants your password (another session may be open), \
+                     but no polkit agent is running. Start one, e.g. hyprpolkitagent."
+                ));
+            }
+            Some(_) => {}
+        }
+        in_background(move || power(action))
+    }
+
+    /// Whether one of the user's processes is a polkit authentication agent
+    /// (hyprpolkitagent, polkit-gnome/kde/mate agents, lxpolkit, soteria …).
+    fn polkit_agent_running() -> bool {
+        launch_macos_ffi::own_process_ids().into_iter().any(|pid| {
+            launch_macos_ffi::process_name(pid).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                (name.contains("polkit") && name != "polkitd") || name == "soteria"
+            })
+        })
+    }
+
+    /// With an idle daemon running (hypridle, swayidle), logind's Lock reaches its locker;
+    /// without one, Hyprland starts hyprlock when it's installed.
+    fn lock() -> Result<(), String> {
+        let idle_daemon = launch_macos_ffi::own_process_ids().into_iter().any(|pid| {
+            launch_macos_ffi::process_name(pid)
+                .is_some_and(|name| matches!(name.as_str(), "hypridle" | "swayidle"))
+        });
+        if !idle_daemon && launch_search::desktop_entries::on_path("hyprlock") {
+            return crate::hyprland::run("hyprlock");
+        }
+        power(PowerAction::Lock)
+    }
+
+    /// Hyprland's `hyprshutdown` closes apps gracefully first when it's installed; otherwise
+    /// Hyprland exits right away.
+    fn log_out() -> Result<(), String> {
+        if launch_search::desktop_entries::on_path("hyprshutdown") {
+            return crate::hyprland::run("hyprshutdown");
+        }
+        let socket = crate::hyprland::socket().ok_or("Log Out needs Hyprland for now.")?;
+        crate::hyprland::dispatch(&socket, "/dispatch hl.dsp.exit()")
+    }
+
+    fn close_all_windows() -> Result<(), String> {
+        use crate::hyprland::windows::{WindowAction, act, windows};
+        for window in windows() {
+            act(&window.address, &WindowAction::Close)?;
+        }
+        Ok(())
+    }
+
+    /// Empties the freedesktop trash (`$XDG_DATA_HOME/Trash`): its files and their info.
+    fn empty_trash() -> Result<(), String> {
+        let trash = launch_core::xdg::data_home()
+            .ok_or("No home folder.")?
+            .join("Trash");
+        super::empty_trash_at(&trash).map_err(|e| format!("Couldn't empty the trash: {e}"))
+    }
+}
+
+/// Removes everything inside `trash/files` and `trash/info` (and the size cache), keeping the
+/// folders themselves.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn empty_trash_at(trash: &std::path::Path) -> std::io::Result<()> {
+    for sub in ["files", "info", "expunged"] {
+        let Ok(entries) = std::fs::read_dir(trash.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // `symlink_metadata`: a link to a folder is removed, never followed.
+            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            if is_dir {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+    }
+    match std::fs::remove_file(trash.join("directorysizes")) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use launch_core::SystemCommand;
 
     pub(super) fn run(_command: SystemCommand, _immediate: bool) -> Result<(), String> {
-        Err("System commands are only supported on macOS.".to_owned())
+        Err("System commands aren't supported on this platform yet.".to_owned())
     }
 }
 
@@ -191,6 +338,36 @@ mod tests {
         assert_eq!(four_cc(*b"slep"), 0x736c_6570);
         assert_eq!(four_cc(*b"fndr"), 0x666e_6472);
         assert_eq!(four_cc(*b"empt"), 0x656d_7074);
+    }
+
+    #[test]
+    fn empty_trash_removes_contents_only() {
+        let tmp = launch_core::test_support::TempDir::new("trash");
+        let trash = tmp.join("Trash");
+        std::fs::create_dir_all(trash.join("files/folder/inner")).unwrap();
+        std::fs::create_dir_all(trash.join("info")).unwrap();
+        std::fs::write(trash.join("files/a.txt"), b"x").unwrap();
+        std::fs::write(trash.join("info/a.txt.trashinfo"), b"x").unwrap();
+        std::fs::write(trash.join("directorysizes"), b"x").unwrap();
+        empty_trash_at(&trash).unwrap();
+        assert!(trash.join("files").is_dir() && trash.join("info").is_dir());
+        assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(trash.join("info")).unwrap().count(), 0);
+        assert!(!trash.join("directorysizes").exists());
+        empty_trash_at(&tmp.join("missing")).unwrap();
+    }
+
+    #[test]
+    fn platform_support() {
+        assert!(supported(SystemCommand::Restart));
+        assert_eq!(
+            supported(SystemCommand::LockScreen),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            supported(SystemCommand::ScreenSaver),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]

@@ -494,7 +494,13 @@ impl ShortcutRegistry {
         next: Option<&Shortcut>,
     ) -> Result<(), String> {
         rebind_map_entry(&mut self.app_ids, handle, slot, next, |sc| match slot {
-            AppShortcutSlot::Launcher => handle.register_shortcut(sc, crate::toggle_launcher),
+            // Stable portal id, so Wayland compositors bind `dev.launch.app:toggle` whatever the chord.
+            AppShortcutSlot::Launcher => handle.register_shortcut_named(
+                sc,
+                "toggle",
+                "Toggle Launch",
+                crate::toggle_launcher,
+            ),
             AppShortcutSlot::Clipboard => {
                 handle.register_shortcut(sc, crate::open_clipboard_launcher)
             }

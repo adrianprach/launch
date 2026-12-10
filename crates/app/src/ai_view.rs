@@ -1205,7 +1205,7 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
     let mut header = row()
         .key("ai-header")
         .min_h(header_h)
-        .py(crate::query_field_pad_y(header_h, scale))
+        .py(crate::query_field_pad_y(header_h, 24.0 * scale))
         .px(18.0)
         .gap(10.0)
         .center_y()

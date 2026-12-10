@@ -1,6 +1,6 @@
 # Launch
 
-A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS for now; Windows and Linux are on the list. Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
+A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS, and on Arch Linux + [Hyprland](https://hypr.land/) (work in progress). Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
 
 The only network calls are two features you have to turn on yourself: currency rates from the European Central Bank, and Quick AI talking to an endpoint you configure. Both are off by default.
 
@@ -50,6 +50,8 @@ Pasting into other apps and snippet keyword expansion need **Accessibility**, an
 
 ## Install
 
+### macOS
+
 Grab the latest `.dmg` from [Releases](https://github.com/adrianprach/launch/releases), open it, and drag Launch into Applications.
 
 The app isn't signed or notarized (that needs a paid Apple developer account), so macOS will block it the first time. To open it anyway:
@@ -58,6 +60,54 @@ The app isn't signed or notarized (that needs a paid Apple developer account), s
 - If macOS says the app is "damaged", run `xattr -dr com.apple.quarantine /Applications/Launch.app` in Terminal.
 
 You only need to do this once. Launch lives in the menu bar; press `Option+Space` to bring it up.
+
+### Arch Linux (Hyprland)
+
+Works on x86_64 and aarch64 (Arch Linux ARM), Hyprland first. One line installs it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/main/packaging/linux/install-arch.sh | bash
+```
+
+What the script does:
+
+1. Installs the missing build and runtime packages with `sudo pacman -Syu --needed` (it asks first). Arch doesn't support partial upgrades, so it syncs and upgrades the system too; skipping that on an out-of-date system is what makes mirrors answer 404. Nothing is installed if you already have everything.
+2. Uses your Rust toolchain if you have one, otherwise installs `rustup`. The pinned toolchain comes from `rust-toolchain.toml`.
+3. Clones `main` into `~/.cache/launch-src` and builds a release binary (a few minutes the first time).
+4. Installs `~/.local/bin/launch`, the desktop entry `dev.launch.app.desktop` and the icon, then prints the Hyprland binds.
+
+Then:
+
+- Put `~/.local/bin` on your `PATH`.
+- Add the binds to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`):
+
+  ```lua
+  hl.bind("ALT + SPACE", hl.dsp.exec_cmd("launch --toggle"))
+  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd("launch --clipboard"))
+  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd("launch --snippets"))
+  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd("launch --panel"))
+  ```
+
+  Older `hyprland.conf` syntax is in [packaging/linux/hyprland-binds.example.conf](packaging/linux/hyprland-binds.example.conf).
+- Start `launch &` once (or on login) and press Alt+Space.
+
+Optional extras: `hyprpolkitagent` (Shut Down / Restart ask for your password while another session is open), `hyprsunset` (night light), `hyprpaper` (wallpapers), `hyprlock` / `hypridle` (lock screen).
+
+Run the same line again to update. Settings for the script:
+
+| Variable | Effect |
+| --- | --- |
+| `LAUNCH_REF=dev` | Build another branch, tag or commit (default `main`) |
+| `LAUNCH_PREFIX=/path` | Install somewhere other than `~/.local` |
+| `LAUNCH_SRC=/path/to/clone` | Build an existing checkout instead of cloning |
+| `LAUNCH_SKIP_DEPS=1` | Don't touch pacman |
+| `LAUNCH_NO_UPGRADE=1` | Install missing packages without upgrading (only if the system is current) |
+
+For example: `curl -fsSL …/install-arch.sh | LAUNCH_REF=dev bash`. From a clone: `./packaging/linux/install-arch.sh`.
+
+If pacman reports `404` for some packages, your package list is out of date: run `sudo pacman -Syu` (or refresh `/etc/pacman.d/mirrorlist`) and run the installer again.
+
+Data lives in `~/.local/share/launch`.
 
 ## Build
 

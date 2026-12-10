@@ -54,11 +54,17 @@ pub enum Glyph {
     Sparkle,   // Quick AI
     PlayPause, // Notch now playing, state unknown (browser tab)
     Shield,    // Permissions
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Window, // Hyprland window switcher
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Keyboard, // Hyprland key bindings & keyboard layouts
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Lock, // Linux Lock Screen
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 45] = [
+    const ALL: [Glyph; 48] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -104,6 +110,9 @@ impl Glyph {
         Glyph::Sparkle,
         Glyph::PlayPause,
         Glyph::Shield,
+        Glyph::Window,
+        Glyph::Keyboard,
+        Glyph::Lock,
     ];
 }
 
@@ -505,6 +514,32 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
         Glyph::Sparkle => shape.stroke_svg(
             "M 11 4.2 L 13.1 10.1 L 19 12.2 L 13.1 14.3 L 11 20.2 L 8.9 14.3 L 3 12.2 L 8.9 10.1 Z \
              M 18.2 3.5 L 19 5.5 L 21 6.3 L 19 7.1 L 18.2 9.1 L 17.4 7.1 L 15.4 6.3 L 17.4 5.5 Z",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Window => shape.stroke_svg(
+            "M 4 6.2 C 4 5.1 4.9 4.2 6 4.2 H 18 C 19.1 4.2 20 5.1 20 6.2 V 17.8 \
+             C 20 18.9 19.1 19.8 18 19.8 H 6 C 4.9 19.8 4 18.9 4 17.8 Z \
+             M 4 9.2 H 20",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Keyboard => shape.stroke_svg(
+            "M 3.8 7.5 C 3.8 6.4 4.7 5.5 5.8 5.5 H 18.2 C 19.3 5.5 20.2 6.4 20.2 7.5 V 16.5 \
+             C 20.2 17.6 19.3 18.5 18.2 18.5 H 5.8 C 4.7 18.5 3.8 17.6 3.8 16.5 Z \
+             M 7 9.8 H 8.2 M 11.4 9.8 H 12.6 M 15.8 9.8 H 17 \
+             M 7 12.8 H 8.2 M 11.4 12.8 H 12.6 M 15.8 12.8 H 17 \
+             M 8.5 15.6 H 15.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Lock => shape.stroke_svg(
+            "M 6.5 11 H 17.5 C 18.4 11 19 11.6 19 12.5 V 18.5 C 19 19.4 18.4 20 17.5 20 H 6.5 \
+             C 5.6 20 5 19.4 5 18.5 V 12.5 C 5 11.6 5.6 11 6.5 11 Z \
+             M 8.5 11 V 8 A 3.5 3.5 0 0 1 15.5 8 V 11",
             stroke_w,
             LineCap::Round,
             color,

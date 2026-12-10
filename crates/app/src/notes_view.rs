@@ -73,6 +73,14 @@ impl NotesLink {
         });
     }
 
+    /// Shows the store's current note again (after the store was swapped for another place).
+    pub fn reload(&self) {
+        self.handle.update(|s, _| {
+            s.editing_id = None;
+            s.load_current();
+        });
+    }
+
     /// Applies new settings (saved immediately) and pushes them into the window.
     pub fn apply_settings(&self, settings: NotesSettings) {
         self.lock().set_settings(settings.clone());
@@ -500,6 +508,9 @@ pub fn show_notes(s: &mut NotesState, tx: &mut Tx) {
     s.theme_cache
         .borrow_mut()
         .recheck_on_show(&s.prefs, &s.data_dir, false);
+    if s.lock().refresh_from_disk() {
+        s.editing_id = None;
+    }
     s.load_current();
     let settings = s.settings();
     s.apply_settings(&settings);
@@ -1419,6 +1430,8 @@ impl crate::Launcher {
         self.notes_search.query.clear();
         self.notes_search.query.focused = true;
         self.notes_search.picked = 0;
+        // Notes kept as Markdown may have been edited by other apps since.
+        self.notes.lock().refresh_from_disk();
         self.recompute_notes_filter();
         if let Some(tx) = tx {
             self.sync_window_size(tx);
