@@ -30,10 +30,13 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
         return None;
     }
 
-    let normalized = lowercase_function_name(normalize_expression(trimmed));
-    if !should_evaluate(trimmed, &normalized) {
-        return None;
-    }
+    let normalized = normalize_expression(trimmed);
+    // `log 3/2` → `log(3/2)`: a maths function written without brackets is a sum always.
+    let normalized = match bracket_bare_functions(&normalized) {
+        Some(bracketed) => bracketed,
+        None if should_evaluate(trimmed, &normalized) => normalized,
+        None => return None,
+    };
 
     let mut ctx = fend_core::Context::new();
     ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
@@ -268,11 +271,6 @@ fn should_evaluate(original: &str, normalized: &str) -> bool {
 
     let lower = normalized.to_ascii_lowercase();
 
-    // A maths function written without brackets: `log 2`, `ln 10`, `sqrt 16`, `sin pi`.
-    if is_function_call(&lower) {
-        return true;
-    }
-
     // Single bare alphabetic word: allow only mathematical constants.
     if original.chars().all(|c| c.is_ascii_alphabetic()) {
         return matches!(lower.as_str(), "pi" | "tau" | "phi");
@@ -311,37 +309,134 @@ fn should_evaluate(original: &str, normalized: &str) -> bool {
         || matches!(lower.as_str(), "pi" | "tau" | "phi")
 }
 
-/// Functions people type without brackets.
+/// Brackets maths functions written without them, the way they're written by hand: the
+/// argument runs to the next `+`/`-` (or closing bracket, comma or `to`/`in`/`as`), so
+/// `log 3/2` → `log(3/2)`, `sin 2pi/3` → `sin(2pi/3)`, `log 2 + 1` → `log(2) + 1` and
+/// `sqrt 2 * log 100` → `sqrt(2 * log(100))`. Names are lowercased (`Log 2`, from
+/// autocorrect), and only arguments starting with a number or constant count, so `log in`
+/// and `round robin` stay searches. `None` when there was nothing to bracket.
+fn bracket_bare_functions(expr: &str) -> Option<String> {
+    let mut out: Vec<char> = expr.chars().collect();
+    let mut changed = false;
+    let mut i = 0;
+    while i < out.len() {
+        let starts_word = out[i].is_ascii_alphabetic()
+            && (i == 0 || !(out[i - 1].is_ascii_alphanumeric() || out[i - 1] == '_'));
+        if !starts_word {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < out.len() && out[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let name: String = out[i..end].iter().collect::<String>().to_ascii_lowercase();
+        let mut arg = end;
+        while arg < out.len() && out[arg] == ' ' {
+            arg += 1;
+        }
+        if !BARE_FUNCTIONS.contains(&name.as_str()) || arg == end || !starts_argument(&out[arg..]) {
+            i = end;
+            continue;
+        }
+        let close = argument_end(&out, arg);
+        let mut replaced: Vec<char> = name.chars().collect();
+        replaced.push('(');
+        replaced.extend(
+            out[arg..close]
+                .iter()
+                .copied()
+                .collect::<String>()
+                .trim_end()
+                .chars(),
+        );
+        replaced.push(')');
+        let next = i + name.len() + 1;
+        out.splice(i..close, replaced);
+        // Carry on inside the argument, so a function in it gets its own brackets.
+        i = next;
+        changed = true;
+    }
+    changed.then(|| out.into_iter().collect())
+}
+
 const BARE_FUNCTIONS: &[&str] = &[
     "log", "ln", "log2", "log10", "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan",
     "sinh", "cosh", "tanh", "exp", "abs", "floor", "ceil", "round",
 ];
+const CONSTANTS: &[&str] = &["pi", "e", "tau", "phi"];
 
-/// `Log 2` → `log 2`: fend's function names are lowercase, and the first word is often
-/// capitalised by autocorrect.
-fn lowercase_function_name(expr: String) -> String {
-    match expr.split_once(' ') {
-        Some((name, rest)) if BARE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) => {
-            format!("{} {rest}", name.to_ascii_lowercase())
+/// A number (`2`, `.5`, `-1`) or a constant (`pi`, `e`) followed by something that isn't a
+/// letter, or another bare function (`sqrt log 100`).
+fn starts_argument(rest: &[char]) -> bool {
+    let rest = match rest.first() {
+        Some('-' | '+') => &rest[1..],
+        _ => rest,
+    };
+    match rest.first() {
+        Some(c) if c.is_ascii_digit() || *c == '.' => true,
+        Some(c) if c.is_ascii_alphabetic() => {
+            let word: String = rest
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let word = word.to_ascii_lowercase();
+            let after = rest[word.len()..].iter().find(|c| **c != ' ');
+            CONSTANTS.contains(&word.as_str()) && !after.is_some_and(|c| c.is_ascii_alphabetic())
+                || BARE_FUNCTIONS.contains(&word.as_str())
+                    && starts_argument_after(&rest[word.len()..])
         }
-        _ => expr,
+        _ => false,
     }
 }
 
-/// `<function> <argument>` where the argument is a number or a constant (`log 2`, `sin pi`,
-/// `sqrt 2.25`), so `log in` or `round robin` stay searches.
-fn is_function_call(lower: &str) -> bool {
-    let Some((name, arg)) = lower.trim().split_once(' ') else {
-        return false;
-    };
-    let arg = arg.trim();
-    BARE_FUNCTIONS.contains(&name)
-        && !arg.is_empty()
-        && (arg
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit() || c == '.')
-            || matches!(arg, "pi" | "e" | "tau" | "phi"))
+fn starts_argument_after(rest: &[char]) -> bool {
+    let skipped = rest.iter().take_while(|c| **c == ' ').count();
+    skipped > 0 && starts_argument(&rest[skipped..])
+}
+
+/// Where a bare function's argument starting at `from` ends: the first top-level `+`/`-`
+/// that isn't a sign, `,`, unmatched `)`, or ` to `/` in `/` as `/` into `.
+fn argument_end(chars: &[char], from: usize) -> usize {
+    let mut depth = 0_i32;
+    let mut after_operand = false;
+    let mut i = from;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return i,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return i,
+            '+' | '-' if depth == 0 && after_operand => {
+                // `2e-3` is one number.
+                let exponent =
+                    i >= 2 && matches!(chars[i - 1], 'e' | 'E') && chars[i - 2].is_ascii_digit();
+                if !exponent {
+                    return i;
+                }
+            }
+            ' ' if depth == 0 => {
+                let rest: String = chars[i..]
+                    .iter()
+                    .take(7)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if [" to ", " in ", " as ", " into "]
+                    .iter()
+                    .any(|w| rest.starts_with(w))
+                {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        if c != ' ' {
+            after_operand = !matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | '×' | '÷');
+        }
+        i += 1;
+    }
+    chars.len()
 }
 
 fn is_plain_number(s: &str) -> bool {
