@@ -30,7 +30,7 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
         return None;
     }
 
-    let normalized = normalize_expression(trimmed);
+    let normalized = lowercase_function_name(normalize_expression(trimmed));
     if !should_evaluate(trimmed, &normalized) {
         return None;
     }
@@ -268,6 +268,11 @@ fn should_evaluate(original: &str, normalized: &str) -> bool {
 
     let lower = normalized.to_ascii_lowercase();
 
+    // A maths function written without brackets: `log 2`, `ln 10`, `sqrt 16`, `sin pi`.
+    if is_function_call(&lower) {
+        return true;
+    }
+
     // Single bare alphabetic word: allow only mathematical constants.
     if original.chars().all(|c| c.is_ascii_alphabetic()) {
         return matches!(lower.as_str(), "pi" | "tau" | "phi");
@@ -304,6 +309,39 @@ fn should_evaluate(original: &str, normalized: &str) -> bool {
         || lower.starts_with("0b")
         || lower.starts_with("0o")
         || matches!(lower.as_str(), "pi" | "tau" | "phi")
+}
+
+/// Functions people type without brackets.
+const BARE_FUNCTIONS: &[&str] = &[
+    "log", "ln", "log2", "log10", "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "exp", "abs", "floor", "ceil", "round",
+];
+
+/// `Log 2` → `log 2`: fend's function names are lowercase, and the first word is often
+/// capitalised by autocorrect.
+fn lowercase_function_name(expr: String) -> String {
+    match expr.split_once(' ') {
+        Some((name, rest)) if BARE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) => {
+            format!("{} {rest}", name.to_ascii_lowercase())
+        }
+        _ => expr,
+    }
+}
+
+/// `<function> <argument>` where the argument is a number or a constant (`log 2`, `sin pi`,
+/// `sqrt 2.25`), so `log in` or `round robin` stay searches.
+fn is_function_call(lower: &str) -> bool {
+    let Some((name, arg)) = lower.trim().split_once(' ') else {
+        return false;
+    };
+    let arg = arg.trim();
+    BARE_FUNCTIONS.contains(&name)
+        && !arg.is_empty()
+        && (arg
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.')
+            || matches!(arg, "pi" | "e" | "tau" | "phi"))
 }
 
 fn is_plain_number(s: &str) -> bool {

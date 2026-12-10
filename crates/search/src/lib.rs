@@ -478,6 +478,31 @@ mod tests {
     }
 
     #[test]
+    fn calculator_functions_without_brackets() {
+        let at = |q: &str| calculator::evaluate(q).map(|c| c.primary);
+        assert_eq!(at("log 2").as_deref(), Some("approx. 0.3010299957"));
+        assert_eq!(at("log 2"), at("log(2)"));
+        assert_eq!(at("ln 10").as_deref(), Some("approx. 2.3025850930"));
+        assert_eq!(at("log2 8").as_deref(), Some("approx. 3"));
+        assert_eq!(at("sqrt 16").as_deref(), Some("4"));
+        assert_eq!(at("sin pi").as_deref(), Some("0"));
+        assert_eq!(at("Cos 0").as_deref(), Some("1"));
+        assert_eq!(at("log 2 + 1").as_deref(), Some("approx. 1.3010299957"));
+        // Words after a function name stay searches.
+        for q in [
+            "log in",
+            "log out",
+            "round robin",
+            "sin city",
+            "abs workout",
+            "exp",
+            "log",
+        ] {
+            assert_eq!(at(q), None, "{q}");
+        }
+    }
+
+    #[test]
     fn calculator_gating_rejects_non_math_queries() {
         for q in [
             "", "2fa", "safari", "2026", "123", "3.14", "mp3", "v2", "mon", "act", "h264",
@@ -1067,6 +1092,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snippets_rank_below_commands_and_quicklinks() {
+        use launch_core::{Action, IconRef, ItemId, ItemKind, SearchItem, SearchSensitivity};
+        use std::collections::HashMap;
+
+        let make = |id: &str, kind: ItemKind, title: &str, kw: &[&str]| SearchItem {
+            id: ItemId(id.to_owned()),
+            kind,
+            title: title.to_owned(),
+            subtitle: String::new(),
+            icon: IconRef::Symbol("S"),
+            keywords: kw.iter().map(|k| (*k).to_owned()).collect(),
+            actions: vec![Action::RunSnippet(id.to_owned())],
+        };
+        let items = vec![
+            make("snippet:1", ItemKind::Snippet, "Clipboard", &["clip"]),
+            make("builtin:clip", ItemKind::Builtin, "Clipboard History", &[]),
+        ];
+        let rank = |q: &str| {
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            apps::filter_items_with_options(
+                &mut matcher,
+                &items,
+                q,
+                SearchSensitivity::Medium,
+                &HashMap::new(),
+            )
+            .into_iter()
+            .map(|i| items[i].id.0.as_str())
+            .collect::<Vec<_>>()
+        };
+        // The snippet's title is the closer match, but the command comes first.
+        assert_eq!(rank("clipboard"), ["builtin:clip", "snippet:1"]);
+        // Typing the snippet's exact keyword still puts it on top.
+        assert_eq!(rank("clip")[0], "snippet:1");
+
+        // A quicklink with the same name and keyword as a snippet comes first.
+        let items = vec![
+            make("snippet:2", ItemKind::Snippet, "GitHub", &["gh"]),
+            make("quicklink:gh", ItemKind::QuickLink, "GitHub", &["gh"]),
+        ];
+        for q in ["github", "gh"] {
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let ranked = apps::filter_items_with_options(
+                &mut matcher,
+                &items,
+                q,
+                SearchSensitivity::Medium,
+                &HashMap::new(),
+            );
+            assert_eq!(items[ranked[0]].id.0, "quicklink:gh", "query {q}");
+        }
     }
 
     #[test]
