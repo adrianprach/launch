@@ -51,6 +51,23 @@ fi
 BUILT_APP="$ROOT_DIR/target/release/Launch.app"
 INSTALLED_APP="$DEST_DIR/Launch.app"
 
+# Without a stable signing identity the build is ad-hoc signed, and macOS drops Accessibility
+# and the other privacy permissions on every update. Offer to create the local one first.
+LOCAL_SIGN_IDENTITY="${LAUNCH_LOCAL_CERT_NAME:-Launch Local Signing}"
+if [[ -z "${LAUNCH_SIGN_IDENTITY:-}" ]] \
+    && ! security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$LOCAL_SIGN_IDENTITY\""; then
+    echo "==> No \"$LOCAL_SIGN_IDENTITY\" certificate in your keychain, so this build would be"
+    echo "    ad-hoc signed and macOS would drop Launch's permissions again."
+    if [[ -t 0 ]]; then
+        read -r -p "    Create it now? It stays on this Mac; macOS asks for your password once. [Y/n] " reply
+        if [[ ! "$reply" =~ ^[Nn] ]]; then
+            "$ROOT_DIR/scripts/make-signing-cert.sh"
+        fi
+    else
+        echo "    Run scripts/make-signing-cert.sh once to keep them." >&2
+    fi
+fi
+
 echo "==> Building Launch from $(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'this checkout')"
 # shellcheck disable=SC2086
 "$ROOT_DIR/scripts/build-app.sh" $ARCH_FLAG --skip-notarize --output "$BUILT_APP"

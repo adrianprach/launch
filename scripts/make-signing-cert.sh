@@ -43,7 +43,9 @@ echo "==> Creating a self-signed code-signing certificate \"$NAME\" (valid 10 ye
 /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
     -config "$TMP/cert.cnf" -keyout "$TMP/key.pem" -out "$TMP/cert.pem" >/dev/null 2>&1
 
-P12_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+# Not `tr </dev/urandom | head`: tr dies of SIGPIPE, and with pipefail + set -e the script
+# would stop here without a word.
+P12_PASS="$(/usr/bin/openssl rand -hex 16)"
 /usr/bin/openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
     -name "$NAME" -out "$TMP/cert.p12" -passout "pass:$P12_PASS" >/dev/null 2>&1
 
