@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use launch_core::{AiProviderPreset, AiSettings};
+use launch_core::{AiPreset, AiProviderPreset, AiSettings, MAX_AI_PRESETS, default_ai_presets};
 use rune::{El, Latest, TextEdit, TextStyle, Waker, col, edit_access, row, text, text_input};
 
 use super::{
@@ -36,6 +36,11 @@ pub(super) const KEYWORDS: &[&str] = &[
     "conversations",
     "pin",
     "retention",
+    "preset",
+    "presets",
+    "clipboard",
+    "summarize",
+    "translate",
 ];
 
 pub(super) const ROW_LABELS: &[&str] = &[
@@ -46,6 +51,7 @@ pub(super) const ROW_LABELS: &[&str] = &[
     "Model",
     "Available models",
     "System prompt",
+    "Clipboard presets",
     "Save conversation history",
     "Keep conversations for",
     "Saved conversations",
@@ -57,6 +63,8 @@ pub struct AiSettingsUi {
     pub model: TextEdit,
     pub api_key: TextEdit,
     pub system_prompt: TextEdit,
+    /// Name and prompt fields of each clipboard preset, in order.
+    pub presets: Vec<(TextEdit, TextEdit)>,
     pub loaded: bool,
     pub key_present: bool,
     pub fetched_models: Vec<String>,
@@ -72,6 +80,7 @@ impl Default for AiSettingsUi {
             model: TextEdit::default(),
             api_key: TextEdit::new("").secure(),
             system_prompt: TextEdit::default(),
+            presets: Vec::new(),
             loaded: false,
             key_present: false,
             fetched_models: Vec::new(),
@@ -95,6 +104,7 @@ impl AiSettingsUi {
             model: TextEdit::new(&prefs.model),
             api_key: TextEdit::new(key).secure(),
             system_prompt: TextEdit::new(&prefs.system_prompt),
+            presets: preset_edits(&prefs.presets),
             loaded: true,
             key_present,
             fetched_models: Vec::new(),
@@ -145,9 +155,164 @@ impl AiSettingsUi {
         self.model = TextEdit::new(&prefs.model);
         self.api_key = TextEdit::new(key).secure();
         self.system_prompt = TextEdit::new(&prefs.system_prompt);
+        self.presets = preset_edits(&prefs.presets);
         self.key_present = !self.api_key.text.trim().is_empty();
         self.loaded = true;
     }
+}
+
+fn preset_edits(presets: &[AiPreset]) -> Vec<(TextEdit, TextEdit)> {
+    presets
+        .iter()
+        .map(|p| (TextEdit::new(&p.name), TextEdit::new(&p.prompt)))
+        .collect()
+}
+
+/// Saves the preset fields to prefs (rows still missing a name or prompt are left out until
+/// they have both) and updates the launcher's ⌘K actions.
+fn save_presets(st: &mut SettingsState, tx: &mut rune::Tx) {
+    st.prefs.ai.presets = st
+        .ai_ui
+        .presets
+        .iter()
+        .map(|(name, prompt)| AiPreset::new(name.text.trim(), prompt.text.trim()))
+        .filter(|p| !p.name.is_empty() && !p.prompt.is_empty())
+        .collect();
+    sync_prefs_and_launcher(st, tx);
+}
+
+/// Settings → Quick AI → Clipboard Presets: the ready-made requests on Clipboard History
+/// entries (⌘K → "AI: …").
+fn render_presets_group(s: &SettingsState, p: &Palette) -> El {
+    let fallback = preset_edits(&s.prefs.ai.presets);
+    let edits = if s.ai_ui.loaded {
+        &s.ai_ui.presets
+    } else {
+        &fallback
+    };
+    let mut rows = Vec::with_capacity(edits.len() + 1);
+    for (i, (name, prompt)) in edits.iter().enumerate() {
+        let name_input = text_input(name, TextStyle::new(12.0, 500.0))
+            .key(format!("input-ai-preset-name-{i}"))
+            .label("Preset name")
+            .single_line()
+            .w_full()
+            .color(p.text)
+            .placeholder("Name", p.text_faint)
+            .on_edit(edit_access(move |st: &mut SettingsState| {
+                st.ai_ui
+                    .ensure_loaded(&st.prefs.ai, &st.data_dir, st.persist_prefs);
+                &mut st.ai_ui.presets[i].0
+            }))
+            .on_input_change(save_presets);
+        let prompt_input = text_input(prompt, TextStyle::new(12.0, 400.0))
+            .key(format!("input-ai-preset-prompt-{i}"))
+            .label("Preset prompt")
+            .single_line()
+            .w_full()
+            .color(p.text)
+            .placeholder("What to ask about the text", p.text_faint)
+            .on_edit(edit_access(move |st: &mut SettingsState| {
+                st.ai_ui
+                    .ensure_loaded(&st.prefs.ai, &st.data_dir, st.persist_prefs);
+                &mut st.ai_ui.presets[i].1
+            }))
+            .on_input_change(save_presets);
+        rows.push(
+            row()
+                .key(format!("ai-preset-row-{i}"))
+                .w_full()
+                .px(14.0)
+                .py(9.0)
+                .gap(8.0)
+                .center_y()
+                .child(compact_input_box(170.0, p, name_input))
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(p.bg)
+                        .border(1.0, p.border)
+                        .child(prompt_input),
+                )
+                .child(secondary_button(
+                    format!("ai-preset-remove-{i}"),
+                    "Remove",
+                    true,
+                    true,
+                    p,
+                    move |st, tx| {
+                        st.ai_ui
+                            .ensure_loaded(&st.prefs.ai, &st.data_dir, st.persist_prefs);
+                        if i < st.ai_ui.presets.len() {
+                            st.ai_ui.presets.remove(i);
+                        }
+                        save_presets(st, tx);
+                    },
+                )),
+        );
+    }
+    let can_add = edits.len() < MAX_AI_PRESETS;
+    rows.push(
+        row()
+            .w_full()
+            .px(14.0)
+            .py(9.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(if edits.is_empty() {
+                    "No presets: Clipboard History still offers Ask AI…"
+                } else {
+                    "Shown on text entries in Clipboard History under ⌘K as “AI: name”."
+                })
+                .font(TextStyle::new(11.5, 400.0))
+                .color(p.text_faint)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(secondary_button(
+                "ai-preset-reset",
+                "Reset to Defaults",
+                false,
+                true,
+                p,
+                |st, tx| {
+                    st.ai_ui
+                        .ensure_loaded(&st.prefs.ai, &st.data_dir, st.persist_prefs);
+                    st.ai_ui.presets = preset_edits(&default_ai_presets());
+                    save_presets(st, tx);
+                },
+            ))
+            .child(secondary_button(
+                "ai-preset-add",
+                "Add Preset",
+                false,
+                can_add,
+                p,
+                |st, _| {
+                    st.ai_ui
+                        .ensure_loaded(&st.prefs.ai, &st.data_dir, st.persist_prefs);
+                    if st.ai_ui.presets.len() < MAX_AI_PRESETS {
+                        st.ai_ui
+                            .presets
+                            .push((TextEdit::new("New Preset"), TextEdit::default()));
+                    }
+                },
+            )),
+    );
+    group_with(
+        "Clipboard Presets",
+        Some("One-step requests about a copied text".to_owned()),
+        None,
+        settings_card("ai-presets-card", rows, p),
+        p,
+    )
 }
 
 pub(super) fn render_ai_section(s: &SettingsState, p: &Palette) -> Vec<El> {
@@ -556,6 +721,7 @@ pub(super) fn render_ai_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     if let Some(note) = status_note {
         out.push(note);
     }
+    out.push(render_presets_group(s, p));
     out.push(group("History & Retention", history_card, p));
     out
 }

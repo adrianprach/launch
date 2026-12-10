@@ -14,9 +14,11 @@ use launch_ai::{
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::{
-    Align, Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text, text_input,
+    Align, Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
+    spacer, text, text_input,
 };
+
+use rune_kit::{Markdown, MarkdownStyle};
 
 use crate::icons::{self, Glyph};
 use crate::theme::Palette;
@@ -76,6 +78,9 @@ pub(crate) struct AiUi {
     pub(crate) history_picked: usize,
     pub(crate) history_filter: AiHistoryFilter,
     pub(crate) flash: Option<String>,
+    /// Text the next question is about (from Clipboard History), shown above the thread and
+    /// sent with the next prompt.
+    pub(crate) pending_context: Option<String>,
     matcher: RefCell<Matcher>,
 }
 
@@ -105,6 +110,7 @@ impl AiUi {
             history_picked: 0,
             history_filter: AiHistoryFilter::All,
             flash: None,
+            pending_context: None,
             matcher: RefCell::new(Matcher::new(Config::DEFAULT)),
         }
     }
@@ -214,6 +220,7 @@ impl Launcher {
         self.action_panel.close();
         self.clear_all_field_focus();
         self.ai.flash = None;
+        self.ai.pending_context = None;
         self.query.focused = true;
         self.recompute_filter_sync();
         if let Some(tx) = tx {
@@ -233,11 +240,28 @@ impl Launcher {
         self.enter_ai_mode(Some(prompt), Some(tx));
     }
 
+    /// Opens Quick AI on a new chat about `text` (a Clipboard History entry): with a preset
+    /// it sends right away, otherwise the text waits above the field for a question.
+    pub(crate) fn ask_ai_about_text(&mut self, text: &str, preset: Option<usize>, tx: &mut Tx) {
+        let context = clip_context(text);
+        if context.trim().is_empty() {
+            return;
+        }
+        self.enter_ai_mode(None, Some(&mut *tx));
+        self.new_ai_chat(Some(&mut *tx));
+        self.ai.pending_context = Some(context);
+        if let Some(preset) = preset.and_then(|i| self.prefs.ai.presets.get(i)).cloned() {
+            self.submit_ai_prompt(preset.prompt, Some(&mut *tx));
+        }
+        self.sync_window_size(tx);
+    }
+
     pub(crate) fn new_ai_chat(&mut self, tx: Option<&mut Tx>) {
         self.ai.cancel_stream();
         self.ai.active = None;
         self.ai.input.clear();
         self.ai.flash = None;
+        self.ai.pending_context = None;
         self.ai.subview = AiSubview::Chat;
         self.clear_all_field_focus();
         self.ai.input.focused = true;
@@ -286,7 +310,7 @@ impl Launcher {
             for turn in &conv.turns {
                 msgs.push(ChatMessage {
                     role: "user".to_owned(),
-                    content: turn.prompt.clone(),
+                    content: turn.request_content(),
                 });
                 if !turn.response.trim().is_empty() {
                     msgs.push(ChatMessage {
@@ -295,14 +319,16 @@ impl Launcher {
                     });
                 }
             }
+            let context = self.ai.pending_context.take();
             msgs.push(ChatMessage {
                 role: "user".to_owned(),
-                content: trimmed.clone(),
+                content: launch_ai::prompt_with_context(&trimmed, context.as_deref()),
             });
 
             conv.model = model.clone();
             conv.updated_at_secs = now;
             conv.turns.push(AiTurn {
+                context,
                 prompt: trimmed,
                 response: String::new(),
                 model: model.clone(),
@@ -1048,6 +1074,7 @@ fn header_pill(
 
 fn render_turn_block(
     turn: &AiTurn,
+    index: usize,
     is_last: bool,
     is_streaming: bool,
     scale: f32,
@@ -1065,8 +1092,9 @@ fn render_turn_block(
         p.border
     };
 
-    let prompt_card = el()
+    let mut prompt_card = col()
         .w_full()
+        .gap(8.0)
         .px(14.0)
         .py(10.0)
         .radius(10.0)
@@ -1080,6 +1108,9 @@ fn render_turn_block(
                 .w_full()
                 .selectable(true),
         );
+    if let Some(context) = turn.context.as_deref().filter(|c| !c.trim().is_empty()) {
+        prompt_card = prompt_card.child(render_context_card(context, false, scale, p));
+    }
 
     let icon_color = if has_error {
         p.danger
@@ -1143,7 +1174,13 @@ fn render_turn_block(
             .px(4.0)
             .gap(8.0)
             .child(meta)
-            .into_response_body(&turn.response, scale, p),
+            .into_response_body(
+                &turn.response,
+                index,
+                is_last && is_streaming && turn.error.is_none(),
+                scale,
+                p,
+            ),
     );
     if !is_last {
         block = block.pb(4.0);
@@ -1152,28 +1189,230 @@ fn render_turn_block(
 }
 
 trait ResponseBodyExt {
-    fn into_response_body(self, body: &str, scale: f32, p: &Palette) -> El;
+    fn into_response_body(
+        self,
+        body: &str,
+        index: usize,
+        streaming: bool,
+        scale: f32,
+        p: &Palette,
+    ) -> El;
 }
 
 impl ResponseBodyExt for El {
-    fn into_response_body(self, body: &str, scale: f32, p: &Palette) -> El {
+    fn into_response_body(
+        self,
+        body: &str,
+        index: usize,
+        streaming: bool,
+        scale: f32,
+        p: &Palette,
+    ) -> El {
         if body.is_empty() {
             return self;
         }
-        let font = 13.5 * scale;
-        let (spans, strikes, fills) = crate::notes_view::markdown_decorations(body, font, p);
-        self.child(
-            text(body.to_owned())
-                .font(TextStyle::new(font, 400.0).lh((font * 1.5).round()))
-                .color(p.text)
-                .wrap()
-                .w_full()
-                .selectable(true)
-                .spans(spans)
-                .strikes(strikes)
-                .line_fills(fills),
-        )
+        self.child(render_markdown_answer(body, index, streaming, scale, p))
     }
+}
+
+/// A reply drawn as Markdown (headings, lists, quotes, tables, links, syntax-coloured code)
+/// instead of its source. Partial text while streaming is fine: an unclosed fence is a code
+/// block that keeps growing. Selecting and copying still copies the Markdown source.
+fn render_markdown_answer(
+    body: &str,
+    index: usize,
+    streaming: bool,
+    scale: f32,
+    p: &Palette,
+) -> El {
+    let (muted, faint, border, hover, surface) =
+        (p.text_muted, p.text_faint, p.border, p.hover, p.surface);
+    Markdown::new(body)
+        .style(markdown_style(scale, p))
+        .streaming(streaming)
+        .selectable(true)
+        .scroll_wide(true)
+        // Rune's Open Link menu opens through `open_url`, which runs `xdg-open` as Launch's own
+        // child on Linux; links open through `open_web_link` instead.
+        .link_menu(!cfg!(target_os = "linux"))
+        .on_link_tx(|_: &mut Launcher, url: &str, tx: &mut Tx| {
+            if is_web_link(url) {
+                crate::open_web_link(tx, url);
+            }
+        })
+        .code_frame(move |card, code| {
+            let source = code.source.to_owned();
+            let language = code.language.unwrap_or("").to_owned();
+            let copy = row()
+                .key(format!("ai-code-copy-{index}-{}", code.index))
+                .role("button")
+                .label("Copy code")
+                .h((22.0 * scale).round())
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(surface)
+                .border(1.0, border)
+                .hover(hover)
+                .on_press_tx(move |s: &mut Launcher, tx: &mut Tx| {
+                    tx.copy(source.clone());
+                    s.ai.flash = Some("Copied code".to_owned());
+                })
+                .child(icons::render_glyph(
+                    Glyph::Clipboard,
+                    (11.0 * scale).round(),
+                    muted,
+                ))
+                .child(
+                    text("Copy")
+                        .font(TextStyle::new(11.0 * scale, 500.0))
+                        .color(muted),
+                );
+            col()
+                .key(format!("ai-code-{index}-{}", code.index))
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .px(2.0)
+                        .child(
+                            text(language)
+                                .font(TextStyle::new(11.0 * scale, 500.0).family(Family::Mono))
+                                .color(faint),
+                        )
+                        .child(spacer())
+                        .child(copy),
+                )
+                .child(card)
+        })
+        .render(&markdown_style(scale, p))
+        .key(format!("ai-md-{index}"))
+}
+
+/// Clipboard text sent to the model is capped so a huge entry can't make a huge request.
+const MAX_CONTEXT_CHARS: usize = 24_000;
+
+fn clip_context(text: &str) -> String {
+    let text = text.trim_end();
+    match text.char_indices().nth(MAX_CONTEXT_CHARS) {
+        Some((cut, _)) => format!("{}\n…(truncated)", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// The first few lines of an attached text, for its card.
+fn context_preview(context: &str) -> (String, usize) {
+    let lines = context.lines().count().max(1);
+    let shown: Vec<&str> = context.lines().take(3).collect();
+    let mut preview = shown.join("\n");
+    if preview.chars().count() > 280 {
+        preview = preview.chars().take(280).collect::<String>() + "…";
+    } else if lines > 3 {
+        preview.push('…');
+    }
+    (preview, lines)
+}
+
+/// A "From clipboard" card: the label, how long the text is, and its first lines.
+fn render_context_card(context: &str, removable: bool, scale: f32, p: &Palette) -> El {
+    let (preview, lines) = context_preview(context);
+    let size = if lines == 1 {
+        format!("{} characters", context.chars().count())
+    } else {
+        format!("{lines} lines")
+    };
+    let mut head = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(icons::render_glyph(
+            Glyph::Clipboard,
+            (12.0 * scale).round(),
+            p.text_muted,
+        ))
+        .child(
+            text(format!("From clipboard · {size}"))
+                .font(TextStyle::new(11.5 * scale, 500.0))
+                .color(p.text_muted),
+        );
+    if removable {
+        head = head.child(spacer()).child(header_pill(
+            "ai-context-remove",
+            "Remove".to_owned(),
+            false,
+            scale,
+            p,
+            |s, _| s.ai.pending_context = None,
+        ));
+    }
+    col()
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(8.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(head)
+        .child(
+            text(preview)
+                .font(
+                    TextStyle::new(12.5 * scale, 400.0)
+                        .lh((12.5 * scale * 1.45).round())
+                        .family(Family::Mono),
+                )
+                .color(p.text_muted)
+                .wrap()
+                .w_full(),
+        )
+}
+
+/// Only web and mail links open from an answer (never `file:` or app schemes).
+fn is_web_link(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+}
+
+/// The answer's look from the current theme: body text at the chat's size, code in the mono
+/// face on the theme's surface, accent links.
+fn markdown_style(scale: f32, p: &Palette) -> MarkdownStyle {
+    let body = 13.5 * scale;
+    let heading = |size: f32, weight: f32| {
+        TextStyle::new(body * size, weight).lh((body * size * 1.35).round())
+    };
+    MarkdownStyle::neutral(p.dark)
+        .text(p.text)
+        .muted(p.text_muted)
+        .link(p.accent)
+        .link_underline(p.accent.alpha(0.45))
+        .link_hover(p.accent)
+        .inline_code_bg(p.surface)
+        .inline_code_text(p.text)
+        .code_block(p.surface, p.border)
+        .code_block_text(p.text)
+        .plain_code_text(p.text)
+        .code_block_radius(8.0)
+        .quote(p.border, 3.0, 12.0, p.text_muted)
+        .rule(p.separator)
+        .table(p.border, p.surface)
+        .table_rules(p.separator)
+        .table_header_text(p.text)
+        .table_scroll_bar(p.border, p.text_faint)
+        .selection(p.accent.alpha(0.28))
+        .body_font(TextStyle::new(body, 400.0).lh((body * 1.5).round()))
+        .heading_font(1, heading(1.4, 650.0))
+        .heading_font(2, heading(1.22, 650.0))
+        .heading_font(3, heading(1.08, 600.0))
+        .code_block_font(
+            TextStyle::new(12.5 * scale, 400.0)
+                .lh((12.5 * scale * 1.55).round())
+                .family(Family::Mono),
+        )
 }
 
 fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
@@ -1181,7 +1420,9 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
     let header_h = (56.0 * scale).round();
     let has_turns = s.ai.active.as_ref().is_some_and(|c| !c.turns.is_empty());
     let is_streaming = s.ai.is_streaming();
-    let placeholder = if has_turns {
+    let placeholder = if s.ai.pending_context.is_some() {
+        "Ask about this text…"
+    } else if has_turns {
         "Ask follow-up…"
     } else {
         "Ask anything…"
@@ -1254,6 +1495,7 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
         for (idx, turn) in conv.turns.iter().enumerate() {
             thread = thread.child(render_turn_block(
                 turn,
+                idx,
                 idx == last_idx,
                 is_streaming,
                 scale,
@@ -1387,6 +1629,13 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
         .border(1.0, p.border)
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))
+        .children(s.ai.pending_context.as_deref().map(|context| {
+            el().key("ai-pending-context")
+                .w_full()
+                .px(18.0)
+                .pt(12.0)
+                .child(render_context_card(context, true, scale, p))
+        }))
         .child(body)
         .child(footer)
 }
@@ -1714,7 +1963,14 @@ fn render_ai_history_preview(s: &Launcher, now: i64, scale: f32, p: &Palette) ->
     let mut turns_col = col().w_full().padding(16.0).gap(12.0);
     let last_idx = conv.turns.len().saturating_sub(1);
     for (idx, turn) in conv.turns.iter().enumerate() {
-        turns_col = turns_col.child(render_turn_block(turn, idx == last_idx, false, scale, p));
+        turns_col = turns_col.child(render_turn_block(
+            turn,
+            idx,
+            idx == last_idx,
+            false,
+            scale,
+            p,
+        ));
     }
 
     let info_row = |label: &str, value: String| {
@@ -1791,6 +2047,113 @@ pub(crate) fn load_ai_chat_scene(s: &mut Launcher) {
     s.enter_ai_mode(None, None);
 }
 
+/// A single-turn conversation for the Markdown scenes.
+fn markdown_scene_conversation(now: i64, prompt: &str, response: &str) -> AiConversation {
+    AiConversation {
+        id: "ai-md-scene".to_owned(),
+        title: prompt.to_owned(),
+        model: "gpt-4o-mini".to_owned(),
+        pinned: false,
+        turns: vec![AiTurn {
+            context: None,
+            prompt: prompt.to_owned(),
+            response: response.to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            error: None,
+            created_at_secs: now - 30,
+        }],
+        created_at_secs: now - 30,
+        updated_at_secs: now - 30,
+    }
+}
+
+fn load_markdown_scene(s: &mut Launcher, conversation: AiConversation) {
+    let fixed = scene_now_zoned();
+    s.fixed_now = Some(fixed);
+    s.prefs.theme = launch_core::ThemeRef::tokyo_night();
+    s.prefs.ai.enabled = true;
+    *s.ai.store.lock().unwrap_or_else(|e| e.into_inner()) =
+        AiConversationStore::in_memory(vec![conversation.clone()]);
+    s.ai.active = Some(conversation);
+    s.enter_ai_mode(None, None);
+}
+
+/// Headless scene: a reply using most of Markdown (headings, numbered and nested lists, a
+/// quote, a table, a link, a rule and code).
+pub(crate) fn load_ai_markdown_scene(s: &mut Launcher) {
+    let now = scene_now_zoned().timestamp().as_second();
+    load_markdown_scene(
+        s,
+        markdown_scene_conversation(
+            now,
+            "Compare Vec and VecDeque",
+            "## Vec vs VecDeque\n\n\
+             Both are growable, but they suit different access patterns.\n\n\
+             1. **`Vec<T>`**: one contiguous buffer.\n   \
+             - Fast push/pop at the *end*\n   \
+             - Cheapest iteration\n\
+             2. **`VecDeque<T>`**: a ring buffer.\n   \
+             - Fast push/pop at *both* ends\n\n\
+             | Operation | `Vec` | `VecDeque` |\n\
+             | --- | --- | --- |\n\
+             | push back | O(1)* | O(1)* |\n\
+             | push front | O(n) | O(1)* |\n\
+             | index | O(1) | O(1) |\n\n\
+             > *Amortized: an occasional push reallocates.\n\n\
+             ---\n\n\
+             ### When to switch\n\n\
+             Reach for `VecDeque` for queues; see the [std docs](https://doc.rust-lang.org/std/collections/struct.VecDeque.html).\n\n\
+             ```rust\nuse std::collections::VecDeque;\n\n\
+             let mut q = VecDeque::from([1, 2, 3]);\nq.push_front(0);\nassert_eq!(q.pop_back(), Some(3));\n```\n",
+        ),
+    );
+}
+
+const CLIP_SCENE_TEXT: &str = "Thanks for the quick turnaround on the Q3 report. A few notes before we \
+     send it out:\n\n- The revenue chart still shows the old forecast.\n- Page 4 repeats the \
+     churn table.\n- Can we add a one-line summary up top?\n\nLet me know if Friday still works.";
+
+/// Headless scene: Clipboard History → Ask AI…, with the copied text waiting above the prompt.
+pub(crate) fn load_ai_clipboard_scene(s: &mut Launcher) {
+    load_markdown_scene(s, markdown_scene_conversation(0, "", ""));
+    s.ai.active = None;
+    s.ai.pending_context = Some(CLIP_SCENE_TEXT.to_owned());
+}
+
+/// Headless scene: a clipboard preset ("Summarize") answered, the copied text shown with it.
+pub(crate) fn load_ai_clipboard_turn_scene(s: &mut Launcher) {
+    let now = scene_now_zoned().timestamp().as_second();
+    let mut conversation = markdown_scene_conversation(
+        now,
+        "Summarize this text in a few short bullet points.",
+        "- The Q3 report is nearly ready to send.\n\
+         - **Fix first:** the revenue chart uses the old forecast, and page 4 repeats the churn table.\n\
+         - Add a one-line summary at the top.\n\
+         - Confirm Friday still works.",
+    );
+    conversation.turns[0].context = Some(CLIP_SCENE_TEXT.to_owned());
+    load_markdown_scene(s, conversation);
+}
+
+/// Headless scene: a reply cut off mid-stream inside an unclosed code fence.
+pub(crate) fn load_ai_streaming_scene(s: &mut Launcher) {
+    let now = scene_now_zoned().timestamp().as_second();
+    load_markdown_scene(
+        s,
+        markdown_scene_conversation(
+            now,
+            "Show a Python retry decorator",
+            "Here's a small **retry** decorator:\n\n\
+             ```python\nimport time\n\ndef retry(times=3, delay=0.5):\n    def wrap(fn):\n        \
+             def inner(*args, **kwargs):\n            for attempt in range(times):\n                try:\n",
+        ),
+    );
+    s.ai.streaming = Some(ActiveStream {
+        generation: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+}
+
 /// Headless scene: Quick AI error state (mirrors Raycast's error-tinted prompt card + red error).
 pub(crate) fn load_ai_error_scene(s: &mut Launcher) {
     let fixed = scene_now_zoned();
@@ -1806,6 +2169,7 @@ pub(crate) fn load_ai_error_scene(s: &mut Launcher) {
         model: "gpt-4o-mini".to_owned(),
         pinned: false,
         turns: vec![AiTurn {
+            context: None,
             prompt: "What is Launch Quick AI?".to_owned(),
             response: String::new(),
             model: "gpt-4o-mini".to_owned(),
@@ -1848,4 +2212,19 @@ pub(crate) fn load_ai_history_pinned_empty_scene(s: &mut Launcher) {
         }
     }
     s.set_ai_history_filter(AiHistoryFilter::Pinned);
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::is_web_link;
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        assert!(is_web_link("https://example.com"));
+        assert!(is_web_link("HTTP://example.com"));
+        assert!(is_web_link("mailto:a@b.c"));
+        assert!(!is_web_link("file:///etc/passwd"));
+        assert!(!is_web_link("javascript:alert(1)"));
+        assert!(!is_web_link("raycast://x"));
+    }
 }

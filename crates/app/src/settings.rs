@@ -6093,6 +6093,8 @@ mod tests {
         let mut expected = vec![
             SettingsSection::Clipboard,
             SettingsSection::Snippets,
+            // Its "Clipboard presets" row.
+            SettingsSection::Ai,
             // Its "Clipboard tile" row.
             SettingsSection::Notch,
             SettingsSection::Commands,
@@ -6112,10 +6114,17 @@ mod tests {
         );
         assert_eq!(
             hits[2].rows,
+            vec![(
+                "Clipboard presets".to_owned(),
+                "row-clipboard-presets".to_owned()
+            )]
+        );
+        assert_eq!(
+            hits[3].rows,
             vec![("Clipboard tile".to_owned(), "row-clipboard-tile".to_owned())]
         );
         assert!(
-            hits[3]
+            hits[4]
                 .rows
                 .iter()
                 .any(|(label, key)| label == "Clipboard History"
@@ -7068,6 +7077,7 @@ mod tests {
                 model: "gpt-4o-mini".to_owned(),
                 pinned: true,
                 turns: vec![launch_ai::AiTurn {
+                    context: None,
                     prompt: "Old pinned".to_owned(),
                     response: "Kept".to_owned(),
                     model: "gpt-4o-mini".to_owned(),
@@ -7083,6 +7093,7 @@ mod tests {
                 model: "gpt-4o-mini".to_owned(),
                 pinned: false,
                 turns: vec![launch_ai::AiTurn {
+                    context: None,
                     prompt: "Old unpinned".to_owned(),
                     response: "Pruned".to_owned(),
                     model: "gpt-4o-mini".to_owned(),
@@ -7098,6 +7109,7 @@ mod tests {
                 model: "gpt-4o-mini".to_owned(),
                 pinned: false,
                 turns: vec![launch_ai::AiTurn {
+                    context: None,
                     prompt: "Recent".to_owned(),
                     response: "Kept for now".to_owned(),
                     model: "gpt-4o-mini".to_owned(),

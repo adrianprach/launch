@@ -15,7 +15,7 @@ pub const MAX_CONVERSATIONS: usize = 500;
 pub const UNTITLED: &str = "New Conversation";
 const TITLE_MAX_CHARS: usize = 80;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiTurn {
     #[serde(default)]
     pub prompt: String,
@@ -27,6 +27,30 @@ pub struct AiTurn {
     pub error: Option<String>,
     #[serde(default)]
     pub created_at_secs: i64,
+    /// Text the question is about (a clipboard entry), sent along with `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+impl AiTurn {
+    /// What the model receives for this turn: the prompt, plus its context in a fence.
+    pub fn request_content(&self) -> String {
+        prompt_with_context(&self.prompt, self.context.as_deref())
+    }
+}
+
+/// `prompt`, then `context` (when there is one) in a code fence longer than any run of
+/// backticks inside it, so the text can never close the fence early.
+pub fn prompt_with_context(prompt: &str, context: Option<&str>) -> String {
+    let Some(context) = context.filter(|c| !c.trim().is_empty()) else {
+        return prompt.to_owned();
+    };
+    let longest = context.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!(
+        "{prompt}\n\nText:\n{fence}\n{}\n{fence}",
+        context.trim_end()
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +87,10 @@ impl AiConversation {
             }
             out.push_str("## ");
             out.push_str(turn.prompt.trim());
+            if let Some(context) = turn.context.as_deref().filter(|c| !c.trim().is_empty()) {
+                out.push_str("\n\n");
+                out.push_str(&prompt_with_context("", Some(context))[2..]);
+            }
             if !turn.response.trim().is_empty() {
                 out.push_str("\n\n");
                 out.push_str(turn.response.trim());
@@ -387,6 +415,7 @@ pub fn sample_conversations(now_secs: i64) -> Vec<AiConversation> {
             pinned: true,
             turns: vec![
                 AiTurn {
+                    context: None,
                     prompt: "When should I pick `impl Trait` over `Box<dyn Trait>` in Rust?"
                         .to_owned(),
                     response: "Use **`impl Trait`** (static dispatch) when you know the concrete type at compile time and want zero-cost inlining.\n\nUse **`Box<dyn Trait>`** (dynamic dispatch) when:\n- Storing **heterogeneous types** in a `Vec<Box<dyn Handler>>`\n- Keeping compile times and binary size smaller across module boundaries\n\n```rust\nlet handlers: Vec<Box<dyn Fn()>> = vec![Box::new(|| println!(\"hi\"))];\n```".to_owned(),
@@ -395,6 +424,7 @@ pub fn sample_conversations(now_secs: i64) -> Vec<AiConversation> {
                     created_at_secs: now_secs - 3_600,
                 },
                 AiTurn {
+                    context: None,
                     prompt: "Does `dyn Trait` require object safety?".to_owned(),
                     response: "Yes—all methods on a `dyn` trait must be *dyn-compatible*: no generic type parameters on methods, and no bare `Self` return types.".to_owned(),
                     model: "gpt-4o-mini".to_owned(),
@@ -411,6 +441,7 @@ pub fn sample_conversations(now_secs: i64) -> Vec<AiConversation> {
             model: "google/gemini-2.5-flash".to_owned(),
             pinned: false,
             turns: vec![AiTurn {
+                context: None,
                 prompt: "What header tells HTTP clients how long to wait after a 429?".to_owned(),
                 response: "Look for **`Retry-After`**, which is either a number of seconds (`Retry-After: 30`) or an HTTP-date timestamp.".to_owned(),
                 model: "google/gemini-2.5-flash".to_owned(),
@@ -426,6 +457,7 @@ pub fn sample_conversations(now_secs: i64) -> Vec<AiConversation> {
             model: "llama3.2".to_owned(),
             pinned: false,
             turns: vec![AiTurn {
+                context: None,
                 prompt: "Quick macOS terminal command for top 10 largest files here?".to_owned(),
                 response: "Run `du -ah . | sort -hr | head -n 10` in the target folder.".to_owned(),
                 model: "llama3.2".to_owned(),
@@ -440,6 +472,25 @@ pub fn sample_conversations(now_secs: i64) -> Vec<AiConversation> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_is_fenced_past_its_own_backticks() {
+        assert_eq!(prompt_with_context("Hi", None), "Hi");
+        assert_eq!(prompt_with_context("Hi", Some("  ")), "Hi");
+        assert_eq!(
+            prompt_with_context("Summarize", Some("a b\n")),
+            "Summarize\n\nText:\n```\na b\n```"
+        );
+        let tricky = "x ```` y";
+        let out = prompt_with_context("Explain", Some(tricky));
+        assert!(out.contains("`````\nx ```` y\n`````"), "{out}");
+        let turn = AiTurn {
+            prompt: "Fix".into(),
+            context: Some("teh".into()),
+            ..AiTurn::default()
+        };
+        assert_eq!(turn.request_content(), "Fix\n\nText:\n```\nteh\n```");
+    }
+
     use super::*;
     use nucleo_matcher::Config;
 
@@ -473,6 +524,7 @@ mod tests {
             model: "gpt-4o-mini".to_owned(),
             pinned,
             turns: vec![AiTurn {
+                context: None,
                 prompt: prompt.to_owned(),
                 response: format!("Reply to {prompt}"),
                 model: "gpt-4o-mini".to_owned(),
@@ -576,6 +628,7 @@ mod tests {
                 model: "gpt-4o-mini".to_owned(),
                 pinned: false,
                 turns: vec![AiTurn {
+                    context: None,
                     prompt: "Details".to_owned(),
                     response: "Mentions timeout handling in the body.".to_owned(),
                     model: "gpt-4o-mini".to_owned(),

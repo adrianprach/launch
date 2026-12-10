@@ -14,7 +14,10 @@ pub const DEVICE: &str = if cfg!(target_os = "macos") {
     "computer"
 };
 
-pub use ai::{AiProviderPreset, AiSettings, DEFAULT_AI_RETENTION_DAYS, DEFAULT_AI_SYSTEM_PROMPT};
+pub use ai::{
+    AiPreset, AiProviderPreset, AiSettings, DEFAULT_AI_RETENTION_DAYS, DEFAULT_AI_SYSTEM_PROMPT,
+    MAX_AI_PRESETS, default_ai_presets,
+};
 pub use notch::{
     DEFAULT_NIGHT_LIGHT_KELVIN, DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment,
     NotchColorVariant, NotchDisplays, NotchItem, NotchOpenOn, NotchPosition, NotchSettings,
@@ -2200,6 +2203,7 @@ mod prefs_tests {
             system_prompt: "Be brief.".to_owned(),
             save_history: false,
             retention_days: 7,
+            presets: vec![AiPreset::new("Shorten", "Make it shorter.")],
         };
         save_prefs(&dir, &prefs).unwrap();
         let loaded = load_prefs(&dir);
@@ -2207,6 +2211,10 @@ mod prefs_tests {
         assert_eq!(loaded.ai.provider, AiProviderPreset::OpenRouter);
         assert_eq!(loaded.ai.base_url, "https://openrouter.ai/api/v1");
         assert_eq!(loaded.ai.model, "anthropic/claude-sonnet-4");
+        assert_eq!(
+            loaded.ai.presets,
+            vec![AiPreset::new("Shorten", "Make it shorter.")]
+        );
         assert_eq!(loaded.ai.system_prompt, "Be brief.");
         assert!(!loaded.ai.save_history);
         assert_eq!(loaded.ai.retention_days, 7);
