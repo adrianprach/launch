@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 /// One resolved clock: what to call it and which zone it reads.
 #[derive(Clone, Debug)]
@@ -39,13 +39,54 @@ pub(crate) enum Place {
     },
 }
 
+/// The user's own nicknames (normalized nickname, place text), checked before everything else.
+static NICKNAMES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Replaces the user's place nicknames (`pp` → `Phnom Penh`). A nickname points at a place
+/// name the world clock already knows; nicknames don't chain.
+pub fn set_place_nicknames(pairs: impl IntoIterator<Item = (String, String)>) {
+    let list = pairs
+        .into_iter()
+        .map(|(nickname, place)| (normalize(&nickname), place))
+        .filter(|(nickname, place)| !nickname.is_empty() && !place.trim().is_empty())
+        .collect();
+    if let Ok(mut nicknames) = NICKNAMES.write() {
+        *nicknames = list;
+    }
+}
+
+/// The place a nickname of the user's stands for, if `place` is one.
+fn nickname_target(place: &str) -> Option<String> {
+    let key = normalize(place);
+    let nicknames = NICKNAMES.read().ok()?;
+    nicknames
+        .iter()
+        .find(|(nickname, _)| *nickname == key)
+        .map(|(_, target)| target.clone())
+}
+
+/// How the world clock reads `place` ("Phnom Penh, Cambodia", "Eastern Time"), without the
+/// user's nicknames; `None` if it doesn't know it. For checking a nickname in Settings.
+pub fn describe_place(place: &str) -> Option<String> {
+    match resolve_in(index(), place, Timestamp::now())? {
+        Place::One(pick) => Some(match pick.country {
+            Some(country) if country != pick.label => format!("{}, {country}", pick.label),
+            _ => pick.label,
+        }),
+        Place::Many { country, zones } => Some(format!("{country} ({} time zones)", zones.len())),
+    }
+}
+
 /// Resolves a place for the world clock card (countries may give several clocks).
 pub(crate) fn resolve(place: &str, now: Timestamp) -> Option<Place> {
-    resolve_in(index(), place, now)
+    let target = nickname_target(place);
+    resolve_in(index(), target.as_deref().unwrap_or(place), now)
 }
 
 /// Resolves a place to a single clock (a multi-zone country gives its main city).
 pub(crate) fn resolve_one(place: &str) -> Option<ZonePick> {
+    let target = nickname_target(place);
+    let place = target.as_deref().unwrap_or(place);
     let idx = index();
     let key = normalize(place);
     if let Some(Target::Country(code)) = lookup_target(idx, &key) {
@@ -955,6 +996,7 @@ const ALIASES: &[(&str, &str, &[&str])] = &[
     ),
     ("Hanoi", "Asia/Ho_Chi_Minh", &[]),
     ("Da Nang", "Asia/Ho_Chi_Minh", &["danang"]),
+    ("Phnom Penh", "Asia/Phnom_Penh", &["pp", "pnh"]),
     ("Siem Reap", "Asia/Phnom_Penh", &[]),
     ("Phuket", "Asia/Bangkok", &["chiang mai", "pattaya"]),
     ("Bali", "Asia/Makassar", &["denpasar"]),

@@ -38,6 +38,7 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
     let mut ctx = fend_core::Context::new();
     ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
     let used_currency = Arc::new(AtomicBool::new(false));
+    let fx_off = fx.is_none();
     let (fx_date, fx_offline) = match fx {
         Some(fx) => {
             let date = fx.rates.as_ref().map(|r| r.date());
@@ -53,7 +54,11 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
         deadline: Instant::now() + EVAL_BUDGET,
     };
 
-    let result = fend_core::evaluate_with_interrupt(&normalized, &mut ctx, &interrupt).ok()?;
+    let result = match fend_core::evaluate_with_interrupt(&normalized, &mut ctx, &interrupt) {
+        Ok(result) => result,
+        Err(_) if fx_off => return currency_off_card(trimmed, &normalized),
+        Err(_) => return None,
+    };
     if result.output_is_empty() {
         return None;
     }
@@ -105,6 +110,33 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
         secondary,
         copy_value,
         alt_copy_value,
+        definition: None,
+        zones: Vec::new(),
+        calendar: None,
+    })
+}
+
+/// When a query fails while currency conversion is off, checks whether it asked for an
+/// exchange rate (`100 usd to eur`) and if so says how to turn conversion on.
+fn currency_off_card(input: &str, normalized: &str) -> Option<AnswerCard> {
+    let mut ctx = fend_core::Context::new();
+    ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
+    let used = Arc::new(AtomicBool::new(false));
+    ctx.set_exchange_rate_handler_v2(currency::Probe {
+        used: Arc::clone(&used),
+    });
+    let interrupt = DeadlineInterrupt {
+        deadline: Instant::now() + EVAL_BUDGET,
+    };
+    let _ = fend_core::evaluate_with_interrupt(normalized, &mut ctx, &interrupt);
+    used.load(Ordering::Relaxed).then(|| AnswerCard {
+        kind: AnswerKind::CurrencyOff,
+        badge: "FX",
+        input_echo: input.to_owned(),
+        primary: "Currency conversion is off".to_owned(),
+        secondary: "Turn it on in Settings → Advanced · Enter opens Settings".to_owned(),
+        copy_value: String::new(),
+        alt_copy_value: None,
         definition: None,
         zones: Vec::new(),
         calendar: None,

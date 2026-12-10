@@ -16,12 +16,28 @@ use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char}
 pub(crate) const DICTIONARY_TILE: usize = 2;
 
 /// Launcher-side state for the Dictionary screen (lives in `Launcher::dict`).
+/// A finished lookup: the term, its entry, and suggestions when there's no entry.
+type LookupResult = (String, Option<Entry>, Vec<String>);
+
+/// Looks `term` up; with no entry, finds close spellings that have one.
+fn look_up(term: String) -> LookupResult {
+    let entry = dictionary::lookup(&term);
+    let suggestions = if entry.is_none() {
+        dictionary::suggestions(&term)
+    } else {
+        Vec::new()
+    };
+    (term, entry, suggestions)
+}
+
 #[derive(Default)]
 pub(crate) struct DictionaryUi {
     pub(crate) query: TextEdit,
     /// The term the shown result is for, and the entry (`None`: the dictionary has none).
     pub(crate) result: Option<(String, Option<Entry>)>,
-    lookups: Latest<(String, Option<Entry>)>,
+    /// With no entry: close spellings that have one ("receive" for "recieve").
+    pub(crate) suggestions: Vec<String>,
+    lookups: Latest<LookupResult>,
     /// Footer message after an action.
     pub(crate) flash: Option<String>,
 }
@@ -31,6 +47,7 @@ impl DictionaryUi {
         self.lookups.cancel();
         self.query = TextEdit::default();
         self.result = None;
+        self.suggestions.clear();
         self.flash = None;
     }
 
@@ -101,25 +118,24 @@ impl Launcher {
             return;
         }
         if self.use_latest {
-            self.dict.lookups.request(term, |term| {
-                let entry = dictionary::lookup(&term);
-                (term, entry)
-            });
+            self.dict.lookups.request(term, look_up);
         } else {
-            let entry = dictionary::lookup(&term);
+            let (term, entry, suggestions) = look_up(term);
             self.dict.result = Some((term, entry));
+            self.dict.suggestions = suggestions;
         }
     }
 
     /// Poll hook: shows a finished lookup when it is still for what's typed.
     pub(crate) fn poll_dictionary(&mut self) -> bool {
-        let Some((term, entry)) = self.dict.lookups.take() else {
+        let Some((term, entry, suggestions)) = self.dict.lookups.take() else {
             return false;
         };
         if self.mode != LauncherMode::Dictionary || term != self.dict.term() {
             return false;
         }
         self.dict.result = Some((term, entry));
+        self.dict.suggestions = suggestions;
         true
     }
 
@@ -129,6 +145,10 @@ impl Launcher {
             return;
         };
         if preview.definition.is_none() {
+            if let Some(best) = preview.suggestions.first() {
+                self.enter_dictionary_mode(Some(best), Some(tx));
+                return;
+            }
             if HAS_DICTIONARY_APP {
                 open_in_dictionary_app(&preview.term);
             } else {
@@ -182,7 +202,9 @@ impl Launcher {
         if self.dict.entry().is_some() {
             self.copy_dictionary(CopyWhat::Definition, tx);
         } else if self.dict.not_found() {
-            if HAS_DICTIONARY_APP {
+            if let Some(best) = self.dict.suggestions.first().cloned() {
+                self.look_up_suggestion(&best, tx);
+            } else if HAS_DICTIONARY_APP {
                 self.open_dictionary_app(tx);
             } else {
                 let term = self.dict.term();
@@ -192,6 +214,16 @@ impl Launcher {
                 }
             }
         }
+    }
+}
+
+impl Launcher {
+    /// Puts a suggested spelling in the field and looks it up.
+    fn look_up_suggestion(&mut self, word: &str, tx: &mut Tx) {
+        self.dict.query = TextEdit::new(word);
+        self.dict.query.focused = true;
+        self.look_up_dictionary_query();
+        tx.focus_when_shown("dict-query", false);
     }
 }
 
@@ -544,6 +576,62 @@ fn centered_message(key: &'static str, title: String, hint: &str, scale: f32, p:
         )
 }
 
+/// No entry, but close spellings that have one: each is a button; ↵ takes the first.
+fn suggestions_view(term: &str, suggestions: &[String], scale: f32, p: &Palette) -> El {
+    let mut words = row().gap(8.0).center_y();
+    for (i, word) in suggestions.iter().enumerate() {
+        let picked = word.clone();
+        let mut pill = row()
+            .key(format!("dict-suggestion-{i}"))
+            .role("button")
+            .label(format!("Look up {word}"))
+            .px(14.0)
+            .py(7.0)
+            .gap(8.0)
+            .center_y()
+            .radius(8.0)
+            .border(1.0, p.border)
+            .fill(if i == 0 { p.hover } else { p.surface })
+            .hover(p.row_hover(i == 0))
+            .on_press_tx(move |s: &mut Launcher, tx| s.look_up_suggestion(&picked, tx))
+            .child(
+                text(word.clone())
+                    .font(TextStyle::new(14.0 * scale, 500.0))
+                    .color(p.text),
+            );
+        if i == 0 {
+            pill = pill.child(
+                text("↵")
+                    .font(TextStyle::new(12.0 * scale, 500.0))
+                    .color(p.text_muted),
+            );
+        }
+        words = words.child(pill);
+    }
+    el().key("dict-suggestions")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .px(32.0)
+        .child(
+            col()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    text(format!("No entry for “{term}”"))
+                        .font(TextStyle::new(15.0 * scale, 600.0))
+                        .color(p.text),
+                )
+                .child(
+                    text("Did you mean")
+                        .font(TextStyle::new(13.0 * scale, 400.0))
+                        .color(p.text_muted),
+                )
+                .child(words),
+        )
+}
+
 /// Renders the `LauncherMode::Dictionary` screen.
 pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
     let scale = s.prefs.text_scale.factor();
@@ -599,6 +687,8 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
             scale,
             p,
         )
+    } else if s.dict.not_found() && !s.dict.suggestions.is_empty() {
+        suggestions_view(&term, &s.dict.suggestions, scale, p)
     } else if s.dict.not_found() {
         centered_message(
             "dict-missing",
@@ -634,6 +724,8 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
         });
     let primary_label = if s.dict.entry().is_some() {
         "Copy Definition"
+    } else if s.dict.not_found() && !s.dict.suggestions.is_empty() {
+        "Look Up Suggestion"
     } else {
         MISSING_ENTRY_ACTION
     };
@@ -691,6 +783,21 @@ pub(crate) fn sample_lookup(term: &str) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+/// A small word list for headless scenes: the real word lists are never read there.
+pub(crate) fn sample_words() -> Vec<String> {
+    ["ephemeral", "ephemera", "epimeral", "run", "ran"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// Headless scene: a misspelt word ("ephemral") with its suggestion.
+pub(crate) fn load_dictionary_typo_scene(s: &mut Launcher) {
+    s.prefs.theme = launch_core::ThemeRef::tokyo_night();
+    dictionary::set_lookup(Some(sample_lookup));
+    dictionary::set_words(Some(sample_words));
+    s.enter_dictionary_mode(Some("ephemral"), None);
 }
 
 /// Headless scene: the full entry for "ephemeral".
