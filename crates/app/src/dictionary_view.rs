@@ -129,7 +129,11 @@ impl Launcher {
             return;
         };
         if preview.definition.is_none() {
-            open_in_dictionary_app(&preview.term);
+            if HAS_DICTIONARY_APP {
+                open_in_dictionary_app(&preview.term);
+            } else {
+                tx.copy(preview.term.clone());
+            }
             crate::reset_and_close_launching(self, tx);
             return;
         }
@@ -178,7 +182,15 @@ impl Launcher {
         if self.dict.entry().is_some() {
             self.copy_dictionary(CopyWhat::Definition, tx);
         } else if self.dict.not_found() {
-            self.open_dictionary_app(tx);
+            if HAS_DICTIONARY_APP {
+                self.open_dictionary_app(tx);
+            } else {
+                let term = self.dict.term();
+                if !term.is_empty() {
+                    self.dict.flash = Some(format!("Copied “{term}”"));
+                    tx.copy(term);
+                }
+            }
         }
     }
 }
@@ -192,6 +204,23 @@ enum CopyWhat {
 
 /// Opens `term` in Dictionary.app through its `dict://` URL (`NSWorkspace`, no child
 /// process). Recorded instead in tests and headless runs.
+/// macOS has Dictionary.app to fall back to; Linux reads StarDict files and has none.
+pub(crate) const HAS_DICTIONARY_APP: bool = cfg!(target_os = "macos");
+
+/// Where definitions come from, for the footer.
+pub(crate) const DICTIONARY_SOURCE: &str = if HAS_DICTIONARY_APP {
+    "macOS Dictionary"
+} else {
+    "StarDict"
+};
+
+/// The primary action's label when a term has no entry.
+pub(crate) const MISSING_ENTRY_ACTION: &str = if HAS_DICTIONARY_APP {
+    "Open in Dictionary"
+} else {
+    "Copy Word"
+};
+
 pub(crate) fn open_in_dictionary_app(term: &str) {
     if cfg!(test) || rune::is_headless() {
         OPENED.with(|o| o.borrow_mut().push(term.to_owned()));
@@ -272,7 +301,7 @@ pub(crate) fn dictionary_panel_actions(s: &Launcher) -> (String, Vec<PanelAction
             destructive: false,
         });
     }
-    if !s.dict.term().is_empty() {
+    if HAS_DICTIONARY_APP && !s.dict.term().is_empty() {
         actions.push(PanelActionItem {
             id: PanelActionId::DictOpenApp,
             group: 1,
@@ -574,8 +603,13 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
         centered_message(
             "dict-missing",
             format!("No entry for “{term}”"),
-            "↵ searches Dictionary.app. If every word is missing, open Dictionary.app once so \
-             macOS downloads its dictionaries.",
+            if HAS_DICTIONARY_APP {
+                "↵ searches Dictionary.app. If every word is missing, open Dictionary.app once so \
+                 macOS downloads its dictionaries."
+            } else {
+                "↵ copies the word. Launch reads StarDict dictionaries from \
+                 ~/.local/share/stardict/dic and /usr/share/stardict/dic."
+            },
             scale,
             p,
         )
@@ -592,16 +626,16 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
             Some(entry) => {
                 let n = entry.sense_count();
                 format!(
-                    "{n} sense{} · macOS Dictionary",
+                    "{n} sense{} · {DICTIONARY_SOURCE}",
                     if n == 1 { "" } else { "s" }
                 )
             }
-            None => "macOS Dictionary".to_owned(),
+            None => DICTIONARY_SOURCE.to_owned(),
         });
     let primary_label = if s.dict.entry().is_some() {
         "Copy Definition"
     } else {
-        "Open in Dictionary"
+        MISSING_ENTRY_ACTION
     };
     let footer = crate::render_action_bar(
         context,

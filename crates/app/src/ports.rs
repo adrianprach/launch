@@ -307,7 +307,14 @@ pub(crate) fn stop(row: &PortRow, force: bool) -> Result<(), String> {
         return Ok(());
     }
     if row.is_app {
-        return processes::terminate(row.pid, force);
+        // An app row shows the app's name, so check the PID is still that app instead.
+        return match processes::list()
+            .iter()
+            .find(|e| e.pid == row.pid && e.bundle_path == row.app_path)
+        {
+            Some(entry) => processes::terminate_entry(entry, force),
+            None => Err(format!("{} already exited", row.process)),
+        };
     }
     match launch_macos_ffi::process_name(row.pid) {
         Some(name) if name == row.process => {}

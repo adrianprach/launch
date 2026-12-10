@@ -5,13 +5,14 @@
 //! snippets and clipboard stores. Body edits only mark the store dirty; the app flushes on
 //! autosave settle, hide, note switch and quit.
 
-use std::io::Write as _;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 
+use crate::md_dir::{self, MdEntry, MdFile, MdState};
 use crate::{Note, derive_title, markdown, now_unix_secs};
 
 pub const STORE_FILE: &str = "notes.json";
@@ -96,6 +97,22 @@ struct Persisted {
     window: Option<WindowFrame>,
     #[serde(default)]
     settings: NotesSettings,
+    /// Notes kept as Markdown in user folders: what isn't in the files (see `md_dir`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    markdown: Vec<MdEntry>,
+}
+
+impl Default for Persisted {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            current_id: None,
+            notes: Vec::new(),
+            window: None,
+            settings: NotesSettings::default(),
+            markdown: Vec::new(),
+        }
+    }
 }
 
 pub struct NoteStore {
@@ -107,30 +124,190 @@ pub struct NoteStore {
     next_seq: u64,
     dirty: bool,
     recovered_from: Option<PathBuf>,
+    /// Markdown index entries, written back unchanged while notes live in `notes.json`.
+    md_index: Vec<MdEntry>,
+    /// Set when the notes are Markdown files in a folder ([`Self::open_markdown`]).
+    md: Option<MdState>,
 }
 
 impl NoteStore {
     /// Opens or initializes `<data_dir>/notes.json`. Never fails: unreadable files start empty
     /// and a corrupt file is preserved as `notes.json.corrupt.<ts>` (see [`Self::recovered_from`]).
     pub fn open(data_dir: PathBuf) -> Self {
-        let path = data_dir.join(STORE_FILE);
-        let mut parsed = None;
-        let mut recovered_from = None;
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            match serde_json::from_str::<Persisted>(&raw) {
-                Ok(p) => parsed = Some(p),
-                Err(_) => {
-                    let backup = data_dir.join(format!("{STORE_FILE}.corrupt.{}", now_unix_secs()));
-                    if std::fs::copy(&path, &backup).is_ok() {
-                        let _ = std::fs::remove_file(&path);
-                        recovered_from = Some(backup);
+        let (mut parsed, recovered_from) = read_persisted(&data_dir);
+        let md_index = parsed
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.markdown))
+            .unwrap_or_default();
+        let mut store = Self::from_parts(Some(data_dir), parsed);
+        store.recovered_from = recovered_from;
+        store.md_index = md_index;
+        store
+    }
+
+    /// Notes as Markdown files in `notes_dir` (one `<title>.md` each), with pins, the current
+    /// note, the window frame and settings kept in `<data_dir>/notes.json`. The notes stored
+    /// in `notes.json` itself are left as they are.
+    pub fn open_markdown(data_dir: PathBuf, notes_dir: PathBuf) -> Self {
+        let (parsed, recovered_from) = read_persisted(&data_dir);
+        let parsed = parsed.unwrap_or_default();
+        let key = md_dir::dir_key(&notes_dir);
+        let (mine, others): (Vec<MdEntry>, Vec<MdEntry>) =
+            parsed.markdown.into_iter().partition(|e| e.dir == key);
+        let mut files = HashMap::new();
+        let mut notes = Vec::new();
+        for found in md_dir::scan(&notes_dir) {
+            let entry = mine.iter().find(|e| e.file == found.name);
+            let (note, file) = md_note(found, entry);
+            files.insert(note.id.clone(), file);
+            notes.push(note);
+        }
+        let mut store = Self::from_parts(
+            Some(data_dir),
+            Some(Persisted {
+                schema_version: SCHEMA_VERSION,
+                current_id: parsed.current_id,
+                notes,
+                window: parsed.window,
+                settings: parsed.settings,
+                markdown: Vec::new(),
+            }),
+        );
+        store.recovered_from = recovered_from;
+        store.md = Some(MdState {
+            dir: notes_dir,
+            files,
+            passthrough: parsed.notes,
+            other_entries: others,
+            deleted: HashSet::new(),
+        });
+        store
+    }
+
+    /// Copies these notes into the Markdown folder `notes_dir` as new `.md` files, keeping pins
+    /// and creation times. Notes whose text is already there and blank notes are skipped; nothing
+    /// is removed here. Flush this store first. Returns how many notes were added.
+    pub fn copy_into_markdown(
+        &self,
+        data_dir: PathBuf,
+        notes_dir: PathBuf,
+    ) -> std::io::Result<usize> {
+        let mut target = Self::open_markdown(data_dir, notes_dir);
+        let mut added = 0;
+        for note in &self.notes {
+            let body = note.body.trim();
+            if body.is_empty() || target.notes.iter().any(|n| n.body.trim() == body) {
+                continue;
+            }
+            let mut copy = note.clone();
+            if target.get(&copy.id).is_some() {
+                copy.id = target.fresh_id(note.created_at_secs);
+            }
+            target.notes.push(copy);
+            added += 1;
+        }
+        if added > 0 {
+            target.sort_canonical();
+            if target.current_id.is_none() {
+                target.current_id = target.notes.first().map(|n| n.id.clone());
+            }
+            target.dirty = true;
+            target.flush()?;
+        }
+        Ok(added)
+    }
+
+    /// The Markdown folder, when notes are kept there.
+    pub fn markdown_dir(&self) -> Option<&Path> {
+        self.md.as_ref().map(|m| m.dir.as_path())
+    }
+
+    /// Picks up changes other apps made to the Markdown files (new, edited, removed notes).
+    /// Unsaved edits are written first. Returns whether anything changed; no-op otherwise.
+    pub fn refresh_from_disk(&mut self) -> bool {
+        if self.md.is_none() {
+            return false;
+        }
+        let _ = self.flush();
+        let Some(md) = &mut self.md else {
+            return false;
+        };
+        // Only files that are new or changed since Launch last saw them are read.
+        let seen: HashMap<&str, Option<std::time::SystemTime>> = md
+            .files
+            .values()
+            .map(|f| (f.name.as_str(), f.mtime))
+            .collect();
+        let found = md_dir::scan_reading(&md.dir, |name, mtime| {
+            seen.get(name).is_none_or(|known| *known != mtime)
+        });
+        drop(seen);
+        let mut changed = false;
+        // Known files that disappeared.
+        let names: HashSet<&str> = found.iter().map(|f| f.name.as_str()).collect();
+        let gone: Vec<String> = md
+            .files
+            .iter()
+            .filter(|(_, f)| !names.contains(f.name.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            md.files.remove(&id);
+            self.notes.retain(|n| n.id != id);
+            changed = true;
+        }
+        let ids_by_name: HashMap<String, String> = md
+            .files
+            .iter()
+            .map(|(id, f)| (f.name.clone(), id.clone()))
+            .collect();
+        for f in found {
+            // A known file that wasn't read hasn't changed.
+            let Some(body) = f.body.clone() else {
+                continue;
+            };
+            match ids_by_name.get(&f.name) {
+                Some(id) => {
+                    let Some(file) = md.files.get_mut(id) else {
+                        continue;
+                    };
+                    file.mtime = f.mtime;
+                    if file.written != body {
+                        if let Some(note) = self.notes.iter_mut().find(|n| n.id == *id) {
+                            note.title = derive_title(&body);
+                            note.body = body.clone();
+                            note.updated_at_secs =
+                                md_dir::secs(f.mtime).unwrap_or(note.updated_at_secs);
+                        }
+                        file.written = body;
+                        changed = true;
                     }
+                }
+                None => {
+                    if self.notes.iter().any(|n| n.id == format!("md:{}", f.name)) {
+                        continue;
+                    }
+                    let (note, file) = md_note(f, None);
+                    md.files.insert(note.id.clone(), file);
+                    self.notes.push(note);
+                    changed = true;
                 }
             }
         }
-        let mut store = Self::from_parts(Some(data_dir), parsed);
-        store.recovered_from = recovered_from;
-        store
+        if changed {
+            if self
+                .current_id
+                .as_deref()
+                .is_some_and(|id| self.get(id).is_none())
+            {
+                self.current_id = None;
+            }
+            self.sort_canonical();
+            if self.current_id.is_none() {
+                self.current_id = self.notes.first().map(|n| n.id.clone());
+            }
+        }
+        changed
     }
 
     /// Store without disk persistence (tests and headless scenes).
@@ -139,11 +316,9 @@ impl NoteStore {
         Self::from_parts(
             None,
             Some(Persisted {
-                schema_version: SCHEMA_VERSION,
                 current_id,
                 notes,
-                window: None,
-                settings: NotesSettings::default(),
+                ..Persisted::default()
             }),
         )
     }
@@ -168,6 +343,8 @@ impl NoteStore {
             settings: settings.sanitized(),
             dirty: false,
             recovered_from: None,
+            md_index: Vec::new(),
+            md: None,
         };
         if store
             .current_id
@@ -371,6 +548,9 @@ impl NoteStore {
             return false;
         };
         self.notes.remove(idx);
+        if let Some(md) = &mut self.md {
+            md.deleted.insert(id.to_owned());
+        }
         if self.current_id.as_deref() == Some(id) {
             let next = idx.min(self.notes.len().saturating_sub(1));
             self.current_id = self.notes.get(next).map(|n| n.id.clone());
@@ -491,26 +671,163 @@ impl NoteStore {
         });
     }
 
-    fn save_atomic(&self) -> std::io::Result<()> {
-        let Some(dir) = &self.data_dir else {
+    /// Writes each changed note to its Markdown file (renaming files whose title changed and
+    /// removing deleted notes' files, unless another app changed them), and returns the index
+    /// entries for `notes.json`.
+    fn save_markdown(&mut self) -> std::io::Result<Vec<MdEntry>> {
+        let Some(md) = &mut self.md else {
+            return Ok(Vec::new());
+        };
+        std::fs::create_dir_all(&md.dir)?;
+        // Deleted notes: remove their file only if it still holds what Launch wrote.
+        for id in std::mem::take(&mut md.deleted) {
+            if let Some(file) = md.files.remove(&id) {
+                let path = md.dir.join(&file.name);
+                if std::fs::read_to_string(&path).is_ok_and(|now| now == file.written) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        // Notes dropped for being blank keep their file (it may be someone's empty note).
+        let live: HashSet<&str> = self.notes.iter().map(|n| n.id.as_str()).collect();
+        md.files.retain(|id, _| live.contains(id.as_str()));
+
+        let mut taken: HashSet<String> = md.files.values().map(|f| f.name.to_lowercase()).collect();
+        for found in md_dir::scan_reading(&md.dir, |_, _| false) {
+            taken.insert(found.name.to_lowercase());
+        }
+        let mut first_error = None;
+        for note in &self.notes {
+            if note.is_blank() && !md.files.contains_key(&note.id) {
+                continue;
+            }
+            let stem = md_dir::file_stem_for(&note.title);
+            let current = md.files.get(&note.id).cloned();
+            let name = match &current {
+                Some(file) if !file.follows_title || md_dir::has_stem(&file.name, &stem) => {
+                    file.name.clone()
+                }
+                Some(file) => {
+                    taken.remove(&file.name.to_lowercase());
+                    let name = md_dir::unique_name(&stem, &taken);
+                    if std::fs::rename(md.dir.join(&file.name), md.dir.join(&name)).is_ok() {
+                        name
+                    } else {
+                        file.name.clone()
+                    }
+                }
+                None => md_dir::unique_name(&stem, &taken),
+            };
+            taken.insert(name.to_lowercase());
+            let unchanged = current
+                .as_ref()
+                .is_some_and(|f| f.written == note.body && f.name == name);
+            let mut mtime = current.as_ref().and_then(|f| f.mtime);
+            if !unchanged || current.as_ref().is_some_and(|f| f.name != name) {
+                match md_dir::write_atomic(&md.dir, &name, &note.body) {
+                    Ok(t) => mtime = t,
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                        continue;
+                    }
+                }
+            }
+            md.files.insert(
+                note.id.clone(),
+                MdFile {
+                    follows_title: current.as_ref().is_none_or(|f| f.follows_title),
+                    name,
+                    written: note.body.clone(),
+                    mtime,
+                },
+            );
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        let key = md_dir::dir_key(&md.dir);
+        let mut entries = md.other_entries.clone();
+        for note in &self.notes {
+            if let Some(file) = md.files.get(&note.id) {
+                entries.push(MdEntry {
+                    dir: key.clone(),
+                    file: file.name.clone(),
+                    id: note.id.clone(),
+                    pinned: note.pinned,
+                    created_at_secs: note.created_at_secs,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn save_atomic(&mut self) -> std::io::Result<()> {
+        let Some(dir) = self.data_dir.clone() else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(STORE_FILE);
-        let tmp = dir.join(format!("{STORE_FILE}.tmp"));
+        let (notes, markdown) = if self.md.is_some() {
+            let entries = self.save_markdown()?;
+            let passthrough = self
+                .md
+                .as_ref()
+                .map(|m| m.passthrough.clone())
+                .unwrap_or_default();
+            (passthrough, entries)
+        } else {
+            (self.notes.clone(), self.md_index.clone())
+        };
         let payload = Persisted {
             schema_version: SCHEMA_VERSION,
             current_id: self.current_id.clone(),
-            notes: self.notes.clone(),
+            notes,
             window: self.window,
             settings: self.settings.clone(),
+            markdown,
         };
-        let json = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(tmp, path)
+        launch_core::write_json_atomic(&dir.join(STORE_FILE), &payload)
+    }
+}
+
+/// A note and its file record from a scanned `.md` file (read in full), with the id, pin and
+/// creation time from its index `entry` when there is one.
+fn md_note(found: md_dir::Found, entry: Option<&MdEntry>) -> (Note, MdFile) {
+    let body = found.body.unwrap_or_default();
+    let id = entry.map_or_else(|| format!("md:{}", found.name), |e| e.id.clone());
+    let updated = md_dir::secs(found.mtime).unwrap_or_else(now_unix_secs);
+    let mut note = Note::new(id, body.clone(), updated);
+    note.created_at_secs = entry
+        .map(|e| e.created_at_secs)
+        .filter(|c| *c > 0)
+        .unwrap_or(updated);
+    note.pinned = entry.is_some_and(|e| e.pinned);
+    let follows_title = md_dir::has_stem(&found.name, &md_dir::file_stem_for(&note.title));
+    let file = MdFile {
+        name: found.name,
+        written: body,
+        mtime: found.mtime,
+        follows_title,
+    };
+    (note, file)
+}
+
+/// Reads `<data_dir>/notes.json`; a file that fails to parse is set aside as
+/// `notes.json.corrupt.<ts>` (returned as the second value).
+fn read_persisted(data_dir: &Path) -> (Option<Persisted>, Option<PathBuf>) {
+    let path = data_dir.join(STORE_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (None, None);
+    };
+    match serde_json::from_str::<Persisted>(&raw) {
+        Ok(p) => (Some(p), None),
+        Err(_) => {
+            let backup = data_dir.join(format!("{STORE_FILE}.corrupt.{}", now_unix_secs()));
+            if std::fs::copy(&path, &backup).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                (None, Some(backup))
+            } else {
+                (None, None)
+            }
+        }
     }
 }
 
@@ -520,33 +837,136 @@ mod tests {
     use crate::sample_notes;
     use nucleo_matcher::Config;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let unique = format!(
-                "launch-notes-test-{tag}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            );
-            let dir = std::env::temp_dir().join(unique);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use launch_core::test_support::TempDir;
 
     fn titles(store: &NoteStore, idxs: &[usize]) -> Vec<String> {
         idxs.iter()
             .map(|i| store.notes()[*i].title.clone())
             .collect()
+    }
+
+    fn md_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|r| {
+                r.flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                    .filter(|n| !n.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn copy_into_markdown_adds_missing_notes_and_keeps_the_original() {
+        let tmp = TempDir::new("md-copy");
+        let data = tmp.0.join("data");
+        let folder = tmp.0.join("Library/Notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Ideas.md"), "# Ideas\nalready here").unwrap();
+        let mut store = NoteStore::open(data.clone());
+        let pinned = store.create("# Plans\nship it".into(), 10);
+        store.toggle_pin(&pinned);
+        store.create("# Ideas\nalready here".into(), 20);
+        store.flush().unwrap();
+
+        assert_eq!(
+            store
+                .copy_into_markdown(data.clone(), folder.clone())
+                .unwrap(),
+            1
+        );
+        assert_eq!(md_files(&folder), vec!["Ideas.md", "Plans.md"]);
+        let md = NoteStore::open_markdown(data.clone(), folder.clone());
+        assert!(
+            md.get(&pinned).is_some_and(|n| n.pinned),
+            "pin carried over"
+        );
+        // Copying again adds nothing; the default store still has both notes.
+        assert_eq!(store.copy_into_markdown(data.clone(), folder).unwrap(), 0);
+        assert_eq!(NoteStore::open(data).len(), 2);
+    }
+
+    #[test]
+    fn markdown_folder_round_trip_rename_and_pins() {
+        let tmp = TempDir::new("md");
+        let data = tmp.0.join("data");
+        let folder = tmp.0.join("Library/Notes");
+        // A note in the default location stays where it is.
+        {
+            let mut store = NoteStore::open(data.clone());
+            store.create("# Private\nkept in notes.json".into(), 50);
+            store.flush().unwrap();
+        }
+        let id = {
+            let mut store = NoteStore::open_markdown(data.clone(), folder.clone());
+            assert!(store.is_empty(), "the folder starts empty");
+            let id = store.create("# Groceries\n- milk".into(), 100);
+            store.toggle_pin(&id);
+            store.flush().unwrap();
+            id
+        };
+        assert_eq!(md_files(&folder), vec!["Groceries.md"]);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("Groceries.md")).unwrap(),
+            "# Groceries\n- milk"
+        );
+
+        // Reopened: same id and pin (from notes.json), text from the file.
+        let mut store = NoteStore::open_markdown(data.clone(), folder.clone());
+        assert_eq!(store.len(), 1);
+        let note = store.get(&id).expect("same id");
+        assert!(note.pinned);
+        // A new title renames the file.
+        store.set_body(&id, "# Shopping\n- milk\n- eggs", 200);
+        store.flush().unwrap();
+        assert_eq!(md_files(&folder), vec!["Shopping.md"]);
+        drop(store);
+
+        // The default-location note is untouched.
+        let json = NoteStore::open(data.clone());
+        assert_eq!(json.len(), 1);
+        assert_eq!(json.notes()[0].title, "Private");
+    }
+
+    #[test]
+    fn markdown_folder_follows_other_apps_and_deletes_safely() {
+        let tmp = TempDir::new("md-ext");
+        let data = tmp.0.join("data");
+        let folder = tmp.0.join("Notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Ideas.md"), "# Ideas\none").unwrap();
+        std::fs::write(folder.join("readme.txt"), "not a note").unwrap();
+        std::fs::write(folder.join("Empty.md"), "").unwrap();
+
+        let mut store = NoteStore::open_markdown(data.clone(), folder.clone());
+        let ideas = store
+            .notes()
+            .iter()
+            .find(|n| n.title == "Ideas")
+            .map(|n| n.id.clone())
+            .expect("existing Markdown files load");
+
+        // Another app edits a file and adds one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(folder.join("Ideas.md"), "# Ideas\none\ntwo").unwrap();
+        std::fs::write(folder.join("Travel.md"), "# Travel").unwrap();
+        assert!(store.refresh_from_disk());
+        assert_eq!(store.get(&ideas).unwrap().body, "# Ideas\none\ntwo");
+        assert!(store.notes().iter().any(|n| n.title == "Travel"));
+
+        // Deleting removes the file; an empty file nobody touched in Launch stays.
+        store.delete(&ideas);
+        store.flush().unwrap();
+        assert!(!folder.join("Ideas.md").exists());
+        assert!(folder.join("Empty.md").exists());
+        assert!(folder.join("readme.txt").exists());
+
+        // A file removed elsewhere disappears from Launch.
+        std::fs::remove_file(folder.join("Travel.md")).unwrap();
+        assert!(store.refresh_from_disk());
+        assert!(!store.notes().iter().any(|n| n.title == "Travel"));
     }
 
     #[test]

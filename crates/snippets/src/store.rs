@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -57,6 +56,21 @@ impl SnippetStore {
             next_seq,
         };
         store.sort_canonical();
+        store
+    }
+
+    /// Like [`Self::open`], but a missing `snippets.json` (first run) seeds
+    /// [`crate::default_snippets`] and saves them. An existing file, even an empty list, is
+    /// left as it is, so deleted defaults never come back.
+    pub fn open_with_defaults(data_dir: PathBuf) -> Self {
+        let first_run = !data_dir.join(STORE_FILE).exists();
+        let mut store = Self::open(data_dir);
+        if first_run && store.snippets.is_empty() {
+            store.snippets = crate::default_snippets(now_unix_secs());
+            store.next_seq = store.snippets.len() as u64 + 1;
+            store.sort_canonical();
+            let _ = store.save_atomic();
+        }
         store
     }
 
@@ -377,19 +391,11 @@ impl SnippetStore {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(STORE_FILE);
-        let tmp = dir.join(format!("{STORE_FILE}.tmp"));
         let payload = PersistedSnippets {
             schema_version: 1,
             snippets: self.snippets.clone(),
         };
-        let json = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(tmp, path)
+        launch_core::write_json_atomic(&dir.join(STORE_FILE), &payload)
     }
 }
 

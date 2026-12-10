@@ -45,7 +45,8 @@ fn main() {
             &req,
         );
     }
-    // Replies arrive on the main run loop.
+    // Replies arrive on the main run loop (macOS only; elsewhere every call above is a no-op).
+    #[cfg(target_os = "macos")]
     objc2_foundation::NSRunLoop::currentRunLoop()
         .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(2.0));
     drop(keep);

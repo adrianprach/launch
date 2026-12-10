@@ -1,6 +1,10 @@
 pub mod filter;
 pub mod macos;
 pub mod store;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+pub use wayland::history_supported;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -374,6 +378,14 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// `ClipboardOpGuard` is process-wide, so the test that holds one runs
+    /// alone (write lock) while every other test shares the read lock.
+    static GUARD_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+        GUARD_LOCK.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
@@ -393,6 +405,7 @@ mod tests {
 
     #[test]
     fn skips_concealed_transient_blacklisted_and_guarded_captures() {
+        let _serial = GUARD_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let cfg = ClipboardConfig::default();
         let mut store = ClipboardStore::in_memory(Vec::new(), None, cfg);
 
@@ -442,6 +455,7 @@ mod tests {
 
     #[test]
     fn finder_file_copy_produces_one_entry_and_ignores_icon_and_filename_text() {
+        let _serial = shared();
         let cfg = ClipboardConfig::default();
         let mut store = ClipboardStore::in_memory(Vec::new(), None, cfg);
         let cap = ClipboardCapture {
@@ -474,6 +488,7 @@ mod tests {
 
     #[test]
     fn dedupe_bumps_recency_and_preserves_pin_and_persists_corrupt_recovery() {
+        let _serial = shared();
         let dir = temp_dir("persist");
         let mut store = ClipboardStore::open(dir.clone(), ClipboardConfig::default());
 
@@ -529,6 +544,7 @@ mod tests {
 
     #[test]
     fn retention_pruning_deletes_orphan_image_blobs_and_preserves_pinned() {
+        let _serial = shared();
         let dir = temp_dir("images");
         let mut cfg = ClipboardConfig {
             enabled: true,
@@ -606,6 +622,7 @@ mod tests {
 
     #[test]
     fn search_1000_items_within_5ms_and_respects_filters() {
+        let _serial = shared();
         let mut items = Vec::with_capacity(1_000);
         for i in 0..1_000_usize {
             let is_link = i % 10 == 0;
@@ -661,6 +678,7 @@ mod tests {
 
     #[test]
     fn default_cap_prunes_ingest_to_last_500_items() {
+        let _serial = shared();
         let cfg = ClipboardConfig::default();
         assert_eq!(cfg.max_items, 500);
 
@@ -681,6 +699,7 @@ mod tests {
 
     #[test]
     fn skip_concealed_controls_concealed_and_transient_capture_ingestion() {
+        let _serial = shared();
         let mut skipping_store =
             ClipboardStore::in_memory(Vec::new(), None, ClipboardConfig::default());
         assert!(skipping_store.config().skip_concealed);
@@ -718,6 +737,7 @@ mod tests {
 
     #[test]
     fn default_blacklist_blocks_keychain_and_passwords_case_insensitively() {
+        let _serial = shared();
         let cfg = ClipboardConfig::default();
 
         assert!(is_blacklisted(
@@ -750,6 +770,7 @@ mod tests {
 
     #[test]
     fn watcher_suppress_change_count_updates_without_starting_os_thread() {
+        let _serial = shared();
         let watcher = ClipboardWatcher::new();
         assert!(!watcher.is_running());
         watcher.suppress_change_count(42);

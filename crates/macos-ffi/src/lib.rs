@@ -38,6 +38,14 @@ mod dictionary;
 #[cfg(target_os = "macos")]
 mod events;
 mod geometry;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod linux_audio;
+#[cfg(target_os = "linux")]
+mod linux_logind;
+#[cfg(target_os = "linux")]
+pub use linux_logind::{PowerAction, SleepInhibitor, inhibit_sleep, power};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -159,7 +167,12 @@ pub fn output_volume() -> Option<OutputVolume> {
             muted: macos::audio::muted().unwrap_or(false),
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let (level, muted) = linux_audio::volume()?;
+        Some(OutputVolume { level, muted })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -172,10 +185,21 @@ pub fn set_output_volume(level: f32) -> bool {
     {
         macos::audio::set_volume(level)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_audio::set_volume(level)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         false
     }
+}
+
+/// Closes the sound-server connection the volume calls keep on this thread (Linux); no-op
+/// elsewhere.
+pub fn release_output_volume_connection() {
+    #[cfg(target_os = "linux")]
+    linux_audio::release();
 }
 
 /// Mutes or unmutes the default output device. Returns whether it took.
@@ -185,7 +209,38 @@ pub fn set_output_muted(muted: bool) -> bool {
     {
         macos::audio::set_muted(muted)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_audio::set_muted(muted)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// The built-in panel's backlight level (0..=1) on Linux (`/sys/class/backlight`). `None` with
+/// no backlight device, and always on macOS (brightness goes through BetterDisplay there).
+pub fn backlight_level() -> Option<f32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_logind::brightness()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Sets the backlight level on Linux through logind. Returns whether it took; always `false`
+/// elsewhere.
+#[allow(unused_variables)]
+pub fn set_backlight_level(level: f32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_logind::set_brightness(level)
+    }
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
@@ -263,7 +318,11 @@ pub fn cpu_ticks() -> Option<CpuTicks> {
     {
         usage::cpu_ticks()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -275,7 +334,11 @@ pub fn memory_usage() -> Option<MemoryUsage> {
     {
         usage::memory()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::memory()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -289,7 +352,11 @@ pub fn process_usage(pid: i32) -> Option<ProcessUsage> {
     {
         usage::process(pid)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::process(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -370,7 +437,11 @@ pub fn open_sockets() -> Vec<SocketInfo> {
     {
         sockets::open_sockets()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_sockets()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Vec::new()
     }
@@ -383,21 +454,40 @@ pub fn process_name(pid: i32) -> Option<String> {
     {
         sockets::process_name(pid)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::process_name(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
+}
+
+/// This user's process IDs (Linux, from `/proc`).
+#[cfg(target_os = "linux")]
+pub fn own_process_ids() -> Vec<i32> {
+    linux::own_pids()
 }
 
 /// Sends `SIGTERM` (or `SIGKILL` when `force`) to exactly one process. Refuses PID <= 1 and
 /// Launch itself; the kernel refuses other users' processes.
 #[allow(unused_variables)]
 pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
+    // Never 0 / negative (process groups) or init; never Launch itself. Checked here, before
+    // any platform backend.
+    if pid <= 1 || u32::try_from(pid).is_ok_and(|p| p == std::process::id()) {
+        return Err(SignalError::Refused);
+    }
     #[cfg(target_os = "macos")]
     {
         sockets::signal(pid, force)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::signal(pid, force)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Err(SignalError::Refused)
     }

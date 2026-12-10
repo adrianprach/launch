@@ -514,6 +514,11 @@ struct Transition {
     listeners: Vec<ChangeListener>,
 }
 
+// Platforms Launch can't keep awake yet have a guard with nothing to release.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(clippy::drop_non_drop)
+)]
 fn finish_transition(transition: Transition) -> CaffeinateState {
     // Drop the previous assertion worker outside the mutex so joining its thread cannot deadlock.
     drop(transition.old_guard);
@@ -648,7 +653,81 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Linux: a logind inhibitor lock held by a timer thread until stopped or the time runs out.
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    pub(super) struct AssertionGuard {
+        pair: Arc<(Mutex<bool>, Condvar)>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl AssertionGuard {
+        pub(super) fn start(
+            duration: Option<Duration>,
+            keep_display: bool,
+            on_natural_expire: impl FnOnce() + Send + 'static,
+        ) -> Option<Self> {
+            let lock = launch_macos_ffi::inhibit_sleep(keep_display)?;
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let thread_pair = Arc::clone(&pair);
+            let deadline = duration.and_then(|d| Instant::now().checked_add(d));
+            let handle = thread::Builder::new()
+                .name("launch-caffeinate".to_owned())
+                .spawn(move || {
+                    let (mutex, cvar) = &*thread_pair;
+                    let mut stopped = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*stopped {
+                        match deadline {
+                            None => {
+                                stopped =
+                                    cvar.wait(stopped).unwrap_or_else(PoisonError::into_inner);
+                            }
+                            Some(deadline) => {
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                stopped = cvar
+                                    .wait_timeout(stopped, deadline - now)
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .0;
+                            }
+                        }
+                    }
+                    let natural = !*stopped;
+                    drop(stopped);
+                    drop(lock);
+                    if natural {
+                        on_natural_expire();
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                pair,
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for AssertionGuard {
+        fn drop(&mut self) {
+            let (mutex, cvar) = &*self.pair;
+            *mutex.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
+            if let Some(handle) = self.handle.take()
+                && handle.thread().id() != thread::current().id()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use std::time::Duration;
 

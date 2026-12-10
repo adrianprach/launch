@@ -17,15 +17,41 @@ pub fn default_app_search_dirs() -> Vec<PathBuf> {
 }
 
 impl AppCatalog {
+    /// Apps in the default places (sample apps on macOS when none are found, e.g. in CI).
     pub fn discover() -> Self {
         let mut catalog = Self::discover_in(&default_app_search_dirs());
-        if catalog.items.is_empty() {
+        if catalog.items.is_empty() && !cfg!(target_os = "linux") {
             catalog.items = sample_apps();
         }
         catalog
     }
 
+    /// Linux: `.desktop` entries in `dirs` (precedence order), sorted by title.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn discover_desktop_entries_in(dirs: &[PathBuf]) -> Self {
+        use crate::desktop_entries as de;
+        let started = Instant::now();
+        let mut items = de::discover(dirs, &de::current_desktops(), &de::locale_fallbacks());
+        sort_by_title(&mut items);
+        Self {
+            items,
+            discovery_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
     pub fn discover_in(dirs: &[PathBuf]) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::discover_desktop_entries_in(dirs)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::discover_bundles_in(dirs)
+        }
+    }
+
+    /// macOS: `.app` bundles in `dirs`.
+    pub fn discover_bundles_in(dirs: &[PathBuf]) -> Self {
         let started = Instant::now();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
@@ -59,12 +85,7 @@ impl AppCatalog {
             }
         }
 
-        items.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| a.id.0.cmp(&b.id.0))
-        });
+        sort_by_title(&mut items);
         let discovery_ms = started.elapsed().as_secs_f64() * 1000.0;
         Self {
             items,
@@ -265,6 +286,11 @@ pub fn stress_apps(count: usize) -> Vec<SearchItem> {
             }
         })
         .collect()
+}
+
+fn sort_by_title(items: &mut [SearchItem]) {
+    // Ids are unique, so the order is total and the unstable sort is deterministic.
+    items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.id.0.clone()));
 }
 
 fn expand_tilde(dir: &Path) -> PathBuf {

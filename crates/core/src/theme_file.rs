@@ -174,6 +174,18 @@ pub struct DerivedNotchPalette {
     pub tile_fg: [Rgb; 6],
 }
 
+/// The colours a theme source names; anything `None` gets [`GhosttyTheme::from_colors`]'s
+/// defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub background: Option<Rgb>,
+    pub foreground: Option<Rgb>,
+    pub selection_background: Option<Rgb>,
+    pub selection_foreground: Option<Rgb>,
+    pub cursor: Option<Rgb>,
+    pub palette: [Option<Rgb>; 16],
+}
+
 impl GhosttyTheme {
     pub fn tokyo_night_defaults() -> Self {
         Self {
@@ -204,13 +216,7 @@ impl GhosttyTheme {
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut theme = Self::tokyo_night_defaults();
-        let mut has_bg = false;
-        let mut has_fg = false;
-        let mut has_sel_bg = false;
-        let mut has_sel_fg = false;
-        let mut has_cursor = false;
-
+        let mut colors = ThemeColors::default();
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -219,63 +225,57 @@ impl GhosttyTheme {
             let Some((raw_key, raw_val)) = line.split_once('=') else {
                 continue;
             };
-            let key = raw_key.trim();
             let val = strip_matching_quotes(raw_val.trim());
-
-            match key {
-                "background" => {
-                    if let Some(rgb) = Rgb::from_hex(val) {
-                        theme.background = rgb;
-                        has_bg = true;
-                    }
-                }
-                "foreground" => {
-                    if let Some(rgb) = Rgb::from_hex(val) {
-                        theme.foreground = rgb;
-                        has_fg = true;
-                    }
-                }
-                "selection-background" => {
-                    if let Some(rgb) = Rgb::from_hex(val) {
-                        theme.selection_background = rgb;
-                        has_sel_bg = true;
-                    }
-                }
-                "selection-foreground" => {
-                    if let Some(rgb) = Rgb::from_hex(val) {
-                        theme.selection_foreground = rgb;
-                        has_sel_fg = true;
-                    }
-                }
-                "cursor-color" => {
-                    if let Some(rgb) = Rgb::from_hex(val) {
-                        theme.cursor_color = rgb;
-                        has_cursor = true;
-                    }
-                }
+            let slot = match raw_key.trim() {
+                "background" => &mut colors.background,
+                "foreground" => &mut colors.foreground,
+                "selection-background" => &mut colors.selection_background,
+                "selection-foreground" => &mut colors.selection_foreground,
+                "cursor-color" => &mut colors.cursor,
                 "palette" => {
                     if let Some((slot_raw, color_raw)) = val.split_once('=')
                         && let Ok(slot) = slot_raw.trim().parse::<usize>()
                         && slot < 16
                         && let Some(rgb) = Rgb::from_hex(strip_matching_quotes(color_raw.trim()))
                     {
-                        theme.palette[slot] = rgb;
+                        colors.palette[slot] = Some(rgb);
                     }
+                    continue;
                 }
-                _ => {}
+                _ => continue,
+            };
+            if let Some(rgb) = Rgb::from_hex(val) {
+                *slot = Some(rgb);
             }
         }
+        Self::from_colors(colors)
+    }
 
-        if !has_sel_bg && (has_bg || has_fg) {
-            theme.selection_background = Rgb::mix(theme.foreground, theme.background, 0.25);
+    /// A theme from whichever colours are known. Missing ones get Tokyo Night's (palette,
+    /// background, foreground), a selection mixed from foreground and background, and the
+    /// foreground for selection text and cursor, as for a theme file.
+    pub fn from_colors(colors: ThemeColors) -> Self {
+        let mut theme = Self::tokyo_night_defaults();
+        if let Some(bg) = colors.background {
+            theme.background = bg;
         }
-        if !has_sel_fg {
-            theme.selection_foreground = theme.foreground;
+        if let Some(fg) = colors.foreground {
+            theme.foreground = fg;
         }
-        if !has_cursor {
-            theme.cursor_color = theme.foreground;
+        for (slot, c) in theme.palette.iter_mut().zip(colors.palette) {
+            if let Some(c) = c {
+                *slot = c;
+            }
         }
-
+        theme.selection_background = match colors.selection_background {
+            Some(c) => c,
+            None if colors.background.is_some() || colors.foreground.is_some() => {
+                Rgb::mix(theme.foreground, theme.background, 0.25)
+            }
+            None => theme.selection_background,
+        };
+        theme.selection_foreground = colors.selection_foreground.unwrap_or(theme.foreground);
+        theme.cursor_color = colors.cursor.unwrap_or(theme.foreground);
         theme
     }
 
@@ -288,11 +288,16 @@ impl GhosttyTheme {
         accent_slot: u8,
         icon_theme: crate::IconTheme,
     ) -> DerivedPalette {
+        let slot = usize::from(accent_slot.clamp(1, 6));
+        self.derive_with_accent(self.palette[slot], icon_theme)
+    }
+
+    /// Like [`Self::derive_with_icons`], with an accent colour that need not be a palette slot
+    /// (a desktop theme's own accent).
+    pub fn derive_with_accent(&self, accent: Rgb, icon_theme: crate::IconTheme) -> DerivedPalette {
         let bg = self.background;
         let fg = self.foreground;
         let dark = bg.relative_luminance() < 0.5;
-        let slot = usize::from(accent_slot.clamp(1, 6));
-        let accent = self.palette[slot];
         let badge_bg = Rgb::mix(fg, bg, 0.11);
         let raw_tiles = [
             self.palette[4],

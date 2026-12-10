@@ -5,9 +5,11 @@
 
 use std::time::{Duration, Instant};
 
+use std::sync::{Arc, Mutex};
+
 use rune::{
-    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text,
-    text_input,
+    Color, El, Key, KeyEvent, Latest, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row,
+    spacer, text, text_input,
 };
 
 use crate::icons::{Glyph, render_tile_glyph};
@@ -60,7 +62,10 @@ pub(crate) struct ProcessUi {
     /// Running apps; refreshed with each usage sample. Quitting removes rows right away.
     pub(crate) entries: Vec<ProcessEntry>,
     pub(crate) usage: UsageSnapshot,
-    sampler: UsageSampler,
+    /// Shared with the background sampler: CPU % compares each sample with the previous one.
+    sampler: Arc<Mutex<UsageSampler>>,
+    /// Samples run off the UI thread (they walk `/proc` on Linux).
+    samples: Latest<(Vec<ProcessEntry>, UsageSnapshot)>,
     next_sample: Option<Instant>,
     /// Footer message after a quit, or the error macOS returned.
     pub(crate) flash: Option<String>,
@@ -68,14 +73,32 @@ pub(crate) struct ProcessUi {
 
 impl ProcessUi {
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        let samples = std::mem::take(&mut self.samples);
+        samples.cancel();
+        *self = Self {
+            samples,
+            ..Self::default()
+        };
     }
 
-    /// Re-reads the running apps and their usage.
-    fn refresh(&mut self) {
-        self.entries = processes::list();
-        self.usage = self.sampler.sample(self.entries.iter().map(|e| e.pid));
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        self.samples.set_waker(waker);
     }
+
+    /// Re-reads the running apps and their usage, here and now.
+    fn refresh(&mut self) {
+        (self.entries, self.usage) = sample(&self.sampler);
+    }
+}
+
+/// The running apps and a usage sample for them.
+fn sample(sampler: &Mutex<UsageSampler>) -> (Vec<ProcessEntry>, UsageSnapshot) {
+    let entries = processes::list();
+    let usage = sampler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sample(entries.iter().map(|e| e.pid));
+    (entries, usage)
 }
 
 fn matches(entry: &ProcessEntry, query: &str) -> bool {
@@ -154,10 +177,24 @@ impl Launcher {
         }
     }
 
-    /// Re-reads apps and usage, keeping the same app picked when it is still there.
+    /// Re-reads apps and usage, keeping the same app picked when it is still there. Runs in
+    /// the background (results land through [`Self::poll_process_usage`]) except in tests and
+    /// headless scenes.
     pub(crate) fn reload_processes(&mut self) {
+        if self.use_latest && processes::LIST_OFF_MAIN_THREAD {
+            let sampler = Arc::clone(&self.procs.sampler);
+            self.procs.samples.request((), move |()| sample(&sampler));
+        } else {
+            let picked_pid = picked_entry(self).map(|e| e.pid);
+            self.procs.refresh();
+            self.repick(picked_pid);
+        }
+    }
+
+    fn apply_process_sample(&mut self, (entries, usage): (Vec<ProcessEntry>, UsageSnapshot)) {
         let picked_pid = picked_entry(self).map(|e| e.pid);
-        self.procs.refresh();
+        self.procs.entries = entries;
+        self.procs.usage = usage;
         self.repick(picked_pid);
     }
 
@@ -172,21 +209,30 @@ impl Launcher {
     /// Poll hook: refreshes usage every [`SAMPLE_INTERVAL`] while the screen is showing.
     /// Nothing is sampled while the launcher is hidden or on another screen.
     pub(crate) fn poll_process_usage(&mut self, tx: &mut Tx) -> bool {
-        if self.mode != LauncherMode::Processes || !self.me.is_visible() {
+        if self.mode != LauncherMode::Processes {
             return false;
         }
+        let landed = self
+            .procs
+            .samples
+            .take()
+            .map(|sample| self.apply_process_sample(sample));
+        if !self.me.is_visible() {
+            return landed.is_some();
+        }
         let Some(due) = self.procs.next_sample else {
-            return false;
+            return landed.is_some();
         };
         let now = Instant::now();
         if now < due {
             tx.wake_after(due - now);
-            return false;
+            return landed.is_some();
         }
         self.reload_processes();
         self.procs.next_sample = Some(now + SAMPLE_INTERVAL);
         tx.wake_after(SAMPLE_INTERVAL);
-        true
+        // A background sample redraws when it lands.
+        landed.is_some() || !(self.use_latest && processes::LIST_OFF_MAIN_THREAD)
     }
 
     /// Resumes sampling when the launcher is shown again on this screen.
@@ -210,7 +256,7 @@ impl Launcher {
         let Some(entry) = picked_entry(self).cloned() else {
             return;
         };
-        match processes::terminate(entry.pid, force) {
+        match processes::terminate_entry(&entry, force) {
             Ok(()) => {
                 self.procs.entries.retain(|e| e.pid != entry.pid);
                 let verb = if force { "Force quit" } else { "Asked to quit" };
@@ -248,7 +294,12 @@ pub(crate) fn process_panel_actions(s: &Launcher) -> (String, Vec<PanelActionIte
             actions.push(PanelActionItem {
                 id: PanelActionId::RootRevealInFinder(path),
                 group: 1,
-                label: "Show in Finder".to_owned(),
+                label: if cfg!(target_os = "macos") {
+                    "Show in Finder"
+                } else {
+                    "Show in Files"
+                }
+                .to_owned(),
                 keycaps: &[],
                 destructive: false,
             });

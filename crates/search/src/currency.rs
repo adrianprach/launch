@@ -157,13 +157,7 @@ pub fn load_cached(data_dir: &Path) -> Option<RateTable> {
 
 /// Saves a downloaded rates file (written to a temporary file, then renamed into place).
 pub fn save_cache(data_dir: &Path, xml: &str) -> io::Result<()> {
-    let path = cache_path(data_dir);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("xml.tmp");
-    std::fs::write(&tmp, xml)?;
-    std::fs::rename(&tmp, &path)
+    launch_core::write_atomic(&cache_path(data_dir), xml.as_bytes())
 }
 
 /// Downloads ECB's daily rates file: one HTTPS GET of [`ECB_DAILY_URL`] with a short

@@ -33,5 +33,14 @@ objc2-foundation = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-core-graphics = { workspace = true }
 
+# Linux: Rune's D-Bus support (GlobalShortcuts portal hotkey, StatusNotifier tray, settings
+# portal; local session-bus IPC only, no network), SVG, for the scalable app icons most
+# icon themes ship, and the FileChooser portal (Settings → Advanced → Data folder).
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus", "svg", "native-file-dialog"] }
+
+[dev-dependencies]
+launch-core = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

@@ -724,31 +724,16 @@ impl EmojiStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        use std::io::Write as _;
-
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let file = EmojiStoreFile {
             pinned: self.pinned.clone(),
             usage: self.usage.clone(),
             skin_tone: self.skin_tone,
             primary_action: self.primary_action,
         };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        launch_core::write_json_atomic(path, &file)
     }
 
     pub fn pinned(&self) -> &[String] {

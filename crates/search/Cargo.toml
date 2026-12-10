@@ -7,12 +7,16 @@ license.workspace = true
 [dependencies]
 launch-core = { workspace = true }
 emojis = { workspace = true }
+flate2 = { workspace = true }
 fend-core = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
+
+[dev-dependencies]
+launch-core = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

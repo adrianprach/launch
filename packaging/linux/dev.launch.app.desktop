@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Launch
+Comment=Keyboard launcher: apps, calculator, clipboard history, snippets
+Exec=launch
+Icon=dev.launch.app
+Terminal=false
+Categories=Utility;
+Keywords=launcher;search;calculator;clipboard;
+StartupNotify=false
+StartupWMClass=dev.launch.app
+# Required: xdg-desktop-portal grants GlobalShortcuts only to app ids with an installed entry.
+X-GNOME-UsesNotifications=false
