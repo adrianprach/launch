@@ -835,14 +835,14 @@ pub(crate) fn parse_caffeinate_expr(
         "indefinitely" | "forever" | "indefinite" | "on" => {
             return Some(CaffeinateQueryMatch {
                 title: "Caffeinate Indefinitely".to_owned(),
-                subtitle: "Keep Mac awake until stopped".to_owned(),
+                subtitle: format!("Keep {} awake until stopped", launch_core::DEVICE),
                 action: Action::CaffeinateFor(None),
             });
         }
         "off" | "stop" => {
             return Some(CaffeinateQueryMatch {
                 title: "Decaffeinate".to_owned(),
-                subtitle: "Stop keeping this Mac awake".to_owned(),
+                subtitle: format!("Stop keeping this {} awake", launch_core::DEVICE),
                 action: Action::Decaffeinate,
             });
         }
@@ -888,8 +888,12 @@ fn build_duration_match(
         .as_second()
         .saturating_add(i64::from(mins) * 60);
     let subtitle = match target_time_from_secs(target_secs, now) {
-        Some(target) => format!("Keep Mac awake until {}", format_clock_time(&target, fmt)),
-        None => "Keep Mac awake".to_owned(),
+        Some(target) => format!(
+            "Keep {} awake until {}",
+            launch_core::DEVICE,
+            format_clock_time(&target, fmt)
+        ),
+        None => format!("Keep {} awake", launch_core::DEVICE),
     };
     Some(CaffeinateQueryMatch {
         title: format!("Caffeinate for {}", format_duration_minutes(mins)),
@@ -912,7 +916,11 @@ fn build_until_match(
         .max(1);
     Some(CaffeinateQueryMatch {
         title: format!("Caffeinate until {}", format_clock_time(&target, fmt)),
-        subtitle: format!("Keep Mac awake · {}", format_duration_minutes(delta_mins)),
+        subtitle: format!(
+            "Keep {} awake · {}",
+            launch_core::DEVICE,
+            format_duration_minutes(delta_mins)
+        ),
         action: Action::CaffeinateUntil(target_secs),
     })
 }
@@ -936,19 +944,28 @@ mod tests {
 
         let m45 = parse_caffeinate_query("caffeinate 45m", &now, TimeFormat::H24).unwrap();
         assert_eq!(m45.title, "Caffeinate for 45 minutes");
-        assert_eq!(m45.subtitle, "Keep Mac awake until 15:15");
+        assert_eq!(
+            m45.subtitle,
+            format!("Keep {} awake until 15:15", launch_core::DEVICE)
+        );
         assert_eq!(m45.action, Action::CaffeinateFor(Some(45)));
 
         let for_90 =
             parse_caffeinate_query("caffeinate for 1h 30m", &now, TimeFormat::H12).unwrap();
         assert_eq!(for_90.title, "Caffeinate for 1h 30m");
-        assert_eq!(for_90.subtitle, "Keep Mac awake until 4:00 PM");
+        assert_eq!(
+            for_90.subtitle,
+            format!("Keep {} awake until 4:00 PM", launch_core::DEVICE)
+        );
         assert_eq!(for_90.action, Action::CaffeinateFor(Some(90)));
 
         let until_5pm =
             parse_caffeinate_query("caffeinate until 5pm", &now, TimeFormat::H12).unwrap();
         assert_eq!(until_5pm.title, "Caffeinate until 5:00 PM");
-        assert_eq!(until_5pm.subtitle, "Keep Mac awake · 2h 30m");
+        assert_eq!(
+            until_5pm.subtitle,
+            format!("Keep {} awake · 2h 30m", launch_core::DEVICE)
+        );
         let expected_5pm = date(2026, 11, 27)
             .at(17, 0, 0, 0)
             .in_tz("Australia/Adelaide")
@@ -959,13 +976,19 @@ mod tests {
 
         let indef = parse_caffeinate_query("caff indefinitely", &now, TimeFormat::H24).unwrap();
         assert_eq!(indef.title, "Caffeinate Indefinitely");
-        assert_eq!(indef.subtitle, "Keep Mac awake until stopped");
+        assert_eq!(
+            indef.subtitle,
+            format!("Keep {} awake until stopped", launch_core::DEVICE)
+        );
         assert_eq!(indef.action, Action::CaffeinateFor(None));
 
         let keep_2330 =
             parse_caffeinate_query("keep awake until 23:30", &now, TimeFormat::H24).unwrap();
         assert_eq!(keep_2330.title, "Caffeinate until 23:30");
-        assert_eq!(keep_2330.subtitle, "Keep Mac awake · 9 hours");
+        assert_eq!(
+            keep_2330.subtitle,
+            format!("Keep {} awake · 9 hours", launch_core::DEVICE)
+        );
         let expected_2330 = date(2026, 11, 27)
             .at(23, 30, 0, 0)
             .in_tz("Australia/Adelaide")
@@ -976,7 +999,10 @@ mod tests {
 
         let stop = parse_caffeinate_query("caffeinate stop", &now, TimeFormat::H24).unwrap();
         assert_eq!(stop.title, "Decaffeinate");
-        assert_eq!(stop.subtitle, "Stop keeping this Mac awake");
+        assert_eq!(
+            stop.subtitle,
+            format!("Stop keeping this {} awake", launch_core::DEVICE)
+        );
         assert_eq!(stop.action, Action::Decaffeinate);
 
         let tomorrow_9am =

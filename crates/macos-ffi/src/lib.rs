@@ -45,7 +45,9 @@ mod linux_audio;
 #[cfg(target_os = "linux")]
 mod linux_logind;
 #[cfg(target_os = "linux")]
-pub use linux_logind::{PowerAction, SleepInhibitor, inhibit_sleep, power};
+pub use linux_logind::{
+    PowerAction, PowerPermission, SleepInhibitor, inhibit_sleep, power, power_permission,
+};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

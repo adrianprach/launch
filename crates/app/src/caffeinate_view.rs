@@ -90,12 +90,12 @@ fn caffeinate_options(s: &Launcher) -> Vec<CaffeinateOption> {
     let mut presets = Vec::with_capacity(CaffeinateDuration::ALL.len());
     for dur in CaffeinateDuration::ALL {
         let subtitle = match dur.minutes() {
-            None => "Keep Mac awake until stopped".to_owned(),
+            None => format!("Keep {} awake until stopped", launch_core::DEVICE),
             Some(mins) => {
                 let target_secs = now_secs.saturating_add(i64::from(mins) * 60);
                 match target_time_from_secs(target_secs, &now) {
                     Some(target) => format!("Until {}", format_clock_time(&target, fmt)),
-                    None => "Keep Mac awake".to_owned(),
+                    None => format!("Keep {} awake", launch_core::DEVICE),
                 }
             }
         };

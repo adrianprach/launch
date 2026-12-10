@@ -6,6 +6,14 @@ pub mod release;
 pub mod test_support;
 pub mod theme_file;
 
+/// What user-facing text calls the machine: "Mac" on macOS, "computer" elsewhere
+/// ("Keep Mac awake", "Nothing leaves this computer").
+pub const DEVICE: &str = if cfg!(target_os = "macos") {
+    "Mac"
+} else {
+    "computer"
+};
+
 pub use ai::{AiProviderPreset, AiSettings, DEFAULT_AI_RETENTION_DAYS, DEFAULT_AI_SYSTEM_PROMPT};
 pub use notch::{
     DEFAULT_NIGHT_LIGHT_KELVIN, DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment,

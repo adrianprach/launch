@@ -31,6 +31,13 @@ use crate::theme::{
     list_available_themes,
 };
 
+/// Whose Dark and Light mode "Match system appearance" follows.
+const APPEARANCE_SOURCE: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "the desktop's"
+};
+
 pub(super) const RETENTION_OPTIONS: &[(u32, &str)] = &[
     (1, "1 day"),
     (7, "7 days"),
@@ -168,7 +175,11 @@ impl SettingsSection {
             }
             SettingsSection::Notch => "Live status around the camera, toasts and the quick panel.",
             SettingsSection::Caffeinate => {
-                "Keep your Mac awake without a background helper. State resets when Launch quits."
+                if cfg!(target_os = "macos") {
+                    "Keep your Mac awake without a background helper. State resets when Launch quits."
+                } else {
+                    "Keep your computer awake without a background helper. State resets when Launch quits."
+                }
             }
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
@@ -2406,9 +2417,9 @@ fn render_themes_section(
             setting_row(
                 "Match system appearance",
                 Some(if match_on {
-                    "Follows macOS Dark and Light mode".to_owned()
+                    format!("Follows {APPEARANCE_SOURCE} Dark and Light mode")
                 } else {
-                    "Switch themes with macOS Dark and Light mode".to_owned()
+                    format!("Switch themes with {APPEARANCE_SOURCE} Dark and Light mode")
                 }),
                 match_controls,
                 true,
@@ -4191,9 +4202,13 @@ fn render_about_section(p: &Palette) -> Vec<El> {
                         ),
                 )
                 .child(
-                    text("A local-first launcher for macOS, written in Rust")
-                        .font(TextStyle::new(12.5, 400.0))
-                        .color(p.text_muted),
+                    text(if cfg!(target_os = "macos") {
+                        "A local-first launcher for macOS, written in Rust"
+                    } else {
+                        "A local-first launcher for Linux, written in Rust"
+                    })
+                    .font(TextStyle::new(12.5, 400.0))
+                    .color(p.text_muted),
                 ),
         )
         .child(secondary_button(
@@ -4206,7 +4221,14 @@ fn render_about_section(p: &Palette) -> Vec<El> {
         ));
 
     let privacy_rows = [
-        ("No network requests", "Nothing leaves this Mac"),
+        (
+            "No network requests",
+            if cfg!(target_os = "macos") {
+                "Nothing leaves this Mac"
+            } else {
+                "Nothing leaves this computer"
+            },
+        ),
         ("No telemetry", "No analytics or crash reporting"),
         ("No cloud sync", "History, snippets and notes stay local"),
         ("One native process", "No helper apps or child processes"),

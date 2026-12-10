@@ -180,21 +180,33 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "builtin:toggle-caffeinate",
         title: "Toggle Caffeinate",
-        subtitle: "Keep this Mac awake or let it sleep",
+        subtitle: if cfg!(target_os = "macos") {
+            "Keep this Mac awake or let it sleep"
+        } else {
+            "Keep this computer awake or let it sleep"
+        },
         glyph: icons::Glyph::Cup,
         tile_idx: CAFFEINATE_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:caffeinate-for",
         title: "Caffeinate for…",
-        subtitle: "Keep Mac awake for a chosen duration",
+        subtitle: if cfg!(target_os = "macos") {
+            "Keep Mac awake for a chosen duration"
+        } else {
+            "Keep this computer awake for a chosen duration"
+        },
         glyph: icons::Glyph::Cup,
         tile_idx: CAFFEINATE_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:decaffeinate",
         title: "Decaffeinate",
-        subtitle: "Allow this Mac to sleep again",
+        subtitle: if cfg!(target_os = "macos") {
+            "Allow this Mac to sleep again"
+        } else {
+            "Allow this computer to sleep again"
+        },
         glyph: icons::Glyph::Cup,
         tile_idx: CAFFEINATE_TILE,
     },
@@ -1994,7 +2006,16 @@ impl Launcher {
     /// stray key press never ends the session.
     fn run_system_command_from_shortcut(&mut self, cmd: SystemCommand, tx: &mut Tx) {
         if !(cfg!(target_os = "linux") && cmd.confirms_on_linux()) {
-            let _ = system_cmd::run(cmd, false);
+            if let Err(err) = system_cmd::run(cmd, false) {
+                // Say why in the launcher rather than failing silently.
+                self.last_hidden_at = None;
+                self.recheck_theme_on_show();
+                self.reset_to_root(Some(tx));
+                self.root_flash = Some(err);
+                self.sync_window_size(tx);
+                self.place_launcher();
+                self.me.open();
+            }
             return;
         }
         self.last_hidden_at = None;
@@ -2514,7 +2535,7 @@ impl Launcher {
                 self.me.open();
             }
             "system:lock-screen" => {
-                let _ = system_cmd::run(SystemCommand::LockScreen, false);
+                self.run_system_command_from_shortcut(SystemCommand::LockScreen, tx);
             }
             "system:log-out" => {
                 self.run_system_command_from_shortcut(SystemCommand::LogOut, tx);
@@ -2526,19 +2547,19 @@ impl Launcher {
                 self.run_system_command_from_shortcut(SystemCommand::ShutDown, tx);
             }
             "system:sleep" => {
-                let _ = system_cmd::run(SystemCommand::Sleep, false);
+                self.run_system_command_from_shortcut(SystemCommand::Sleep, tx);
             }
             "system:screen-saver" => {
-                let _ = system_cmd::run(SystemCommand::ScreenSaver, false);
+                self.run_system_command_from_shortcut(SystemCommand::ScreenSaver, tx);
             }
             "system:empty-trash" => {
-                let _ = system_cmd::run(SystemCommand::EmptyTrash, false);
+                self.run_system_command_from_shortcut(SystemCommand::EmptyTrash, tx);
             }
             "system:quit-all-apps" => {
                 self.run_system_command_from_shortcut(SystemCommand::QuitAllApps, tx);
             }
             "system:hide-all-apps" => {
-                let _ = system_cmd::run(SystemCommand::HideAllApps, false);
+                self.run_system_command_from_shortcut(SystemCommand::HideAllApps, tx);
             }
             #[cfg(target_os = "linux")]
             id if id.starts_with("hypr:") => {
@@ -4500,8 +4521,13 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
                 return;
             }
             s.pending_system_confirm = None;
+            // Run first: when it can't (logind refuses, no polkit agent …) the launcher stays
+            // open and says why instead of closing on nothing.
+            if let Err(err) = system_cmd::run(cmd, immediate) {
+                s.root_flash = Some(err);
+                return;
+            }
             reset_and_close_launching(s, tx);
-            let _ = system_cmd::run(cmd, immediate);
         }
         Some(Action::Hypr(cmd)) => {
             let cmd = *cmd;
@@ -5284,7 +5310,12 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                         actions.push(PanelActionItem {
                             id: PanelActionId::RootRevealInFinder(path.clone()),
                             group: 0,
-                            label: "Reveal in Finder".to_owned(),
+                            label: if cfg!(target_os = "macos") {
+                                "Reveal in Finder"
+                            } else {
+                                "Show in Files"
+                            }
+                            .to_owned(),
                             keycaps: &["⌘", "↵"],
                             destructive: false,
                         });
@@ -5543,7 +5574,12 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                     actions.push(PanelActionItem {
                         id: PanelActionId::ClipRevealInFinder(first_path),
                         group: 1,
-                        label: "Reveal in Finder".to_owned(),
+                        label: if cfg!(target_os = "macos") {
+                            "Reveal in Finder"
+                        } else {
+                            "Show in Files"
+                        }
+                        .to_owned(),
                         keycaps: &[],
                         destructive: false,
                     });
@@ -7657,6 +7693,11 @@ fn main() {
                     s.action_panel.query.clear();
                     s.action_panel.query.focused = true;
                     s.action_panel.picked = 0;
+                }),
+                ("system", |s| {
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::tokyo_night();
+                    set_scene_query(s, "system", false);
                 }),
                 ("theme-search", |s| {
                     s.mode = LauncherMode::Root;

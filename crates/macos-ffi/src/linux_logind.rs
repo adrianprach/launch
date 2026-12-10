@@ -76,6 +76,46 @@ pub fn power(action: PowerAction) -> Result<(), String> {
     reply.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// What logind answers for a power action right now (`CanPowerOff`, `CanReboot`,
+/// `CanSuspend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerPermission {
+    Yes,
+    /// Allowed after polkit asks for a password (for example while another session is open).
+    Challenge,
+    /// Not allowed, or not supported by this machine.
+    No,
+}
+
+/// Asks logind whether [`power`] would be allowed. `None` without logind. Quick: it never
+/// waits for polkit.
+pub fn power_permission(action: PowerAction) -> Option<PowerPermission> {
+    let method = match action {
+        PowerAction::Suspend => "CanSuspend",
+        PowerAction::Reboot => "CanReboot",
+        PowerAction::PowerOff => "CanPowerOff",
+        PowerAction::Lock => return Some(PowerPermission::Yes),
+    };
+    let conn = zbus::blocking::Connection::system().ok()?;
+    let manager = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .ok()?;
+    let answer: String = manager.call(method, &()).ok()?;
+    Some(permission_from(&answer))
+}
+
+fn permission_from(answer: &str) -> PowerPermission {
+    match answer {
+        "yes" => PowerPermission::Yes,
+        "challenge" => PowerPermission::Challenge,
+        _ => PowerPermission::No,
+    }
+}
+
 /// One backlight device: its sysfs name and the raw scale.
 #[derive(Clone, Debug, PartialEq)]
 struct Device {
@@ -153,6 +193,14 @@ pub(crate) fn set_brightness(level: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn power_permission_answers() {
+        assert_eq!(permission_from("yes"), PowerPermission::Yes);
+        assert_eq!(permission_from("challenge"), PowerPermission::Challenge);
+        assert_eq!(permission_from("no"), PowerPermission::No);
+        assert_eq!(permission_from("na"), PowerPermission::No);
+    }
+
     use super::*;
 
     /// Talks to the real logind: `cargo test -p launch-macos-ffi -- --ignored live_inhibit`.

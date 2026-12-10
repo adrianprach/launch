@@ -183,7 +183,7 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use launch_core::SystemCommand;
-    use launch_macos_ffi::{PowerAction, power};
+    use launch_macos_ffi::{PowerAction, PowerPermission, power, power_permission};
 
     /// Runs `f` on a short-lived thread (logind may wait for a polkit answer), logging errors.
     fn in_background(
@@ -202,9 +202,9 @@ mod platform {
 
     pub(super) fn run(command: SystemCommand, _immediate: bool) -> Result<(), String> {
         match command {
-            SystemCommand::Sleep => in_background(|| power(PowerAction::Suspend)),
-            SystemCommand::Restart => in_background(|| power(PowerAction::Reboot)),
-            SystemCommand::ShutDown => in_background(|| power(PowerAction::PowerOff)),
+            SystemCommand::Sleep => power_command(PowerAction::Suspend, "sleep"),
+            SystemCommand::Restart => power_command(PowerAction::Reboot, "restart"),
+            SystemCommand::ShutDown => power_command(PowerAction::PowerOff, "shut down"),
             SystemCommand::LockScreen => in_background(lock),
             SystemCommand::LogOut => in_background(log_out),
             SystemCommand::EmptyTrash => in_background(empty_trash),
@@ -213,6 +213,39 @@ mod platform {
                 Err("Not available on Linux.".to_owned())
             }
         }
+    }
+
+    /// Asks logind first (quick, no polkit wait) so a refusal shows in the launcher instead of
+    /// nothing happening: "challenge" means polkit wants a password, which only works with a
+    /// polkit agent running to ask for it.
+    fn power_command(action: PowerAction, what: &'static str) -> Result<(), String> {
+        match power_permission(action) {
+            None => return Err(format!("Can't {what}: systemd-logind isn't reachable.")),
+            Some(PowerPermission::No) => {
+                return Err(format!(
+                    "This computer doesn't let you {what} it from here."
+                ));
+            }
+            Some(PowerPermission::Challenge) if !polkit_agent_running() => {
+                return Err(format!(
+                    "To {what}, logind wants your password (another session may be open), \
+                     but no polkit agent is running. Start one, e.g. hyprpolkitagent."
+                ));
+            }
+            Some(_) => {}
+        }
+        in_background(move || power(action))
+    }
+
+    /// Whether one of the user's processes is a polkit authentication agent
+    /// (hyprpolkitagent, polkit-gnome/kde/mate agents, lxpolkit, soteria …).
+    fn polkit_agent_running() -> bool {
+        launch_macos_ffi::own_process_ids().into_iter().any(|pid| {
+            launch_macos_ffi::process_name(pid).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                (name.contains("polkit") && name != "polkitd") || name == "soteria"
+            })
+        })
     }
 
     /// With an idle daemon running (hypridle, swayidle), logind's Lock reaches its locker;
