@@ -5,6 +5,8 @@
 //! to apps and bundled agents in the user's session (what Activity Monitor calls "Applications"
 //! plus menu-bar and background helpers); bare Unix daemons are out of reach by design.
 //!
+//! On Linux the list comes from Hyprland's windows and `/proc` (see `platform` below).
+//!
 //! Unit tests and headless runs get a fixed sample list and record termination requests for
 //! [`take_requests`] instead of touching the host OS.
 
@@ -79,6 +81,15 @@ pub(crate) fn terminate(pid: i32, force: bool) -> Result<(), String> {
     platform::terminate(pid, force)
 }
 
+/// Quits (or force quits) a listed app, after checking its PID still belongs to that app: a
+/// PID freed since the list was read may have been reused by another process.
+pub(crate) fn terminate_entry(entry: &ProcessEntry, force: bool) -> Result<(), String> {
+    if !simulated() && !platform::still_running(entry) {
+        return Err(format!("{} already quit", entry.name));
+    }
+    terminate(entry.pid, force)
+}
+
 /// Takes and clears the termination requests recorded during tests or headless runs.
 #[allow(dead_code)]
 pub(crate) fn take_requests() -> Vec<TerminateRequest> {
@@ -103,6 +114,11 @@ pub(crate) struct UsageSnapshot {
     pub memory: Option<launch_macos_ffi::MemoryUsage>,
     pub apps: HashMap<i32, AppUsage>,
 }
+
+/// Whether [`list`] (and so the Open Ports scan) may run off the main thread: Linux reads
+/// `/proc` and Hyprland's socket; macOS's `NSRunningApplication` list is kept by the main
+/// run loop, so it stays there.
+pub(crate) const LIST_OFF_MAIN_THREAD: bool = cfg!(target_os = "linux");
 
 /// Remembers the previous counters so each sample can turn cumulative CPU time into a rate.
 #[derive(Default)]
@@ -327,6 +343,11 @@ mod platform {
         })
     }
 
+    /// AppKit quits by `NSRunningApplication`, which already refers to one process.
+    pub(super) fn still_running(_entry: &ProcessEntry) -> bool {
+        true
+    }
+
     pub(super) fn terminate(pid: i32, force: bool) -> Result<(), String> {
         autoreleasepool(|_| {
             let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
@@ -354,12 +375,143 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Linux: windows from Hyprland are the foreground apps; the user's other processes whose
+/// executable is an installed app's `Exec` program are background apps. Names and icons come
+/// from `.desktop` entries. Quitting closes the app's windows through Hyprland (the app may ask
+/// to save); without windows, or when forced, the process gets `SIGTERM`/`SIGKILL`.
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
+
+    use launch_macos_ffi::SignalError;
+    use launch_search::desktop_entries::{
+        InstalledApp, app_for_executable, app_for_window_class, locale_fallbacks,
+    };
+
+    use super::ProcessEntry;
+
+    /// Installed apps, re-read when an applications folder changes (a `.desktop` file added,
+    /// removed or replaced) or after 5 minutes, and shared rather than copied per refresh.
+    pub(super) fn installed() -> Arc<Vec<InstalledApp>> {
+        type Cache = (Vec<Option<SystemTime>>, Instant, Arc<Vec<InstalledApp>>);
+        static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+        let dirs = launch_core::xdg_application_dirs();
+        let stamps: Vec<Option<SystemTime>> = dirs
+            .iter()
+            .map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok())
+            .collect();
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, at, apps)) = cache.as_ref()
+            && *seen == stamps
+            && at.elapsed() < Duration::from_secs(300)
+        {
+            return Arc::clone(apps);
+        }
+        let apps = Arc::new(launch_search::desktop_entries::installed_apps(
+            &dirs,
+            &locale_fallbacks(),
+        ));
+        *cache = Some((stamps, Instant::now(), Arc::clone(&apps)));
+        apps
+    }
+
+    pub(super) fn list() -> Vec<ProcessEntry> {
+        let me = std::process::id() as i32;
+        let apps = installed();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for client in crate::hyprland::clients() {
+            if client.pid == me || !seen.insert(client.pid) {
+                continue;
+            }
+            let app = app_for_window_class(&apps, &client.class);
+            let name = app.map(|a| a.name.clone()).unwrap_or_else(|| {
+                if client.class.is_empty() {
+                    client.title.clone()
+                } else {
+                    client.class.clone()
+                }
+            });
+            out.push(ProcessEntry {
+                pid: client.pid,
+                name,
+                bundle_id: (!client.class.is_empty()).then(|| client.class.clone()),
+                bundle_path: app.map(|a| a.path.clone()),
+                background: false,
+            });
+        }
+
+        for pid in launch_macos_ffi::own_process_ids() {
+            if pid == me || seen.contains(&pid) {
+                continue;
+            }
+            let Some(exe) = launch_macos_ffi::process_name(pid) else {
+                continue;
+            };
+            let Some(app) = app_for_executable(&apps, &exe) else {
+                continue;
+            };
+            seen.insert(pid);
+            out.push(ProcessEntry {
+                pid,
+                name: app.name.clone(),
+                bundle_id: None,
+                bundle_path: Some(app.path.clone()),
+                background: true,
+            });
+        }
+        out
+    }
+
+    /// Whether `entry.pid` is still that app: a window app still has a window with the same
+    /// class, a background one still runs an executable of the same `.desktop` app.
+    pub(super) fn still_running(entry: &ProcessEntry) -> bool {
+        if !entry.background {
+            return crate::hyprland::clients().iter().any(|c| {
+                c.pid == entry.pid
+                    && (!c.class.is_empty()).then_some(c.class.as_str())
+                        == entry.bundle_id.as_deref()
+            });
+        }
+        let apps = installed();
+        launch_macos_ffi::process_name(entry.pid)
+            .and_then(|exe| app_for_executable(&apps, &exe).map(|a| a.path.clone()))
+            .is_some_and(|path| entry.bundle_path.as_ref() == Some(&path))
+    }
+
+    pub(super) fn terminate(pid: i32, force: bool) -> Result<(), String> {
+        if !force && crate::hyprland::close_windows_of(pid).unwrap_or(false) {
+            return Ok(());
+        }
+        launch_macos_ffi::signal_process(pid, force).or_else(|err| match err {
+            // Already gone: that is what the user wanted.
+            SignalError::NoSuchProcess => Ok(()),
+            SignalError::NotPermitted => Err(format!("Not allowed to stop PID {pid}.")),
+            SignalError::Refused => Err(format!("Launch won't stop PID {pid}.")),
+        })
+    }
+}
+
+/// Linux: the installed `.desktop` app matching a Hyprland window class `(name, path)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_app_for_class(class: &str) -> Option<(String, PathBuf)> {
+    let apps = platform::installed();
+    let app = launch_search::desktop_entries::app_for_window_class(&apps, class)?;
+    Some((app.name.clone(), app.path.clone()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::ProcessEntry;
 
     pub(super) fn list() -> Vec<ProcessEntry> {
         Vec::new()
+    }
+
+    pub(super) fn still_running(_entry: &ProcessEntry) -> bool {
+        true
     }
 
     pub(super) fn terminate(_pid: i32, _force: bool) -> Result<(), String> {

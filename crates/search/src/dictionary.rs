@@ -119,7 +119,12 @@ fn not_found_card(term: &str) -> AnswerCard {
         badge: "DICT",
         input_echo: term.to_owned(),
         primary: format!("No entry for “{term}”"),
-        secondary: "Enter searches Dictionary.app".to_owned(),
+        secondary: if cfg!(target_os = "macos") {
+            "Enter searches Dictionary.app"
+        } else {
+            "Not in your StarDict dictionaries"
+        }
+        .to_owned(),
         copy_value: term.to_owned(),
         alt_copy_value: None,
         zones: Vec::new(),

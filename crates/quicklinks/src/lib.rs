@@ -286,9 +286,15 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// The quicklinks seeded on first run.
-pub fn default_quicklinks(now_secs: i64) -> Vec<Quicklink> {
-    let make = |id: &str, name: &str, url: &str, icon: QuicklinkIcon, alias: &str| Quicklink {
+fn quicklink(
+    now_secs: i64,
+    id: &str,
+    name: &str,
+    url: &str,
+    icon: QuicklinkIcon,
+    alias: &str,
+) -> Quicklink {
+    Quicklink {
         id: id.to_owned(),
         name: name.to_owned(),
         url_template: url.to_owned(),
@@ -298,23 +304,30 @@ pub fn default_quicklinks(now_secs: i64) -> Vec<Quicklink> {
         alias: alias.to_owned(),
         created_at_secs: now_secs,
         updated_at_secs: now_secs,
-    };
+    }
+}
+
+/// The developer links every install starts with (and headless scenes show).
+fn developer_quicklinks(now_secs: i64) -> Vec<Quicklink> {
     vec![
-        make(
+        quicklink(
+            now_secs,
             "ql-default-github",
             "Search GitHub",
             "https://github.com/search?q={argument name=\"query\"}",
             QuicklinkIcon::Code,
             "gh",
         ),
-        make(
+        quicklink(
+            now_secs,
             "ql-default-crates",
             "Search crates.io",
             "https://crates.io/search?q={argument name=\"crate\"}",
             QuicklinkIcon::Search,
             "crate",
         ),
-        make(
+        quicklink(
+            now_secs,
             "ql-default-localhost",
             "Open Localhost",
             "http://localhost:{argument name=\"port\" default=\"3000\"}",
@@ -324,10 +337,71 @@ pub fn default_quicklinks(now_secs: i64) -> Vec<Quicklink> {
     ]
 }
 
+/// The quicklinks seeded on first run: the developer links, everyday searches, and on Linux
+/// the Arch Wiki and AUR.
+pub fn default_quicklinks(now_secs: i64) -> Vec<Quicklink> {
+    let mut links = developer_quicklinks(now_secs);
+    links.extend([
+        quicklink(
+            now_secs,
+            "ql-default-wikipedia",
+            "Search Wikipedia",
+            "https://en.wikipedia.org/w/index.php?search={argument name=\"query\"}",
+            QuicklinkIcon::Globe,
+            "wiki",
+        ),
+        quicklink(
+            now_secs,
+            "ql-default-youtube",
+            "Search YouTube",
+            "https://www.youtube.com/results?search_query={argument name=\"query\"}",
+            QuicklinkIcon::Search,
+            "yt",
+        ),
+        quicklink(
+            now_secs,
+            "ql-default-maps",
+            "Search Maps",
+            "https://www.google.com/maps/search/{argument name=\"place\"}",
+            QuicklinkIcon::Globe,
+            "maps",
+        ),
+        quicklink(
+            now_secs,
+            "ql-default-translate",
+            "Translate",
+            "https://translate.google.com/?sl=auto&tl=en&op=translate&text={argument name=\"text\"}",
+            QuicklinkIcon::Globe,
+            "tr",
+        ),
+    ]);
+    if cfg!(target_os = "linux") {
+        links.extend([
+            quicklink(
+                now_secs,
+                "ql-default-archwiki",
+                "Search Arch Wiki",
+                "https://wiki.archlinux.org/index.php?search={argument name=\"query\"}",
+                QuicklinkIcon::Document,
+                "aw",
+            ),
+            quicklink(
+                now_secs,
+                "ql-default-aur",
+                "Search AUR",
+                "https://aur.archlinux.org/packages?K={argument name=\"package\"}",
+                QuicklinkIcon::Code,
+                "aur",
+            ),
+        ]);
+    }
+    links
+}
+
 /// Defaults plus a few extra rows for headless scenes.
 pub fn sample_quicklinks() -> Vec<Quicklink> {
     let now = 1_795_820_400;
-    let mut items = default_quicklinks(now);
+    let mut items = developer_quicklinks(now);
     items.push(Quicklink {
         id: "ql-sample-docs".to_owned(),
         name: "Rust std docs".to_owned(),
@@ -356,6 +430,22 @@ pub fn sample_quicklinks() -> Vec<Quicklink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_quicklinks_have_unique_ids_and_valid_aliases() {
+        let links = default_quicklinks(0);
+        let mut ids = std::collections::HashSet::new();
+        let mut aliases = std::collections::HashSet::new();
+        for q in &links {
+            assert!(ids.insert(q.id.clone()), "{}", q.id);
+            assert_eq!(validate_alias(&q.alias).as_deref(), Ok(q.alias.as_str()));
+            assert!(aliases.insert(q.alias.clone()), "{}", q.alias);
+        }
+        assert_eq!(
+            links.iter().any(|q| q.id == "ql-default-aur"),
+            cfg!(target_os = "linux")
+        );
+    }
 
     fn now() -> ZonedDateTime {
         jiff::civil::date(2026, 11, 27)

@@ -1,7 +1,6 @@
 //! `<data_dir>/ai_conversations.json`: saved Quick AI conversations with pinning and retention.
 
 use std::collections::HashSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -370,19 +369,11 @@ impl AiConversationStore {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(STORE_FILE);
-        let tmp = dir.join(format!("{STORE_FILE}.tmp"));
         let payload = Persisted {
             schema_version: SCHEMA_VERSION,
             conversations: self.conversations.clone(),
         };
-        let json = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(tmp, path)
+        launch_core::write_json_atomic(&dir.join(STORE_FILE), &payload)
     }
 }
 

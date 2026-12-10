@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+launch-core = { workspace = true }
 launch-snippets = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }

@@ -95,6 +95,7 @@ impl NotchColorVariant {
 }
 
 pub const DEFAULT_NOTCH_SHORTCUT: &str = "alt+shift+space";
+pub const DEFAULT_NIGHT_LIGHT_KELVIN: u32 = 4000;
 
 /// A section of the expanded panel. People pick which ones it keeps and in what order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -277,6 +278,10 @@ pub struct NotchSettings {
     /// Colour variant derived from the active theme.
     #[serde(default, deserialize_with = "known_or_default")]
     pub color_variant: NotchColorVariant,
+    /// Linux: opt-in fallback to hyprsunset gamma when there is no laptop backlight.
+    pub hyprsunset_brightness: bool,
+    /// Linux: target colour temperature (K) when night light is toggled on.
+    pub night_light_kelvin: u32,
 }
 
 impl Default for NotchSettings {
@@ -295,6 +300,8 @@ impl Default for NotchSettings {
             tiles: defaults(&NOTCH_TILES),
             without_notch: NotchWithoutNotch::FloatingPill,
             color_variant: NotchColorVariant::Black,
+            hyprsunset_brightness: false,
+            night_light_kelvin: DEFAULT_NIGHT_LIGHT_KELVIN,
         }
     }
 }
@@ -316,6 +323,7 @@ impl NotchSettings {
             .into_iter()
             .filter(|e| e.shown)
             .map(|e| e.item)
+            .filter(|w| self.shows(*w))
             .collect()
     }
 
@@ -329,6 +337,10 @@ impl NotchSettings {
     }
 
     pub fn shows(&self, widget: NotchWidget) -> bool {
+        // My Schedule reads the macOS calendar; there is none to show on Linux yet.
+        if cfg!(target_os = "linux") && widget == NotchWidget::Schedule {
+            return false;
+        }
         self.widget_list()
             .iter()
             .any(|e| e.item == widget && e.shown)
@@ -357,6 +369,14 @@ impl NotchSettings {
 mod tests {
     use super::*;
 
+    /// The panel's widgets as this platform shows them (Linux has no Schedule).
+    fn shown_here(widgets: Vec<NotchWidget>) -> Vec<NotchWidget> {
+        widgets
+            .into_iter()
+            .filter(|w| !cfg!(target_os = "linux") || *w != NotchWidget::Schedule)
+            .collect()
+    }
+
     #[test]
     fn missing_fields_fall_back_to_defaults() {
         let s: NotchSettings = serde_json::from_str(r#"{"open_on":"click"}"#).expect("parse");
@@ -366,13 +386,15 @@ mod tests {
         assert!(s.enabled && s.show_caffeinate && s.show_copies && !s.show_snippets);
         assert_eq!(
             s.panel_widgets(),
-            NOTCH_WIDGETS.to_vec(),
+            shown_here(NOTCH_WIDGETS.to_vec()),
             "every widget by default"
         );
         assert_eq!(s.panel_tiles(), NOTCH_TILES.to_vec());
         assert_eq!(s.shortcut, DEFAULT_NOTCH_SHORTCUT);
         assert_eq!(s.without_notch, NotchWithoutNotch::FloatingPill);
         assert_eq!(s.color_variant, NotchColorVariant::Black);
+        assert!(!s.hyprsunset_brightness);
+        assert_eq!(s.night_light_kelvin, DEFAULT_NIGHT_LIGHT_KELVIN);
     }
 
     #[test]
@@ -383,6 +405,8 @@ mod tests {
             alignment: NotchAlignment::End,
             without_notch: NotchWithoutNotch::EdgeBar,
             color_variant: NotchColorVariant::Tinted,
+            hyprsunset_brightness: true,
+            night_light_kelvin: 3500,
             ..Default::default()
         };
         let json = serde_json::to_string(&s).expect("json");
@@ -416,12 +440,12 @@ mod tests {
         assert!(s.move_widget(NotchWidget::LastCopied, -1));
         assert_eq!(
             s.panel_widgets(),
-            vec![
+            shown_here(vec![
                 NotchWidget::Caffeinate,
                 NotchWidget::Schedule,
                 NotchWidget::LastCopied,
                 NotchWidget::QuickLaunch
-            ]
+            ])
         );
         // Hidden widgets keep their place in the order.
         assert_eq!(s.widget_list()[3].item, NotchWidget::Sound);
@@ -448,13 +472,13 @@ mod tests {
         // Widgets missing from saved prefs (like one added in a later version) come at the end.
         assert_eq!(
             s.panel_widgets(),
-            vec![
+            shown_here(vec![
                 NotchWidget::LastCopied,
                 NotchWidget::Caffeinate,
                 NotchWidget::NowPlaying,
                 NotchWidget::Schedule,
                 NotchWidget::QuickLaunch,
-            ]
+            ])
         );
         // Entries from a newer version are skipped, not fatal.
         let s: NotchSettings = serde_json::from_str(

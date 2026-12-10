@@ -2,8 +2,10 @@ pub mod apps;
 pub mod calculator;
 pub mod calendar;
 pub mod currency;
+pub mod desktop_entries;
 pub mod dictionary;
 pub mod emoji;
+pub mod stardict;
 mod timezones;
 
 pub use apps::AppCatalog;
@@ -963,7 +965,8 @@ mod tests {
         std::fs::create_dir_all(&app_dir).expect("create dummy app bundle");
         let missing = root.join("does-not-exist");
 
-        let catalog = AppCatalog::discover_in(&[root.clone(), missing.clone()]);
+        // `.app` bundles (`discover_in` on macOS; Linux reads `.desktop` entries instead).
+        let catalog = AppCatalog::discover_bundles_in(&[root.clone(), missing.clone()]);
         assert_eq!(catalog.items.len(), 1);
         assert_eq!(catalog.items[0].title, "MyTool");
 

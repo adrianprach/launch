@@ -37,10 +37,21 @@ objc2-event-kit = { version = "0.3.2", default-features = false, features = [
     "objc2-app-kit",
 ] }
 
+# Linux backends for the same API (System Monitor, Open Ports): `/proc` reads and safe signals.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process", "param"] }
+# Notch sound: the default sink over the PulseAudio protocol (PipeWire's pipewire-pulse too).
+pulseaudio = "0.3.2"
+# Notch brightness: logind's Session.SetBrightness on the system bus (Rune already uses zbus).
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
 # The one exception to the workspace-wide `unsafe_code = "forbid"` (see README): `deny`, so
 # every unsafe item needs its own `#[allow(unsafe_code)]` and a `// SAFETY:` comment.
 [lints.rust]
 unsafe_code = "deny"
+
+[dev-dependencies]
+launch-core = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-foundation = { workspace = true, features = ["NSDate", "NSRunLoop"] }

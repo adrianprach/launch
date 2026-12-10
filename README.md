@@ -1,6 +1,6 @@
 # Launch
 
-A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS for now; Windows and Linux are on the list. Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
+A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS, and on Arch Linux + [Hyprland](https://hypr.land/) (work in progress on the `linux-support` branch). Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
 
 The only network calls are two features you have to turn on yourself: currency rates from the European Central Bank, and Quick AI talking to an endpoint you configure. Both are off by default.
 
@@ -50,6 +50,8 @@ Pasting into other apps and snippet keyword expansion need **Accessibility**, an
 
 ## Install
 
+### macOS
+
 Grab the latest `.dmg` from [Releases](https://github.com/adrianprach/launch/releases), open it, and drag Launch into Applications.
 
 The app isn't signed or notarized (that needs a paid Apple developer account), so macOS will block it the first time. To open it anyway:
@@ -58,6 +60,22 @@ The app isn't signed or notarized (that needs a paid Apple developer account), s
 - If macOS says the app is "damaged", run `xattr -dr com.apple.quarantine /Applications/Launch.app` in Terminal.
 
 You only need to do this once. Launch lives in the menu bar; press `Option+Space` to bring it up.
+
+### Arch Linux (Hyprland)
+
+Build from the `linux-support` branch (installs to `~/.local`, pulls pacman deps, prints Hyprland binds):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/linux-support/packaging/linux/install-arch.sh | bash
+```
+
+Or from a clone of that branch:
+
+```bash
+./packaging/linux/install-arch.sh
+```
+
+Then put `~/.local/bin` on your `PATH`, start `launch &` once (or on login), and bind Alt+Space to `launch --toggle`. See [packaging/linux/hyprland-binds.example.conf](packaging/linux/hyprland-binds.example.conf). Data lives in `~/.local/share/launch`.
 
 ## Build
 

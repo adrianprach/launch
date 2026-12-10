@@ -5,8 +5,8 @@
 use std::time::{Duration, Instant};
 
 use rune::{
-    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text,
-    text_input,
+    Color, El, Key, KeyEvent, Latest, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row,
+    spacer, text, text_input,
 };
 
 use crate::icons::{Glyph, render_tile_glyph};
@@ -31,12 +31,27 @@ pub(crate) struct PortsUi {
     next_scan: Option<Instant>,
     /// Footer message after an action, or the error it hit.
     pub(crate) flash: Option<String>,
+    /// Rescans run off the UI thread (they walk `/proc` on Linux).
+    scans: Latest<Vec<PortRow>>,
 }
 
 impl PortsUi {
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        let scans = std::mem::take(&mut self.scans);
+        scans.cancel();
+        *self = Self {
+            scans,
+            ..Self::default()
+        };
     }
+
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        self.scans.set_waker(waker);
+    }
+}
+
+fn scan_now() -> Vec<PortRow> {
+    ports::scan(&processes::list())
 }
 
 /// Identifies a row across rescans, so the selection follows it.
@@ -91,7 +106,7 @@ impl Launcher {
         self.ql.editor = None;
         self.clear_all_field_focus();
         self.ports.reset();
-        self.ports.rows = ports::scan(&processes::list());
+        self.ports.rows = scan_now();
         self.ports.next_scan = Some(Instant::now() + SCAN_INTERVAL);
         self.ports.query.focused = true;
         if let Some(tx) = tx {
@@ -114,10 +129,19 @@ impl Launcher {
         }
     }
 
-    /// Rescans, keeping the same row picked when it is still there.
+    /// Rescans, keeping the same row picked when it is still there. Runs in the background
+    /// (the rows land through [`Self::poll_ports`]) except in tests and headless scenes.
     pub(crate) fn reload_ports(&mut self) {
+        if self.use_latest && processes::LIST_OFF_MAIN_THREAD {
+            self.ports.scans.request((), |()| scan_now());
+        } else {
+            self.apply_port_rows(scan_now());
+        }
+    }
+
+    fn apply_port_rows(&mut self, rows: Vec<PortRow>) {
         let key = picked_row(self).map(row_key);
-        self.ports.rows = ports::scan(&processes::list());
+        self.ports.rows = rows;
         self.repick_port(key);
     }
 
@@ -130,21 +154,30 @@ impl Launcher {
 
     /// Poll hook: rescans every [`SCAN_INTERVAL`] while the screen is showing.
     pub(crate) fn poll_ports(&mut self, tx: &mut Tx) -> bool {
-        if self.mode != LauncherMode::Ports || !self.me.is_visible() {
+        if self.mode != LauncherMode::Ports {
             return false;
         }
+        let landed = self
+            .ports
+            .scans
+            .take()
+            .map(|rows| self.apply_port_rows(rows));
+        if !self.me.is_visible() {
+            return landed.is_some();
+        }
         let Some(due) = self.ports.next_scan else {
-            return false;
+            return landed.is_some();
         };
         let now = Instant::now();
         if now < due {
             tx.wake_after(due - now);
-            return false;
+            return landed.is_some();
         }
         self.reload_ports();
         self.ports.next_scan = Some(now + SCAN_INTERVAL);
         tx.wake_after(SCAN_INTERVAL);
-        true
+        // A background rescan redraws when it lands.
+        landed.is_some() || !(self.use_latest && processes::LIST_OFF_MAIN_THREAD)
     }
 
     /// Resumes scanning when the launcher is shown again on this screen.
@@ -187,7 +220,7 @@ impl Launcher {
 
     fn open_picked_port(&mut self, tx: &mut Tx) {
         if let Some(url) = picked_row(self).and_then(PortRow::local_url) {
-            let _ = tx.open_url(&url);
+            crate::open_web_link(tx, &url);
             crate::reset_and_close_launching(self, tx);
         }
     }

@@ -14,7 +14,7 @@ use rune::{
     Color, Drag, El, Key, KeyEvent, LineCap, Shape, SurfaceFit, TextStyle, Tx, col, el, row, text,
 };
 
-use launch_core::{NotchTile, NotchWidget};
+use launch_core::{NotchTile, NotchWidget, NotchWithoutNotch};
 
 use crate::icons::{Glyph, render_glyph, render_tile_glyph};
 use crate::now_playing::{Control, Lookup, Player, Track};
@@ -56,7 +56,7 @@ const SCHEDULE_PAD: f32 = 10.0;
 const SCHEDULE_INNER_GAP: f32 = 4.0;
 /// Height of the panel's content below its top padding with the default widgets but no sound row
 /// (Schedule shows its compact empty/status height).
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 const PANEL_CONTENT_H: f32 = CARD_H
     + CHIPS_H
     + (SCHEDULE_PAD + SCHEDULE_HEADER_H + 6.0 + SCHEDULE_ROW_H + SCHEDULE_PAD)
@@ -224,6 +224,33 @@ impl From<NotchTile> for QuickTarget {
     }
 }
 
+/// Color temperatures for hyprsunset night light (kelvin).
+pub const NIGHT_LIGHT_NEUTRAL: u32 = 6000;
+pub const NIGHT_LIGHT_MIN: u32 = 2000;
+const NIGHT_LIGHT_STEP: u32 = 200;
+
+/// Active keyboard layout summary for the notch panel (Linux, shown when ≥ 2 layouts exist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutSnap {
+    pub short: String,
+    pub full: String,
+    pub active: usize,
+    pub count: usize,
+}
+
+/// Slider position for a hyprsunset colour temperature: 0 at neutral (6000 K), 1 at warmest (2000 K).
+pub fn night_light_fraction(kelvin: u32) -> f32 {
+    let span = (NIGHT_LIGHT_NEUTRAL - NIGHT_LIGHT_MIN) as f32;
+    ((NIGHT_LIGHT_NEUTRAL.saturating_sub(kelvin)) as f32 / span).clamp(0.0, 1.0)
+}
+
+/// Colour temperature for a 0..=1 slider position, snapped to 100 K steps.
+pub fn kelvin_for_fraction(frac: f32) -> u32 {
+    let span = (NIGHT_LIGHT_NEUTRAL - NIGHT_LIGHT_MIN) as f32;
+    let raw = NIGHT_LIGHT_NEUTRAL as f32 - frac.clamp(0.0, 1.0) * span;
+    ((raw / 100.0).round() as u32 * 100).clamp(NIGHT_LIGHT_MIN, NIGHT_LIGHT_NEUTRAL)
+}
+
 /// What the expanded panel asks the app to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NotchCommand {
@@ -242,6 +269,12 @@ pub enum NotchCommand {
         display_id: u32,
         level: f32,
     },
+    /// Linux: set hyprsunset colour temperature (kelvin; 6000 = neutral / off).
+    SetNightLight(u32),
+    /// Linux: refresh keyboard layouts from Hyprland.
+    RefreshLayout,
+    /// Linux: cycle to the next keyboard layout.
+    CycleKeyboardLayout,
     /// Ask Music and Spotify what they're playing (the panel opened, or a player changed).
     RefreshNowPlaying,
     Player(Player, Control),
@@ -272,6 +305,12 @@ pub enum Brightness {
 const TAB_REFRESH_SECS: f64 = 1.2;
 /// How long to wait for BetterDisplay before saying it didn't answer.
 const BRIGHTNESS_REPLY_SECS: f64 = 1.5;
+/// Why the brightness slider is off when nothing answered.
+const NO_BRIGHTNESS_HINT: &str = if cfg!(target_os = "linux") {
+    "No backlight"
+} else {
+    "Needs BetterDisplay"
+};
 /// Slider steps: 1/16 for volume (the volume keys' step) and 1/20 for brightness.
 const VOLUME_STEP: f32 = 1.0 / 16.0;
 const BRIGHTNESS_STEP: f32 = 0.05;
@@ -283,8 +322,13 @@ pub type CommandSink = std::sync::Arc<dyn Fn(NotchCommand) + Send + Sync>;
 pub enum Anchor {
     /// The hardware notch, from the display's left edge.
     Notch { x: f32, width: f32, height: f32 },
-    /// A display without a notch: the floating pill under the menu bar.
-    Pill { screen_w: f32, menu_bar: f32 },
+    /// A display without a notch: the floating pill under the menu bar (or, on Linux, under
+    /// the bar), centred on macOS and placed by Edge alignment on Linux.
+    Pill {
+        screen_w: f32,
+        menu_bar: f32,
+        alignment: NotchAlignment,
+    },
     /// Docked edge taskbar/tab along Top, Left, Right or Bottom, expanding inward.
     Edge {
         edge: NotchPosition,
@@ -308,6 +352,24 @@ pub struct FrameRect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// Where along an edge each alignment puts a shape's centre, as a fraction of the edge.
+fn alignment_frac(alignment: NotchAlignment) -> f32 {
+    match alignment {
+        NotchAlignment::Start => 0.22,
+        NotchAlignment::Center => 0.50,
+        NotchAlignment::End => 0.78,
+    }
+}
+
+/// Left edge of a `w`-wide shape placed along a `screen_w`-wide edge, kept off the corners.
+fn along_edge(screen_w: f32, w: f32, alignment: NotchAlignment) -> f32 {
+    let max_x = (screen_w - w - EDGE_MARGIN).max(0.0);
+    let min_x = EDGE_MARGIN.min(max_x);
+    (screen_w * alignment_frac(alignment) - w / 2.0)
+        .clamp(min_x, max_x)
+        .round()
 }
 
 /// The black shape's size and corner radius.
@@ -402,6 +464,8 @@ pub const FOCUS_PLAY: usize = FOCUS_PREV + 1;
 pub const FOCUS_NEXT: usize = FOCUS_PLAY + 1;
 pub const FOCUS_SCHEDULE: usize = FOCUS_NEXT + 1;
 pub const FOCUS_SCHED0: usize = FOCUS_SCHEDULE + 1;
+pub const FOCUS_NIGHT_LIGHT: usize = FOCUS_SCHED0 + SCHEDULE_MAX;
+pub const FOCUS_LAYOUT: usize = FOCUS_NIGHT_LIGHT + 1;
 
 /// Calendar access as far as the Schedule widget knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -531,6 +595,8 @@ fn focus_rows_for(
     vertical: bool,
     track: bool,
     schedule: &ScheduleSnap,
+    night_light: bool,
+    has_layout: bool,
 ) -> Vec<Vec<usize>> {
     let mut rows = Vec::new();
     for widget in settings.panel_widgets() {
@@ -566,6 +632,9 @@ fn focus_rows_for(
                 } else {
                     rows.push(vec![FOCUS_VOLUME, FOCUS_BRIGHTNESS]);
                 }
+                if night_light {
+                    rows.push(vec![FOCUS_NIGHT_LIGHT]);
+                }
             }
             NotchWidget::QuickLaunch => {
                 let ids: Vec<usize> = settings
@@ -582,6 +651,9 @@ fn focus_rows_for(
             NotchWidget::LastCopied => rows.push(vec![FOCUS_PASTE]),
         }
     }
+    if has_layout {
+        rows.push(vec![FOCUS_LAYOUT]);
+    }
     rows
 }
 
@@ -592,18 +664,25 @@ fn focus_row_in(rows: &[Vec<usize>], idx: usize) -> Option<(usize, usize)> {
 }
 
 /// Moves keyboard focus with the default widgets and no sound row, in a wide panel.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
     move_focus_for(idx, dx, dy, false, false)
 }
 
 /// Moves keyboard focus with the default widgets, `media` choosing whether the sound row shows.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 fn move_focus_for(idx: usize, dx: i32, dy: i32, vertical: bool, media: bool) -> usize {
     let mut settings = NotchSettings::default();
     settings.set_widget_shown(NotchWidget::Sound, media);
     move_focus_in(
-        &focus_rows_for(&settings, vertical, false, &ScheduleSnap::default()),
+        &focus_rows_for(
+            &settings,
+            vertical,
+            false,
+            &ScheduleSnap::default(),
+            false,
+            false,
+        ),
         idx,
         dx,
         dy,
@@ -693,6 +772,8 @@ pub struct NotchState {
     pub time_24h: bool,
     pub last_copied: Option<String>,
     pub tile_hotkeys: [String; 4],
+    /// Linux: Hyprland's (rounding, outer gap) while the user matches its shape.
+    pub hypr_shape: Option<(f32, f32)>,
     anim: Option<Anim>,
     /// The shape as drawn now.
     pub shape: ShapeBox,
@@ -722,6 +803,12 @@ pub struct NotchState {
     pub schedule: ScheduleSnap,
     /// When to read a browser tab's title again after a button press.
     player_refresh_due: Option<f64>,
+    /// Linux: current hyprsunset colour temperature (kelvin), `None` when hyprsunset isn't running.
+    pub night_light: Option<u32>,
+    /// Target warm colour temperature when night light is toggled back on.
+    pub night_light_warm: u32,
+    /// Linux: active keyboard layout when at least two layouts are configured.
+    pub keyboard_layout: Option<LayoutSnap>,
 }
 
 impl NotchState {
@@ -748,6 +835,7 @@ impl NotchState {
             time_24h: true,
             last_copied: None,
             tile_hotkeys: Default::default(),
+            hypr_shape: None,
             anim: None,
             shape: ShapeBox {
                 w: 0.0,
@@ -771,6 +859,9 @@ impl NotchState {
             has_artwork: false,
             schedule: ScheduleSnap::default(),
             player_refresh_due: None,
+            night_light: None,
+            night_light_warm: launch_core::DEFAULT_NIGHT_LIGHT_KELVIN,
+            keyboard_layout: None,
         }
     }
 
@@ -816,7 +907,12 @@ impl NotchState {
 
     fn side_panel_height(&self) -> f32 {
         let tiles = self.settings.panel_tiles().len();
-        let heights: Vec<f32> = self
+        let night_h = if self.night_light.is_some() {
+            MEDIA_H + SIDE_GAP
+        } else {
+            0.0
+        };
+        let mut heights: Vec<f32> = self
             .settings
             .panel_widgets()
             .into_iter()
@@ -826,7 +922,7 @@ impl NotchState {
                 }
                 NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
                 NotchWidget::Schedule => Some(schedule_height(&self.schedule)),
-                NotchWidget::Sound => Some(2.0 * MEDIA_H + SIDE_GAP),
+                NotchWidget::Sound => Some(2.0 * MEDIA_H + SIDE_GAP + night_h),
                 NotchWidget::QuickLaunch if tiles == 0 => None,
                 NotchWidget::QuickLaunch => {
                     let rows = tiles.div_ceil(2) as f32;
@@ -835,6 +931,9 @@ impl NotchState {
                 NotchWidget::LastCopied => Some(LAST_H),
             })
             .collect();
+        if self.keyboard_layout.is_some() {
+            heights.push(MEDIA_H);
+        }
         PILL_PANEL_TOP + stacked(&heights, SIDE_GAP) + PANEL_BOTTOM
     }
 
@@ -864,7 +963,12 @@ impl NotchState {
             PANEL_TOP
         };
         let tiles = self.settings.panel_tiles().len();
-        let heights: Vec<f32> = self
+        let night_h = if self.night_light.is_some() {
+            MEDIA_H + SIDE_GAP
+        } else {
+            0.0
+        };
+        let mut heights: Vec<f32> = self
             .settings
             .panel_widgets()
             .into_iter()
@@ -872,12 +976,15 @@ impl NotchState {
                 NotchWidget::Caffeinate => Some(CARD_H + SECTION_GAP + CHIPS_H),
                 NotchWidget::NowPlaying => self.has_player_card().then_some(NOW_H),
                 NotchWidget::Schedule => Some(schedule_height(&self.schedule)),
-                NotchWidget::Sound => Some(MEDIA_H),
+                NotchWidget::Sound => Some(MEDIA_H + night_h),
                 NotchWidget::QuickLaunch if tiles == 0 => None,
                 NotchWidget::QuickLaunch => Some(TILES_H),
                 NotchWidget::LastCopied => Some(LAST_H),
             })
             .collect();
+        if self.keyboard_layout.is_some() {
+            heights.push(MEDIA_H);
+        }
         top + stacked(&heights, SECTION_GAP) + PANEL_BOTTOM
     }
 
@@ -887,6 +994,8 @@ impl NotchState {
             self.is_vertical_edge(),
             matches!(self.now_playing, Lookup::Track(_)),
             &self.schedule,
+            self.night_light.is_some(),
+            self.keyboard_layout.is_some(),
         )
     }
 
@@ -990,6 +1099,9 @@ impl NotchState {
 
     /// The panel just opened: refresh volume and ask for this display's brightness.
     fn on_opened(&mut self, clock: f64, tx: &mut Tx) {
+        if cfg!(target_os = "linux") {
+            self.send(NotchCommand::RefreshLayout);
+        }
         if self.settings.shows(NotchWidget::NowPlaying) {
             self.send(NotchCommand::RefreshNowPlaying);
         }
@@ -1070,7 +1182,71 @@ impl NotchState {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_night_light_state(&mut self, kelvin: Option<u32>, tx: &mut Tx) {
+        let resize = self.night_light.is_some() != kelvin.is_some();
+        self.night_light = kelvin;
+        if let Some(k) = kelvin.filter(|&k| k < NIGHT_LIGHT_NEUTRAL) {
+            self.night_light_warm = k.clamp(NIGHT_LIGHT_MIN, NIGHT_LIGHT_NEUTRAL - 100);
+        }
+        if resize && self.expanded.is_some() {
+            self.sync(tx);
+        }
+    }
+
+    pub fn toggle_night_light(&mut self) {
+        let Some(cur) = self.night_light else {
+            return;
+        };
+        let next = if cur < NIGHT_LIGHT_NEUTRAL {
+            NIGHT_LIGHT_NEUTRAL
+        } else {
+            self.night_light_warm
+                .clamp(NIGHT_LIGHT_MIN, NIGHT_LIGHT_NEUTRAL - 100)
+        };
+        self.night_light = Some(next);
+        self.send(NotchCommand::SetNightLight(next));
+    }
+
+    pub fn set_night_light_fraction(&mut self, frac: f32) {
+        if self.night_light.is_none() {
+            return;
+        }
+        let next = kelvin_for_fraction(frac);
+        if self.night_light == Some(next) {
+            return;
+        }
+        self.night_light = Some(next);
+        if next < NIGHT_LIGHT_NEUTRAL {
+            self.night_light_warm = next;
+        }
+        self.send(NotchCommand::SetNightLight(next));
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_keyboard_layout(&mut self, layout: Option<LayoutSnap>, tx: &mut Tx) {
+        let resize = self.keyboard_layout.is_some() != layout.is_some();
+        self.keyboard_layout = layout;
+        if resize && self.expanded.is_some() {
+            self.sync(tx);
+        }
+    }
+
+    pub fn cycle_keyboard_layout(&mut self) {
+        if self.keyboard_layout.is_some() {
+            self.send(NotchCommand::CycleKeyboardLayout);
+        }
+    }
+
     /// The shape this slot should settle on, or `None` when it shows nothing.
+    /// The open panel's corner radius: Hyprland's rounding when matched (kept within reach of
+    /// the content's own corners), else the notch's own.
+    fn panel_radius(&self) -> f32 {
+        self.hypr_shape.map_or(PANEL_RADIUS, |(rounding, _)| {
+            rounding.clamp(0.0, PANEL_RADIUS)
+        })
+    }
+
     pub fn target_box(&self) -> Option<ShapeBox> {
         let placement = self.placement?;
         if !self.settings.enabled || !self.enabled_here || self.menu_bar_hidden {
@@ -1082,7 +1258,7 @@ impl NotchState {
                 ShapeBox {
                     w: PANEL_W.max(width + 2.0 * WING),
                     h: self.panel_height(),
-                    r: PANEL_RADIUS,
+                    r: self.panel_radius(),
                 }
             } else {
                 let w = match face {
@@ -1101,8 +1277,13 @@ impl NotchState {
                     Some(ShapeBox {
                         w: PANEL_W,
                         h: self.panel_height(),
-                        r: PANEL_RADIUS,
+                        r: self.panel_radius(),
                     })
+                } else if cfg!(target_os = "linux")
+                    && self.settings.without_notch == NotchWithoutNotch::Hide
+                {
+                    // Linux "panel only": nothing at rest, no status pill.
+                    None
                 } else {
                     match face {
                         Face::Idle => None,
@@ -1125,7 +1306,7 @@ impl NotchState {
                     Some(ShapeBox {
                         w: if vertical { SIDE_PANEL_W } else { PANEL_W },
                         h: self.panel_height(),
-                        r: PANEL_RADIUS,
+                        r: self.panel_radius(),
                     })
                 } else if vertical {
                     Some(match face {
@@ -1180,9 +1361,16 @@ impl NotchState {
                 w,
                 h,
             }),
-            Anchor::Pill { screen_w, menu_bar } => Some(FrameRect {
-                x: (screen_w / 2.0 - w / 2.0).round(),
-                y: menu_bar + PILL_GAP,
+            Anchor::Pill {
+                screen_w,
+                menu_bar,
+                alignment,
+            } => Some(FrameRect {
+                x: along_edge(screen_w, w, alignment),
+                y: menu_bar
+                    + self
+                        .hypr_shape
+                        .map_or(PILL_GAP, |(_, gap)| gap.clamp(0.0, 40.0)),
                 w,
                 h,
             }),
@@ -1193,16 +1381,10 @@ impl NotchState {
                 screen_h,
                 menu_bar,
             } => {
-                let frac = match alignment {
-                    NotchAlignment::Start => 0.22,
-                    NotchAlignment::Center => 0.50,
-                    NotchAlignment::End => 0.78,
-                };
+                let frac = alignment_frac(alignment);
                 let (x, y) = match edge {
                     NotchPosition::Top | NotchPosition::Bottom => {
-                        let max_x = (screen_w - w - EDGE_MARGIN).max(0.0);
-                        let min_x = EDGE_MARGIN.min(max_x);
-                        let x = (screen_w * frac - w / 2.0).clamp(min_x, max_x).round();
+                        let x = along_edge(screen_w, w, alignment);
                         let y = if edge == NotchPosition::Top {
                             0.0
                         } else {
@@ -1313,9 +1495,12 @@ impl NotchState {
             return;
         }
         self.frame = Some(frame);
-        if let (Some(host), Some(placement)) = (&self.host, self.placement) {
+        if let (Some(host), Some(_placement)) = (&self.host, self.placement) {
+            // On Linux the layer surface is made again on every show with no output named, so
+            // the compositor puts it on the focused monitor (the one `refresh_displays` sized).
+            #[cfg(not(target_os = "linux"))]
             host.set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::MacOS(
-                placement.display_id,
+                _placement.display_id,
             )));
             host.set_placement(Some(rune::OverlayPlacement::Rect {
                 x: frame.x,
@@ -1621,6 +1806,16 @@ impl NotchState {
                 self.focus = idx;
                 return;
             }
+            FOCUS_NIGHT_LIGHT => {
+                self.focus = idx;
+                self.toggle_night_light();
+                return;
+            }
+            FOCUS_LAYOUT => {
+                self.focus = idx;
+                self.cycle_keyboard_layout();
+                return;
+            }
             FOCUS_PREV | FOCUS_PLAY | FOCUS_NEXT => {
                 self.focus = idx;
                 self.player_control(match idx {
@@ -1665,6 +1860,21 @@ impl NotchState {
                 && let Brightness::Level(current) = self.brightness
             {
                 self.set_brightness_level(step_level(current, slider_dir, BRIGHTNESS_STEP));
+                self.keyboard_focus = true;
+                return true;
+            }
+            if self.focus == FOCUS_NIGHT_LIGHT
+                && let Some(kelvin) = self.night_light
+            {
+                let delta = -(slider_dir * NIGHT_LIGHT_STEP as i32);
+                let next = (kelvin as i32 + delta)
+                    .clamp(NIGHT_LIGHT_MIN as i32, NIGHT_LIGHT_NEUTRAL as i32)
+                    as u32;
+                self.night_light = Some(next);
+                if next < NIGHT_LIGHT_NEUTRAL {
+                    self.night_light_warm = next;
+                }
+                self.send(NotchCommand::SetNightLight(next));
                 self.keyboard_focus = true;
                 return true;
             }
@@ -2102,10 +2312,15 @@ fn media_controls(s: &NotchState, nc: &NotchColors, vertical: bool) -> El {
             })),
     );
 
+    let no_brightness_hint = if cfg!(target_os = "linux") && s.settings.hyprsunset_brightness {
+        "No backlight or hyprsunset"
+    } else {
+        NO_BRIGHTNESS_HINT
+    };
     let (level, hint, text) = match s.brightness {
         Brightness::Level(v) => (Some(v), None, percent(v)),
         Brightness::Asking => (None, None, "…".to_owned()),
-        Brightness::NoReply => (None, Some("Needs BetterDisplay"), "—".to_owned()),
+        Brightness::NoReply => (None, Some(no_brightness_hint), "—".to_owned()),
         Brightness::Unknown => (None, None, "—".to_owned()),
     };
     let brightness = focus_ring(focused(FOCUS_BRIGHTNESS), nc, 13.0)(
@@ -2131,11 +2346,91 @@ fn media_controls(s: &NotchState, nc: &NotchColors, vertical: bool) -> El {
             .child(value_label(text)),
     );
 
-    if vertical {
+    let base = if vertical {
         col().gap(SIDE_GAP).child(volume).child(brightness)
     } else {
         row().h(MEDIA_H).gap(16.0).child(volume).child(brightness)
-    }
+    };
+    let Some(kelvin) = s.night_light else {
+        return base;
+    };
+    let warm = kelvin < NIGHT_LIGHT_NEUTRAL;
+    let nl_toggle = el()
+        .key("notch-night-light-toggle")
+        .role("button")
+        .label("Toggle night light")
+        .size(22.0, 22.0)
+        .shrink()
+        .center()
+        .radius(11.0)
+        .hover(nc.card_hover)
+        .child(render_glyph(
+            Glyph::Moon,
+            15.0,
+            if warm { nc.caffeinate } else { nc.icon },
+        ))
+        .on_press_tx(|s: &mut NotchState, _| s.toggle_night_light());
+    let nl_row = focus_ring(focused(FOCUS_NIGHT_LIGHT), nc, 13.0)(
+        row()
+            .h(MEDIA_H)
+            .gap(8.0)
+            .center_y()
+            .child(nl_toggle)
+            .child(media_slider(
+                "notch-night-light",
+                "Night light",
+                Some(night_light_fraction(kelvin)),
+                None,
+                nc,
+                NotchState::set_night_light_fraction,
+            ))
+            .child(el().w(42.0).shrink().child(label(
+                if kelvin >= NIGHT_LIGHT_NEUTRAL {
+                    "Off".to_owned()
+                } else {
+                    format!("{kelvin}K")
+                },
+                11.5,
+                600.0,
+                nc.text_secondary,
+            ))),
+    );
+    col().gap(SIDE_GAP).child(base).child(nl_row)
+}
+
+fn layout_row(s: &NotchState, layout: &LayoutSnap, nc: &NotchColors) -> El {
+    let focused = s.keyboard_focus && s.focus == FOCUS_LAYOUT;
+    focus_ring(focused, nc, 10.0)(
+        row()
+            .key("notch-keyboard-layout")
+            .role("button")
+            .label(format!(
+                "Keyboard layout: {} (click to switch)",
+                layout.full
+            ))
+            .h(MEDIA_H)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(10.0)
+            .fill(nc.subtle_row)
+            .hover(nc.subtle_row_hover)
+            .child(render_glyph(Glyph::Keyboard, 14.0, nc.icon))
+            .child(
+                label(layout.full.clone(), 12.0, 500.0, nc.text)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                el().px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .fill(nc.keycap_bg)
+                    .child(label(layout.short.clone(), 11.0, 600.0, nc.text_secondary)),
+            )
+            .child(label("Switch", 11.0, 500.0, nc.text_faint))
+            .on_press_tx(|s: &mut NotchState, _| s.cycle_keyboard_layout()),
+    )
 }
 
 fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
@@ -2357,7 +2652,10 @@ fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
                 drawer = drawer.child(part);
             }
         }
-        if widgets.is_empty() {
+        if let Some(layout) = &s.keyboard_layout {
+            drawer = drawer.child(layout_row(s, layout, nc));
+        }
+        if widgets.is_empty() && s.keyboard_layout.is_none() {
             drawer = drawer.child(empty_note(nc));
         }
         return drawer;
@@ -2438,7 +2736,10 @@ fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
             panel = panel.child(part);
         }
     }
-    if widgets.is_empty() {
+    if let Some(layout) = &s.keyboard_layout {
+        panel = panel.child(layout_row(s, layout, nc));
+    }
+    if widgets.is_empty() && s.keyboard_layout.is_none() {
         panel = panel.child(empty_note(nc));
     }
     panel
@@ -2862,6 +3163,11 @@ pub fn notch_view(s: &NotchState, cx: &mut rune::Cx<NotchState>) -> El {
             .items_start()
             .child(row().w_full().justify_center().child(shape_el(s))),
     };
+    // macOS reports hover through an AppKit tracking area (`notch_host::install`); Linux has
+    // none, so the overlay's own pointer enter/leave drives it: leaving an open panel closes it
+    // after the same grace period.
+    #[cfg(target_os = "linux")]
+    let shape = shape.on_hover_change(|s: &mut NotchState, inside, tx| s.set_hover(inside, tx));
     if !s.scene_backdrop {
         return shape;
     }
@@ -2968,6 +3274,7 @@ fn load_scene(s: &mut NotchState, pill: bool) {
             Anchor::Pill {
                 screen_w: PREVIEW_SIZE.0,
                 menu_bar: 25.0,
+                alignment: NotchAlignment::Center,
             }
         } else {
             Anchor::Notch {
@@ -3399,11 +3706,21 @@ mod tests {
         assert_eq!(s.shape.w, 188.0 + 2.0 * TOAST_WING);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_panel_has_no_schedule_widget() {
+        let s = NotchSettings::default();
+        assert!(!s.shows(NotchWidget::Schedule));
+        assert!(!s.panel_widgets().contains(&NotchWidget::Schedule));
+        assert!(s.panel_widgets().contains(&NotchWidget::Sound));
+    }
+
     #[test]
     fn pill_only_while_something_runs() {
         let pill = Anchor::Pill {
             screen_w: 1920.0,
             menu_bar: 25.0,
+            alignment: NotchAlignment::Center,
         };
         let mut s = state(pill);
         s.settle();
@@ -3421,28 +3738,6 @@ mod tests {
                 w: 150.0,
                 h: 28.0
             })
-        );
-    }
-
-    #[test]
-    fn expanded_panel_is_560_wide_with_camera_padding() {
-        let mut s = state(NOTCH);
-        s.expanded = Some(OpenedBy::Click);
-        s.settle();
-        let f = s.frame.expect("shown");
-        assert_eq!(f.w, PANEL_W);
-        assert_eq!(
-            f.h,
-            (PANEL_TOP + PANEL_CONTENT_H + MEDIA_H + SECTION_GAP + PANEL_BOTTOM).round()
-        );
-        assert_eq!(s.shape.r, PANEL_RADIUS);
-
-        // Hiding sound and brightness gives the row's height back.
-        s.settings.set_widget_shown(NotchWidget::Sound, false);
-        s.settle();
-        assert_eq!(
-            s.frame.expect("shown").h,
-            (PANEL_TOP + PANEL_CONTENT_H + PANEL_BOTTOM).round()
         );
     }
 
@@ -3524,12 +3819,6 @@ mod tests {
         assert_eq!(step_level(0.01, -1, BRIGHTNESS_STEP), 0.0);
     }
 
-    fn rows(vertical: bool, media: bool) -> Vec<Vec<usize>> {
-        let mut settings = NotchSettings::default();
-        settings.set_widget_shown(NotchWidget::Sound, media);
-        focus_rows_for(&settings, vertical, false, &ScheduleSnap::default())
-    }
-
     #[test]
     fn panel_follows_the_chosen_widgets_and_tiles() {
         let mut s = state(NOTCH);
@@ -3567,7 +3856,7 @@ mod tests {
 
         // Side drawer: three tiles make two rows, the last one alone.
         s.settings.set_tile_shown(NotchTile::Notes, true);
-        let side = focus_rows_for(&s.settings, true, false, &s.schedule);
+        let side = focus_rows_for(&s.settings, true, false, &s.schedule, false, false);
         assert_eq!(side.len(), 3);
         assert_eq!(side[1].len(), 1);
     }
@@ -3710,33 +3999,6 @@ mod tests {
     }
 
     #[test]
-    fn arrow_keys_reach_the_sound_and_brightness_row() {
-        let wide = &rows(false, true);
-        // Schedule sits between Caffeinate and Sound.
-        assert_eq!(move_focus_in(wide, FOCUS_CHIP0, 0, 1), FOCUS_SCHEDULE);
-        assert_eq!(move_focus_in(wide, FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
-        assert_eq!(move_focus_in(wide, FOCUS_SCHEDULE, 0, 1), FOCUS_VOLUME);
-        assert_eq!(move_focus_in(wide, FOCUS_VOLUME, 0, 1), FOCUS_TILE0);
-        assert_eq!(move_focus_in(wide, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0 + 3);
-
-        let side = &rows(true, true);
-        assert_eq!(move_focus_in(side, FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
-        assert_eq!(move_focus_in(side, FOCUS_SCHEDULE, 0, 1), FOCUS_VOLUME);
-        assert_eq!(move_focus_in(side, FOCUS_VOLUME, 0, 1), FOCUS_BRIGHTNESS);
-        assert_eq!(move_focus_in(side, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0);
-
-        // Sound hidden: Schedule still sits above the tiles.
-        assert_eq!(
-            move_focus_in(&rows(false, false), FOCUS_CHIP0, 0, 1),
-            FOCUS_SCHEDULE
-        );
-        assert_eq!(
-            move_focus_in(&rows(false, false), FOCUS_SCHEDULE, 0, 1),
-            FOCUS_TILE0
-        );
-    }
-
-    #[test]
     fn hidden_when_disabled_or_menu_bar_hidden() {
         let mut s = state(NOTCH);
         s.settings.enabled = false;
@@ -3768,94 +4030,9 @@ mod tests {
     }
 
     #[test]
-    fn arrow_keys_move_between_rows_and_columns() {
-        assert_eq!(move_focus(FOCUS_TOGGLE, 0, 1), FOCUS_CHIP0);
-        assert_eq!(move_focus(FOCUS_CHIP0, 1, 0), FOCUS_CHIP0 + 1);
-        assert_eq!(
-            move_focus(FOCUS_CHIP0, -1, 0),
-            FOCUS_CHIP0,
-            "clamps at the row start"
-        );
-        assert_eq!(move_focus(FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
-        assert_eq!(move_focus(FOCUS_SCHEDULE, 0, 1), FOCUS_TILE0);
-        assert_eq!(move_focus(FOCUS_TILE0 + 1, 0, 1), FOCUS_PASTE);
-        assert_eq!(move_focus(FOCUS_PASTE, 0, 1), FOCUS_PASTE);
-        assert_eq!(move_focus(FOCUS_PASTE, 0, -1), FOCUS_TILE0);
-    }
-
-    #[test]
     fn ring_arc_ends_where_expected() {
         assert_eq!(ring_svg(0.25), "M 12 3 A 9 9 0 0 1 21 12");
         assert!(ring_svg(0.75).contains(" 0 1 1 "), "large arc past half");
-    }
-
-    #[test]
-    fn edge_anchors_position_and_pop_out_direction() {
-        for edge in [
-            NotchPosition::Top,
-            NotchPosition::Bottom,
-            NotchPosition::Left,
-            NotchPosition::Right,
-        ] {
-            let mut s = state(Anchor::Edge {
-                edge,
-                alignment: NotchAlignment::Center,
-                screen_w: 1920.0,
-                screen_h: 1080.0,
-                menu_bar: 25.0,
-            });
-            s.settle();
-            let idle = s.frame.expect("idle edge tab stays mounted");
-            match edge {
-                NotchPosition::Left => {
-                    assert_eq!(idle.x, 0.0);
-                    assert_eq!(idle.w, EDGE_TAB_THICK);
-                    assert_eq!(idle.h, EDGE_TAB_LEN_V);
-                }
-                NotchPosition::Right => {
-                    assert_eq!(idle.x + idle.w, 1920.0);
-                    assert_eq!(idle.w, EDGE_TAB_THICK);
-                    assert_eq!(idle.h, EDGE_TAB_LEN_V);
-                }
-                NotchPosition::Bottom => {
-                    assert_eq!(idle.y + idle.h, 1080.0);
-                    assert_eq!(idle.w, EDGE_TAB_LEN_H);
-                    assert_eq!(idle.h, EDGE_TAB_THICK);
-                }
-                NotchPosition::Top => {
-                    assert_eq!(idle.y, 0.0);
-                    assert_eq!(idle.w, EDGE_TAB_LEN_H);
-                    assert_eq!(idle.h, EDGE_TAB_THICK);
-                }
-            }
-
-            s.expanded = Some(OpenedBy::Click);
-            s.settle();
-            let open = s.frame.expect("expanded edge drawer");
-            match edge {
-                NotchPosition::Left => {
-                    assert_eq!(open.x, 0.0);
-                    assert_eq!(open.w, SIDE_PANEL_W);
-                }
-                NotchPosition::Right => {
-                    assert_eq!(open.x + open.w, 1920.0);
-                    assert_eq!(open.w, SIDE_PANEL_W);
-                }
-                NotchPosition::Bottom => {
-                    assert_eq!(open.y + open.h, 1080.0);
-                    assert_eq!(open.w, PANEL_W);
-                }
-                NotchPosition::Top => {
-                    assert_eq!(open.y, 0.0);
-                    assert_eq!(open.w, PANEL_W);
-                    assert_eq!(
-                        open.h,
-                        (PILL_PANEL_TOP + PANEL_CONTENT_H + MEDIA_H + SECTION_GAP + PANEL_BOTTOM)
-                            .round()
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -3911,39 +4088,6 @@ mod tests {
             tiny.settle();
             assert!(tiny.frame.is_some());
         }
-    }
-
-    #[test]
-    fn vertical_focus_navigation_covers_six_rows() {
-        assert_eq!(move_focus_for(FOCUS_TOGGLE, 0, 1, true, false), FOCUS_CHIP0);
-        assert_eq!(
-            move_focus_for(FOCUS_CHIP0, 0, 1, true, false),
-            FOCUS_DISPLAY
-        );
-        assert_eq!(
-            move_focus_for(FOCUS_DISPLAY, 0, 1, true, false),
-            FOCUS_SCHEDULE
-        );
-        assert_eq!(
-            move_focus_for(FOCUS_SCHEDULE, 0, 1, true, false),
-            FOCUS_TILE0
-        );
-        assert_eq!(
-            move_focus_for(FOCUS_TILE0 + 1, 0, 1, true, false),
-            FOCUS_TILE0 + 3
-        );
-        assert_eq!(
-            move_focus_for(FOCUS_TILE0 + 3, -1, 0, true, false),
-            FOCUS_TILE0 + 2
-        );
-        assert_eq!(
-            move_focus_for(FOCUS_TILE0 + 2, 0, 1, true, false),
-            FOCUS_PASTE
-        );
-        assert_eq!(
-            move_focus_for(FOCUS_PASTE, 0, -1, true, false),
-            FOCUS_TILE0 + 2
-        );
     }
 
     #[test]
@@ -4031,5 +4175,317 @@ mod tests {
         rt.update(|s, tx| s.collapse(tx));
         assert!(!rt.state.has_keys);
         assert!(rt.state.expanded.is_none());
+    }
+
+    /// The macOS panel layout, which has the Schedule row (not on Linux).
+    #[cfg(not(target_os = "linux"))]
+    mod macos_layout {
+        use super::*;
+
+        #[test]
+        fn expanded_panel_is_560_wide_with_camera_padding() {
+            let mut s = state(NOTCH);
+            s.expanded = Some(OpenedBy::Click);
+            s.settle();
+            let f = s.frame.expect("shown");
+            assert_eq!(f.w, PANEL_W);
+            assert_eq!(
+                f.h,
+                (PANEL_TOP + PANEL_CONTENT_H + MEDIA_H + SECTION_GAP + PANEL_BOTTOM).round()
+            );
+            assert_eq!(s.shape.r, PANEL_RADIUS);
+
+            // Hiding sound and brightness gives the row's height back.
+            s.settings.set_widget_shown(NotchWidget::Sound, false);
+            s.settle();
+            assert_eq!(
+                s.frame.expect("shown").h,
+                (PANEL_TOP + PANEL_CONTENT_H + PANEL_BOTTOM).round()
+            );
+        }
+
+        fn rows(vertical: bool, media: bool) -> Vec<Vec<usize>> {
+            let mut settings = NotchSettings::default();
+            settings.set_widget_shown(NotchWidget::Sound, media);
+            focus_rows_for(
+                &settings,
+                vertical,
+                false,
+                &ScheduleSnap::default(),
+                false,
+                false,
+            )
+        }
+
+        #[test]
+        fn arrow_keys_reach_the_sound_and_brightness_row() {
+            let wide = &rows(false, true);
+            // Schedule sits between Caffeinate and Sound.
+            assert_eq!(move_focus_in(wide, FOCUS_CHIP0, 0, 1), FOCUS_SCHEDULE);
+            assert_eq!(move_focus_in(wide, FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
+            assert_eq!(move_focus_in(wide, FOCUS_SCHEDULE, 0, 1), FOCUS_VOLUME);
+            assert_eq!(move_focus_in(wide, FOCUS_VOLUME, 0, 1), FOCUS_TILE0);
+            assert_eq!(move_focus_in(wide, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0 + 3);
+
+            let side = &rows(true, true);
+            assert_eq!(move_focus_in(side, FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
+            assert_eq!(move_focus_in(side, FOCUS_SCHEDULE, 0, 1), FOCUS_VOLUME);
+            assert_eq!(move_focus_in(side, FOCUS_VOLUME, 0, 1), FOCUS_BRIGHTNESS);
+            assert_eq!(move_focus_in(side, FOCUS_BRIGHTNESS, 0, 1), FOCUS_TILE0);
+
+            // Sound hidden: Schedule still sits above the tiles.
+            assert_eq!(
+                move_focus_in(&rows(false, false), FOCUS_CHIP0, 0, 1),
+                FOCUS_SCHEDULE
+            );
+            assert_eq!(
+                move_focus_in(&rows(false, false), FOCUS_SCHEDULE, 0, 1),
+                FOCUS_TILE0
+            );
+        }
+
+        #[test]
+        fn arrow_keys_move_between_rows_and_columns() {
+            assert_eq!(move_focus(FOCUS_TOGGLE, 0, 1), FOCUS_CHIP0);
+            assert_eq!(move_focus(FOCUS_CHIP0, 1, 0), FOCUS_CHIP0 + 1);
+            assert_eq!(
+                move_focus(FOCUS_CHIP0, -1, 0),
+                FOCUS_CHIP0,
+                "clamps at the row start"
+            );
+            assert_eq!(move_focus(FOCUS_DISPLAY, 0, 1), FOCUS_SCHEDULE);
+            assert_eq!(move_focus(FOCUS_SCHEDULE, 0, 1), FOCUS_TILE0);
+            assert_eq!(move_focus(FOCUS_TILE0 + 1, 0, 1), FOCUS_PASTE);
+            assert_eq!(move_focus(FOCUS_PASTE, 0, 1), FOCUS_PASTE);
+            assert_eq!(move_focus(FOCUS_PASTE, 0, -1), FOCUS_TILE0);
+        }
+
+        #[test]
+        fn edge_anchors_position_and_pop_out_direction() {
+            for edge in [
+                NotchPosition::Top,
+                NotchPosition::Bottom,
+                NotchPosition::Left,
+                NotchPosition::Right,
+            ] {
+                let mut s = state(Anchor::Edge {
+                    edge,
+                    alignment: NotchAlignment::Center,
+                    screen_w: 1920.0,
+                    screen_h: 1080.0,
+                    menu_bar: 25.0,
+                });
+                s.settle();
+                let idle = s.frame.expect("idle edge tab stays mounted");
+                match edge {
+                    NotchPosition::Left => {
+                        assert_eq!(idle.x, 0.0);
+                        assert_eq!(idle.w, EDGE_TAB_THICK);
+                        assert_eq!(idle.h, EDGE_TAB_LEN_V);
+                    }
+                    NotchPosition::Right => {
+                        assert_eq!(idle.x + idle.w, 1920.0);
+                        assert_eq!(idle.w, EDGE_TAB_THICK);
+                        assert_eq!(idle.h, EDGE_TAB_LEN_V);
+                    }
+                    NotchPosition::Bottom => {
+                        assert_eq!(idle.y + idle.h, 1080.0);
+                        assert_eq!(idle.w, EDGE_TAB_LEN_H);
+                        assert_eq!(idle.h, EDGE_TAB_THICK);
+                    }
+                    NotchPosition::Top => {
+                        assert_eq!(idle.y, 0.0);
+                        assert_eq!(idle.w, EDGE_TAB_LEN_H);
+                        assert_eq!(idle.h, EDGE_TAB_THICK);
+                    }
+                }
+
+                s.expanded = Some(OpenedBy::Click);
+                s.settle();
+                let open = s.frame.expect("expanded edge drawer");
+                match edge {
+                    NotchPosition::Left => {
+                        assert_eq!(open.x, 0.0);
+                        assert_eq!(open.w, SIDE_PANEL_W);
+                    }
+                    NotchPosition::Right => {
+                        assert_eq!(open.x + open.w, 1920.0);
+                        assert_eq!(open.w, SIDE_PANEL_W);
+                    }
+                    NotchPosition::Bottom => {
+                        assert_eq!(open.y + open.h, 1080.0);
+                        assert_eq!(open.w, PANEL_W);
+                    }
+                    NotchPosition::Top => {
+                        assert_eq!(open.y, 0.0);
+                        assert_eq!(open.w, PANEL_W);
+                        assert_eq!(
+                            open.h,
+                            (PILL_PANEL_TOP
+                                + PANEL_CONTENT_H
+                                + MEDIA_H
+                                + SECTION_GAP
+                                + PANEL_BOTTOM)
+                                .round()
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn vertical_focus_navigation_covers_six_rows() {
+            assert_eq!(move_focus_for(FOCUS_TOGGLE, 0, 1, true, false), FOCUS_CHIP0);
+            assert_eq!(
+                move_focus_for(FOCUS_CHIP0, 0, 1, true, false),
+                FOCUS_DISPLAY
+            );
+            assert_eq!(
+                move_focus_for(FOCUS_DISPLAY, 0, 1, true, false),
+                FOCUS_SCHEDULE
+            );
+            assert_eq!(
+                move_focus_for(FOCUS_SCHEDULE, 0, 1, true, false),
+                FOCUS_TILE0
+            );
+            assert_eq!(
+                move_focus_for(FOCUS_TILE0 + 1, 0, 1, true, false),
+                FOCUS_TILE0 + 3
+            );
+            assert_eq!(
+                move_focus_for(FOCUS_TILE0 + 3, -1, 0, true, false),
+                FOCUS_TILE0 + 2
+            );
+            assert_eq!(
+                move_focus_for(FOCUS_TILE0 + 2, 0, 1, true, false),
+                FOCUS_PASTE
+            );
+            assert_eq!(
+                move_focus_for(FOCUS_PASTE, 0, -1, true, false),
+                FOCUS_TILE0 + 2
+            );
+        }
+    }
+
+    #[test]
+    fn night_light_and_keyboard_layout_controls_resize_and_emit_commands() {
+        assert_eq!(night_light_fraction(NIGHT_LIGHT_NEUTRAL), 0.0);
+        assert_eq!(night_light_fraction(NIGHT_LIGHT_MIN), 1.0);
+        assert!((night_light_fraction(4000) - 0.5).abs() < 1e-6);
+        assert_eq!(kelvin_for_fraction(0.0), NIGHT_LIGHT_NEUTRAL);
+        assert_eq!(kelvin_for_fraction(1.0), NIGHT_LIGHT_MIN);
+        assert_eq!(kelvin_for_fraction(0.5), 4000);
+        assert_eq!(kelvin_for_fraction(-1.0), NIGHT_LIGHT_NEUTRAL);
+        assert_eq!(kelvin_for_fraction(2.0), NIGHT_LIGHT_MIN);
+
+        let mut rt = rune::Runtime::new(
+            state(NOTCH),
+            notch_view,
+            (640.0, 480.0),
+            rune::Env::new(true, 2.0),
+        );
+        rt.on_key = Some(NotchState::on_key);
+        let sent = with_sink(&mut rt.state);
+        let mut t = 0.0;
+        rt.frame(t);
+        rt.update(|s, _| {
+            s.expanded = Some(OpenedBy::Click);
+            s.settle();
+        });
+        let base_h = rt.state.frame.expect("expanded base frame").h;
+
+        // Receiving hyprsunset temperature expands height and puts FOCUS_NIGHT_LIGHT into focus_rows.
+        rt.update(|s, tx| {
+            s.set_night_light_state(Some(4000), tx);
+            s.settle();
+        });
+        assert!(
+            rt.state
+                .focus_rows()
+                .iter()
+                .any(|r| r.contains(&FOCUS_NIGHT_LIGHT))
+        );
+        let night_h = rt.state.frame.expect("frame with night light").h;
+        assert_eq!(night_h, (base_h + MEDIA_H + SIDE_GAP).round());
+
+        // Toggle night light alternates between neutral (6000 K) and night_light_warm (4000 K).
+        rt.update(|s, _| s.toggle_night_light());
+        assert_eq!(rt.state.night_light, Some(NIGHT_LIGHT_NEUTRAL));
+        rt.update(|s, _| s.toggle_night_light());
+        assert_eq!(rt.state.night_light, Some(4000));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                NotchCommand::SetNightLight(NIGHT_LIGHT_NEUTRAL),
+                NotchCommand::SetNightLight(4000),
+            ]
+        );
+
+        // Left/Right arrows step colour temperature when FOCUS_NIGHT_LIGHT is focused.
+        sent.lock().unwrap().clear();
+        rt.update(|s, _| {
+            s.focus = FOCUS_NIGHT_LIGHT;
+        });
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: rune::Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.night_light, Some(3800));
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: rune::Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.night_light, Some(4000));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                NotchCommand::SetNightLight(3800),
+                NotchCommand::SetNightLight(4000),
+            ]
+        );
+
+        // Keyboard layout row increases height further and Enter on FOCUS_LAYOUT cycles layout.
+        sent.lock().unwrap().clear();
+        rt.update(|s, tx| {
+            s.set_keyboard_layout(
+                Some(LayoutSnap {
+                    short: "US".to_owned(),
+                    full: "English (US)".to_owned(),
+                    active: 0,
+                    count: 2,
+                }),
+                tx,
+            );
+            s.settle();
+        });
+        let layout_h = rt.state.frame.expect("frame with layout").h;
+        assert_eq!(
+            layout_h,
+            (base_h + MEDIA_H + SIDE_GAP + MEDIA_H + SECTION_GAP).round()
+        );
+        assert!(
+            rt.state
+                .focus_rows()
+                .iter()
+                .any(|r| r.contains(&FOCUS_LAYOUT))
+        );
+
+        rt.update(|s, _| {
+            s.focus = FOCUS_LAYOUT;
+        });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![NotchCommand::CycleKeyboardLayout]
+        );
     }
 }

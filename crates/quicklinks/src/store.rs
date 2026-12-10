@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -145,6 +144,37 @@ impl QuicklinkStore {
         self.recovered_from.as_ref()
     }
 
+    /// Adds `draft` from another collection (an import, another data folder) unless a quicklink
+    /// with the same name or link, ignoring case, is already here. An alias that's invalid or
+    /// already taken is dropped rather than refusing the link. Whether it was added.
+    pub fn merge_in(&mut self, mut draft: QuicklinkDraft, now_secs: i64) -> bool {
+        draft.name = draft.name.trim().to_owned();
+        draft.url_template = draft.url_template.trim().to_owned();
+        if draft.name.is_empty() || draft.url_template.is_empty() {
+            return false;
+        }
+        let dup = self.quicklinks.iter().any(|e| {
+            e.url_template.eq_ignore_ascii_case(&draft.url_template)
+                || e.name.eq_ignore_ascii_case(&draft.name)
+        });
+        if dup {
+            return false;
+        }
+        draft.alias = match validate_alias(&draft.alias) {
+            Ok(a)
+                if !a.is_empty()
+                    && !self
+                        .quicklinks
+                        .iter()
+                        .any(|e| e.alias.eq_ignore_ascii_case(&a)) =>
+            {
+                a
+            }
+            _ => String::new(),
+        };
+        self.create(draft, now_secs).is_ok()
+    }
+
     pub fn create(&mut self, draft: QuicklinkDraft, now_secs: i64) -> Result<Quicklink, String> {
         let (name, url, alias) = self.validate(&draft, None)?;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -285,21 +315,12 @@ impl QuicklinkStore {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(STORE_FILE);
-        let tmp = dir.join(format!("{STORE_FILE}.tmp"));
         let payload = PersistedQuicklinks {
             schema_version: SCHEMA_VERSION,
             settings: self.settings.clone(),
             quicklinks: self.quicklinks.clone(),
         };
-        let mut json = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
-        json.push(b'\n');
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(tmp, path)
+        launch_core::write_json_atomic(&dir.join(STORE_FILE), &payload)
     }
 }
 
@@ -351,7 +372,7 @@ mod tests {
     fn first_run_seeds_defaults_and_round_trips() {
         let dir = temp_dir("roundtrip");
         let mut store = QuicklinkStore::open(dir.clone());
-        assert_eq!(store.len(), 3, "defaults seeded");
+        assert_eq!(store.len(), default_quicklinks(0).len(), "defaults seeded");
         assert!(dir.join(STORE_FILE).exists(), "seed saved");
         let created = store
             .create(
@@ -370,7 +391,7 @@ mod tests {
         store.set_settings(settings.clone());
 
         let reopened = QuicklinkStore::open(dir.clone());
-        assert_eq!(reopened.len(), 4);
+        assert_eq!(reopened.len(), default_quicklinks(0).len() + 1);
         assert_eq!(reopened.get_by_id(&created.id), Some(&created));
         assert_eq!(reopened.settings(), &settings);
 
@@ -396,7 +417,11 @@ mod tests {
         let dir = temp_dir("corrupt");
         std::fs::write(dir.join(STORE_FILE), "{ not json").expect("write");
         let store = QuicklinkStore::open(dir.clone());
-        assert_eq!(store.len(), 3, "falls back to defaults");
+        assert_eq!(
+            store.len(),
+            default_quicklinks(0).len(),
+            "falls back to defaults"
+        );
         let backup = store.recovered_from().expect("backup path").clone();
         assert!(backup.exists());
         assert_eq!(

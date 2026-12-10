@@ -2,18 +2,21 @@ pub mod ai;
 pub mod notch;
 pub mod raycast_import;
 pub mod release;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod theme_file;
 
 pub use ai::{AiProviderPreset, AiSettings, DEFAULT_AI_RETENTION_DAYS, DEFAULT_AI_SYSTEM_PROMPT};
 pub use notch::{
-    DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment, NotchColorVariant,
-    NotchDisplays, NotchItem, NotchOpenOn, NotchPosition, NotchSettings, NotchTile, NotchWidget,
-    NotchWithoutNotch,
+    DEFAULT_NIGHT_LIGHT_KELVIN, DEFAULT_NOTCH_SHORTCUT, NOTCH_TILES, NOTCH_WIDGETS, NotchAlignment,
+    NotchColorVariant, NotchDisplays, NotchItem, NotchOpenOn, NotchPosition, NotchSettings,
+    NotchTile, NotchWidget, NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
+pub mod xdg;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +53,8 @@ impl ThemeRef {
     pub const GRAPHITE: &'static str = "Graphite";
     pub const LIGHT: &'static str = "Light";
     pub const NIGHT_CITY: &'static str = "NightCity";
+    /// Follows the desktop's theme (Omarchy, pywal, terminal colours, Hyprland's border); Linux.
+    pub const DESKTOP: &'static str = "Desktop";
     pub const BUNDLED: [&'static str; 5] = [
         Self::TOKYO_NIGHT,
         Self::ADVENTURE,
@@ -82,6 +87,30 @@ impl ThemeRef {
         Self(Self::NIGHT_CITY.to_owned())
     }
 
+    pub fn desktop() -> Self {
+        Self(Self::DESKTOP.to_owned())
+    }
+
+    /// "Desktop" (first source found) or "Desktop:<source>" (one source, e.g. `Desktop:gtk`).
+    pub fn is_desktop(&self) -> bool {
+        let prefix = self.0.get(..Self::DESKTOP.len()).unwrap_or("");
+        prefix.eq_ignore_ascii_case(Self::DESKTOP)
+            && matches!(
+                self.0.as_bytes().get(Self::DESKTOP.len()),
+                None | Some(b':')
+            )
+    }
+
+    /// The source key of a "Desktop:<source>" theme; `None` for plain "Desktop" and others.
+    pub fn desktop_source(&self) -> Option<&str> {
+        if !self.is_desktop() {
+            return None;
+        }
+        self.0
+            .get(Self::DESKTOP.len() + 1..)
+            .filter(|k| !k.is_empty())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -110,6 +139,7 @@ impl ThemeRef {
             "adventure" => Some((Self::adventure(), false)),
             "light" => Some((Self::light(), false)),
             "nightcity" | "night city" | "night-city" => Some((Self::night_city(), false)),
+            "desktop" => Some((Self::desktop(), false)),
             _ => Some((Self(trimmed.to_owned()), false)),
         }
     }
@@ -198,11 +228,26 @@ pub enum SystemCommand {
     EmptyTrash,
     QuitAllApps,
     HideAllApps,
+    /// Lock the screen (Linux: through logind or hyprlock).
+    LockScreen,
 }
 
 impl SystemCommand {
+    /// Offers ⇧↵ ("… Immediately"). Same set as [`Self::ends_session`].
     pub const fn supports_immediate(self) -> bool {
+        self.ends_session()
+    }
+
+    /// Ends the session or turns the machine off. macOS asks first itself; on Linux Launch
+    /// asks for a second ↵ instead.
+    pub const fn ends_session(self) -> bool {
         matches!(self, Self::LogOut | Self::Restart | Self::ShutDown)
+    }
+
+    /// Linux asks for a second ↵ before running it: the session-ending commands, and Quit All
+    /// Apps (it closes every window at once).
+    pub const fn confirms_on_linux(self) -> bool {
+        self.ends_session() || matches!(self, Self::QuitAllApps)
     }
 
     pub const fn primary_label(self) -> &'static str {
@@ -215,6 +260,7 @@ impl SystemCommand {
             Self::EmptyTrash => "Empty Trash",
             Self::QuitAllApps => "Quit All Apps",
             Self::HideAllApps => "Hide All Apps",
+            Self::LockScreen => "Lock Screen",
         }
     }
 
@@ -224,6 +270,44 @@ impl SystemCommand {
             Self::Restart => Some("Restart Immediately"),
             Self::ShutDown => Some("Shut Down Immediately"),
             _ => None,
+        }
+    }
+}
+
+/// Hyprland commands (Linux): open a list screen or run a quick compositor action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HyprCommand {
+    SwitchWindows,
+    KeyBindings,
+    Workspaces,
+    WindowActions,
+    KeyboardLayouts,
+    Wallpapers,
+    ConfigErrors,
+    ToggleScratchpad,
+    FocusWorkspace(u32),
+    ReloadConfig,
+    ToggleGaps,
+    ToggleAnimations,
+    ToggleNightLight { kelvin: u32 },
+}
+
+impl HyprCommand {
+    pub const fn primary_label(self) -> &'static str {
+        match self {
+            Self::SwitchWindows => "Switch Windows",
+            Self::KeyBindings => "Show Bindings",
+            Self::Workspaces => "Show Workspaces",
+            Self::WindowActions => "Window Actions",
+            Self::KeyboardLayouts => "Switch Layout",
+            Self::Wallpapers => "Choose Wallpaper",
+            Self::ConfigErrors => "Show Config",
+            Self::ToggleScratchpad => "Toggle Scratchpad",
+            Self::FocusWorkspace(_) => "Go to Workspace",
+            Self::ReloadConfig => "Reload Config",
+            Self::ToggleGaps => "Toggle Gaps",
+            Self::ToggleAnimations => "Toggle Animations",
+            Self::ToggleNightLight { .. } => "Toggle Night Light",
         }
     }
 }
@@ -279,6 +363,7 @@ pub enum Action {
     /// Ask for every macOS permission Launch needs and open Settings → Permissions.
     SetUpPermissions,
     SystemCommand(SystemCommand),
+    Hypr(HyprCommand),
 }
 
 static CLIPBOARD_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
@@ -482,6 +567,33 @@ impl WindowMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "default" => Some(WindowMode::Default),
             "compact" => Some(WindowMode::Compact),
+            _ => None,
+        }
+    }
+}
+
+/// How the launcher list looks. `Minimal` is the dense single list of walker / wofi / fuzzel:
+/// tight rows, no subtitles, section headers or footer, a small radius and an accent border.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherStyle {
+    #[default]
+    Standard,
+    Minimal,
+}
+
+impl LauncherStyle {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            LauncherStyle::Standard => "standard",
+            LauncherStyle::Minimal => "minimal",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(LauncherStyle::Standard),
+            "minimal" => Some(LauncherStyle::Minimal),
             _ => None,
         }
     }
@@ -761,7 +873,44 @@ pub fn default_clipboard_blacklist() -> Vec<String> {
     ]
 }
 
+/// Where apps are discovered: `.app` bundle folders on macOS, the XDG `applications`
+/// directories (`.desktop` entries) on Linux.
 pub fn default_app_search_paths() -> Vec<PathBuf> {
+    if cfg!(target_os = "linux") {
+        xdg_application_dirs()
+    } else {
+        macos_app_search_paths()
+    }
+}
+
+/// `$XDG_DATA_HOME/applications` then each `$XDG_DATA_DIRS/applications`, in precedence order.
+pub fn xdg_application_dirs() -> Vec<PathBuf> {
+    xdg_application_dirs_from(xdg::data_home(), std::env::var("XDG_DATA_DIRS").ok())
+}
+
+/// [`xdg_application_dirs`] from explicit values (the resolved data home, `$XDG_DATA_DIRS`).
+pub fn xdg_application_dirs_from(
+    data_home: Option<PathBuf>,
+    data_dirs: Option<String>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = data_home.into_iter().collect();
+    let data_dirs = data_dirs
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    dirs.extend(
+        data_dirs
+            .split(':')
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute()),
+    );
+    let mut seen = std::collections::HashSet::new();
+    dirs.into_iter()
+        .map(|d| d.join("applications"))
+        .filter(|d| seen.insert(d.clone()))
+        .collect()
+}
+
+fn macos_app_search_paths() -> Vec<PathBuf> {
     let mut paths = vec![
         PathBuf::from("/Applications"),
         PathBuf::from("/Applications/Utilities"),
@@ -807,6 +956,11 @@ pub struct UserPrefs {
     pub show_menu_bar: bool,
     pub text_scale: TextScale,
     pub window_mode: WindowMode,
+    pub launcher_style: LauncherStyle,
+    /// Linux: use Hyprland's active border colour (when set) as the accent.
+    pub hyprland_accent: bool,
+    /// Linux: follow Hyprland's corner rounding (launcher, notch) and outer gap (notch panel).
+    pub hyprland_shape: bool,
     pub window_position: WindowPosition,
     /// The launcher panel's width in points, set by dragging its side edges.
     pub launcher_width: u32,
@@ -825,6 +979,10 @@ pub struct UserPrefs {
     // Commands
     pub commands: BTreeMap<String, CommandPref>,
     pub app_search_paths: Vec<PathBuf>,
+    /// Folder that holds snippets, quicklinks and notes (Markdown); `None` keeps them in the data dir.
+    pub library_dir: Option<PathBuf>,
+    /// Linux: folder searched for wallpapers alongside the default places.
+    pub wallpaper_dir: Option<PathBuf>,
     // Advanced
     pub search_sensitivity: SearchSensitivity,
     pub show_suggestions: bool,
@@ -845,6 +1003,13 @@ pub struct UserPrefs {
 }
 
 impl UserPrefs {
+    /// Where snippets, quicklinks and notes live: the chosen data folder, else `data_dir`.
+    pub fn library_root(&self, data_dir: &Path) -> PathBuf {
+        self.library_dir
+            .clone()
+            .unwrap_or_else(|| data_dir.to_path_buf())
+    }
+
     pub fn command_pref(&self, id: &str) -> CommandPref {
         self.commands.get(id).cloned().unwrap_or_default()
     }
@@ -853,7 +1018,11 @@ impl UserPrefs {
 impl Default for UserPrefs {
     fn default() -> Self {
         Self {
-            theme: ThemeRef::tokyo_night(),
+            theme: if cfg!(target_os = "linux") {
+                ThemeRef::desktop()
+            } else {
+                ThemeRef::tokyo_night()
+            },
             theme_source: ThemeSource::Launch,
             match_system_appearance: false,
             theme_dark: ThemeRef::tokyo_night(),
@@ -870,6 +1039,9 @@ impl Default for UserPrefs {
             show_menu_bar: true,
             text_scale: TextScale::Default,
             window_mode: WindowMode::Default,
+            launcher_style: LauncherStyle::Standard,
+            hyprland_accent: true,
+            hyprland_shape: true,
             launcher_width: LAUNCHER_DEFAULT_WIDTH,
             window_position: WindowPosition::Cursor,
             pop_to_root_secs: 60,
@@ -883,6 +1055,8 @@ impl Default for UserPrefs {
             snippets_primary: ClipboardPrimaryAction::Paste,
             commands: BTreeMap::new(),
             app_search_paths: default_app_search_paths(),
+            library_dir: None,
+            wallpaper_dir: None,
             search_sensitivity: SearchSensitivity::Medium,
             show_suggestions: true,
             answer_cards: true,
@@ -1010,6 +1184,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let window_mode = json_str(obj, "window_mode")
         .and_then(WindowMode::from_id)
         .unwrap_or(defaults.window_mode);
+    let launcher_style = json_str(obj, "launcher_style")
+        .and_then(LauncherStyle::from_id)
+        .unwrap_or(defaults.launcher_style);
+    let hyprland_accent = json_bool(obj, "hyprland_accent").unwrap_or(defaults.hyprland_accent);
+    let hyprland_shape = json_bool(obj, "hyprland_shape").unwrap_or(defaults.hyprland_shape);
     let window_position = json_str(obj, "window_position")
         .and_then(WindowPosition::from_id)
         .unwrap_or(defaults.window_position);
@@ -1052,6 +1231,14 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let app_search_paths = json_string_vec(obj, "app_search_paths")
         .map(|v| v.into_iter().map(PathBuf::from).collect())
         .unwrap_or(defaults.app_search_paths);
+    let library_dir = json_str(obj, "library_dir")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let wallpaper_dir = json_str(obj, "wallpaper_dir")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
 
     let search_sensitivity = json_str(obj, "search_sensitivity")
         .and_then(SearchSensitivity::from_id)
@@ -1118,6 +1305,9 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         show_menu_bar,
         text_scale,
         window_mode,
+        launcher_style,
+        hyprland_accent,
+        hyprland_shape,
         window_position,
         launcher_width,
         pop_to_root_secs,
@@ -1131,6 +1321,8 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         snippets_primary,
         commands,
         app_search_paths,
+        library_dir,
+        wallpaper_dir,
         search_sensitivity,
         show_suggestions,
         answer_cards,
@@ -1168,6 +1360,9 @@ struct SettingsFile<'a> {
     show_menu_bar: bool,
     text_scale: TextScale,
     window_mode: WindowMode,
+    launcher_style: LauncherStyle,
+    hyprland_accent: bool,
+    hyprland_shape: bool,
     window_position: WindowPosition,
     launcher_width: u32,
     pop_to_root_secs: u32,
@@ -1181,6 +1376,10 @@ struct SettingsFile<'a> {
     snippets_primary: ClipboardPrimaryAction,
     commands: &'a BTreeMap<String, CommandPref>,
     app_search_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    library_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallpaper_dir: Option<String>,
     search_sensitivity: SearchSensitivity,
     show_suggestions: bool,
     answer_cards: bool,
@@ -1194,13 +1393,39 @@ struct SettingsFile<'a> {
     ai: &'a AiSettings,
 }
 
-/// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
-pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<()> {
+/// Writes `bytes` to `path` through `<file name>.tmp` beside it (synced, then renamed into
+/// place), so a crash never leaves a half-written file. Creates the parent directory.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    write_atomic_via(path, Path::new(&tmp), bytes)
+}
+
+/// [`write_atomic`] through a temporary file of the caller's choosing (same directory).
+pub fn write_atomic_via(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join("settings.json");
-    let tmp = dir.join("settings.json.tmp");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::File::create(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(tmp, path)
+}
+
+/// `value` as pretty-printed JSON with a trailing newline, through [`write_atomic`].
+pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let mut json = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    json.push(b'\n');
+    write_atomic(path, &json)
+}
+
+/// Atomically writes `prefs` to `<dir>/settings.json` using a temporary sibling file and rename.
+pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<()> {
     let payload = SettingsFile {
         schema_version: SETTINGS_SCHEMA_VERSION,
         theme: prefs.theme.as_str(),
@@ -1220,6 +1445,9 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         show_menu_bar: prefs.show_menu_bar,
         text_scale: prefs.text_scale,
         window_mode: prefs.window_mode,
+        launcher_style: prefs.launcher_style,
+        hyprland_accent: prefs.hyprland_accent,
+        hyprland_shape: prefs.hyprland_shape,
         window_position: prefs.window_position,
         launcher_width: clamp_launcher_width(prefs.launcher_width),
         pop_to_root_secs: prefs.pop_to_root_secs.min(86_400),
@@ -1237,6 +1465,14 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
+        library_dir: prefs
+            .library_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        wallpaper_dir: prefs
+            .wallpaper_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
         search_sensitivity: prefs.search_sensitivity,
         show_suggestions: prefs.show_suggestions,
         answer_cards: prefs.answer_cards,
@@ -1249,13 +1485,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         notch: &prefs.notch,
         ai: &prefs.ai,
     };
-    let mut body = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
-    body.push('\n');
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, path)
+    write_json_atomic(&dir.join("settings.json"), &payload)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1342,18 +1572,7 @@ pub fn load_recents(dir: &std::path::Path) -> RecentsStore {
 
 /// Atomically writes `store` to `<dir>/recents.json` using a temporary sibling file and rename.
 pub fn save_recents(dir: &std::path::Path, store: &RecentsStore) -> std::io::Result<()> {
-    use std::io::Write as _;
-
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join("recents.json");
-    let tmp = dir.join("recents.json.tmp");
-    let mut body = serde_json::to_string_pretty(store).map_err(std::io::Error::other)?;
-    body.push('\n');
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, path)
+    write_json_atomic(&dir.join("recents.json"), store)
 }
 
 #[cfg(test)]
@@ -1402,7 +1621,12 @@ mod prefs_tests {
     fn load_prefs_returns_tokyo_night_when_missing_or_corrupt() {
         let dir = temp_dir("missing");
         assert_eq!(load_prefs(&dir), UserPrefs::default());
-        assert_eq!(load_prefs(&dir).theme, ThemeRef::tokyo_night());
+        let expected = if cfg!(target_os = "linux") {
+            ThemeRef::desktop()
+        } else {
+            ThemeRef::tokyo_night()
+        };
+        assert_eq!(load_prefs(&dir).theme, expected);
 
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.json"), "{not valid json!!!").unwrap();
@@ -1477,6 +1701,9 @@ mod prefs_tests {
             show_menu_bar: false,
             text_scale: TextScale::Large,
             window_mode: WindowMode::Compact,
+            launcher_style: LauncherStyle::Minimal,
+            hyprland_accent: false,
+            hyprland_shape: false,
             window_position: WindowPosition::Top,
             launcher_width: 900,
             pop_to_root_secs: 300,
@@ -1490,6 +1717,8 @@ mod prefs_tests {
             snippets_primary: ClipboardPrimaryAction::Copy,
             commands,
             app_search_paths: vec![PathBuf::from("/Applications"), PathBuf::from("/opt/apps")],
+            library_dir: Some(PathBuf::from("/Users/me/Sync/Launch")),
+            wallpaper_dir: Some(PathBuf::from("/Users/me/Wallpapers")),
             search_sensitivity: SearchSensitivity::High,
             show_suggestions: false,
             answer_cards: false,
@@ -1979,18 +2208,49 @@ mod prefs_tests {
 
 pub struct DataDir;
 
+/// Where data lives without `LAUNCH_DATA_DIR`: `~/Library/Application Support/Launch` on
+/// macOS, `$XDG_DATA_HOME/launch` (`~/.local/share/launch`) on Linux.
+#[cfg(not(target_os = "linux"))]
+fn default_data_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("Launch")
+}
+
+#[cfg(target_os = "linux")]
+fn default_data_dir(home: &Path) -> PathBuf {
+    xdg::data_home_from(Some(home.to_path_buf()))
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("launch")
+}
+
+/// Clipboard history without `LAUNCH_DATA_DIR`: `~/Library/Logs/Launch/clipboard` on macOS,
+/// `$XDG_STATE_HOME/launch/clipboard` (`~/.local/state/launch/clipboard`) on Linux.
+#[cfg(not(target_os = "linux"))]
+fn default_clipboard_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Logs")
+        .join("Launch")
+        .join("clipboard")
+}
+
+#[cfg(target_os = "linux")]
+fn default_clipboard_dir(home: &Path) -> PathBuf {
+    xdg::state_home_from(Some(home.to_path_buf()))
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("launch")
+        .join("clipboard")
+}
+
 impl DataDir {
     /// Resolves Launch's local storage directory, preferring `LAUNCH_DATA_DIR`
-    /// so tests and dev builds never touch `~/Library/Application Support/Launch`.
+    /// so tests and dev builds never touch the real data folder.
     pub fn resolve_from(env_override: Option<&str>, home: Option<&str>) -> PathBuf {
         if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
             return PathBuf::from(dir);
         }
         if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
-            return PathBuf::from(home_dir)
-                .join("Library")
-                .join("Application Support")
-                .join("Launch");
+            return default_data_dir(Path::new(home_dir));
         }
         std::env::temp_dir().join("Launch")
     }
@@ -2003,17 +2263,14 @@ impl DataDir {
 
     /// Resolves Launch's ephemeral clipboard log directory, isolating under
     /// `<LAUNCH_DATA_DIR>/logs/clipboard` when `LAUNCH_DATA_DIR` is set and otherwise
-    /// targeting `~/Library/Logs/Launch/clipboard`.
+    /// targeting `~/Library/Logs/Launch/clipboard` (macOS) or
+    /// `~/.local/state/launch/clipboard` (Linux).
     pub fn resolve_clipboard_from(env_override: Option<&str>, home: Option<&str>) -> PathBuf {
         if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
             return PathBuf::from(dir).join("logs").join("clipboard");
         }
         if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
-            return PathBuf::from(home_dir)
-                .join("Library")
-                .join("Logs")
-                .join("Launch")
-                .join("clipboard");
+            return default_clipboard_dir(Path::new(home_dir));
         }
         std::env::temp_dir()
             .join("Launch")
@@ -2041,6 +2298,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_data_dirs_follow_xdg() {
+        let home = PathBuf::from("/home/u");
+        assert_eq!(
+            xdg::data_home_from(Some(home.clone())).map(|p| p.join("launch")),
+            Some(PathBuf::from("/home/u/.local/share/launch"))
+        );
+        assert_eq!(
+            xdg::state_home_from(Some(home.clone())).map(|p| p.join("launch").join("clipboard")),
+            Some(PathBuf::from("/home/u/.local/state/launch/clipboard"))
+        );
+        let data = DataDir::resolve_from(None, Some("/home/u"));
+        assert!(data.ends_with("launch") && !data.to_string_lossy().contains("Library"));
+        let clip = DataDir::resolve_clipboard_from(None, Some("/home/u"));
+        assert!(clip.ends_with("launch/clipboard"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
     fn data_dir_falls_back_to_macos_application_support_launch() {
         let resolved = DataDir::resolve_from(Some("   "), Some("/Users/example"));
         assert_eq!(
@@ -2068,6 +2344,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "linux"))]
     fn clipboard_dir_falls_back_to_macos_logs_launch() {
         let resolved = DataDir::resolve_clipboard_from(Some("   "), Some("/Users/example"));
         assert_eq!(

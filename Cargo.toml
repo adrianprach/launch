@@ -21,6 +21,7 @@ license = "MIT"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+flate2 = "1.1"
 launch-core = { path = "crates/core" }
 launch-ai = { path = "crates/ai" }
 launch-search = { path = "crates/search" }

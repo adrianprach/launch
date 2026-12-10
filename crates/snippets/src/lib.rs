@@ -161,6 +161,76 @@ pub fn now_unix_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The snippets seeded on first run: everyday text with each template feature shown once
+/// (date, time, clipboard, arguments, cursor, UUID), so the editor has examples to copy from.
+pub fn default_snippets(now_secs: i64) -> Vec<Snippet> {
+    let make = |id: &str, title: &str, keyword: &str, content: &str, tags: &[&str]| Snippet {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        keyword: keyword.to_owned(),
+        content: content.to_owned(),
+        shortcut: None,
+        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        pinned: false,
+        use_count: 0,
+        created_at_secs: now_secs,
+        updated_at_secs: now_secs,
+    };
+    vec![
+        make(
+            "snip-default-date",
+            "Today's Date",
+            ";date",
+            "{date}",
+            &["date"],
+        ),
+        make(
+            "snip-default-time",
+            "Current Time",
+            ";time",
+            "{time}",
+            &["date"],
+        ),
+        make(
+            "snip-default-datetime",
+            "Date and Time",
+            ";now",
+            "{datetime}",
+            &["date"],
+        ),
+        make(
+            "snip-default-signoff",
+            "Email Sign-off",
+            ";br",
+            "Best regards,\n{cursor-position}",
+            &["email"],
+        ),
+        make(
+            "snip-default-meeting",
+            "Meeting Notes",
+            ";meeting",
+            "## {argument name=\"topic\" default=\"Meeting\"} · {date:%b %d, %Y}\n\n\
+             Attendees:\n- \n\nNotes:\n- {cursor-position}\n\nAction items:\n- [ ] ",
+            &["notes", "template"],
+        ),
+        make(
+            "snip-default-codeblock",
+            "Clipboard as Code Block",
+            ";code",
+            "```\n{clipboard}\n```",
+            &["markdown"],
+        ),
+        make("snip-default-uuid", "New UUID", ";uuid", "{uuid}", &["dev"]),
+        make(
+            "snip-default-shrug",
+            "Shrug",
+            ";shrug",
+            "¯\\_(ツ)_/¯",
+            &["fun"],
+        ),
+    ]
+}
+
 pub fn sample_snippets() -> Vec<Snippet> {
     let base = 1_795_820_400_i64;
     vec![
@@ -248,6 +318,51 @@ mod tests {
             "launch-snippets-{label}-{}-{n}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn default_snippets_are_valid_and_render_fully() {
+        let defaults = default_snippets(1_000);
+        let mut keywords = HashSet::new();
+        let args = HashMap::new();
+        let now = fixed_now();
+        for snip in &defaults {
+            assert_eq!(
+                validate_keyword(&snip.keyword).ok().as_deref(),
+                Some(snip.keyword.as_str()),
+                "{}",
+                snip.title
+            );
+            assert!(
+                keywords.insert(snip.keyword.to_lowercase()),
+                "{}",
+                snip.keyword
+            );
+            let ctx = TemplateContext {
+                now: &now,
+                clipboard: Some("x"),
+                arguments: &args,
+            };
+            let out = render_template(&snip.content, &ctx);
+            assert!(!out.plain.contains('{'), "{}: {}", snip.title, out.plain);
+        }
+    }
+
+    #[test]
+    fn first_run_seeds_default_snippets_once() {
+        let dir = temp_dir("defaults");
+        let mut store = SnippetStore::open_with_defaults(dir.clone());
+        assert_eq!(store.items().len(), default_snippets(0).len());
+        let ids: Vec<String> = store.items().iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            assert!(store.delete(&id));
+        }
+        assert!(
+            SnippetStore::open_with_defaults(dir.clone())
+                .items()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn fixed_now() -> ZonedDateTime {

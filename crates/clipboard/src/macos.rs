@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -7,14 +7,16 @@ use launch_core::ClipboardOpGuard;
 
 use crate::{ClipboardCapture, ClipboardStore, now_unix_secs};
 
+#[cfg(not(target_os = "linux"))]
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
 const SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 struct WatcherControl {
-    stop: AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
     lock: Mutex<()>,
-    cvar: Condvar,
+    cvar: std::sync::Condvar,
 }
 
 #[derive(Default)]
@@ -48,13 +50,17 @@ impl SuppressSlot {
     }
 }
 
-/// Demand-driven macOS pasteboard watcher.
+/// Demand-driven clipboard watcher: polls the macOS pasteboard, or follows Wayland selection
+/// events on Linux (`wayland.rs`).
 /// Stops completely when disabled in Settings and exits cleanly on Drop.
 pub struct ClipboardWatcher {
+    #[cfg(not(target_os = "linux"))]
     control: Option<Arc<WatcherControl>>,
     join: Option<JoinHandle<()>>,
     suppress: Arc<SuppressSlot>,
     suppressed_change: Arc<AtomicIsize>,
+    #[cfg(target_os = "linux")]
+    cancel: Option<wl_clipboard_rs::watch::CancelHandle>,
 }
 
 impl Default for ClipboardWatcher {
@@ -66,10 +72,13 @@ impl Default for ClipboardWatcher {
 impl ClipboardWatcher {
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_os = "linux"))]
             control: None,
             join: None,
             suppress: Arc::new(SuppressSlot::default()),
             suppressed_change: Arc::new(AtomicIsize::new(isize::MIN)),
+            #[cfg(target_os = "linux")]
+            cancel: None,
         }
     }
 
@@ -101,6 +110,41 @@ impl ClipboardWatcher {
             return;
         }
 
+        #[cfg(target_os = "linux")]
+        {
+            let suppress = Arc::clone(&self.suppress);
+            let config_store = Arc::clone(&store);
+            let skip_concealed = move || {
+                config_store
+                    .lock()
+                    .map(|s| s.config().skip_concealed)
+                    .unwrap_or(true)
+            };
+            let on_capture = move |capture: ClipboardCapture| {
+                if !ClipboardOpGuard::is_suppressed() && ingest_capture(capture, &store, &suppress)
+                {
+                    revision.fetch_add(1, Ordering::AcqRel);
+                    on_change();
+                }
+            };
+            if let Some((cancel, join)) = crate::wayland::spawn(skip_concealed, on_capture) {
+                self.cancel = Some(cancel);
+                self.join = Some(join);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.start_polling(store, revision, on_change);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_polling<F>(
+        &mut self,
+        store: Arc<Mutex<ClipboardStore>>,
+        revision: Arc<AtomicU64>,
+        on_change: F,
+    ) where
+        F: Fn() + Send + 'static,
+    {
         let control = Arc::new(WatcherControl::default());
         let ctl = Arc::clone(&control);
         let suppress = Arc::clone(&self.suppress);
@@ -137,22 +181,7 @@ impl ClipboardWatcher {
                         continue;
                     };
 
-                    let changed = {
-                        let Ok(mut st) = store.lock() else {
-                            continue;
-                        };
-                        let preview_fp = preview_fingerprint(&capture);
-                        if preview_fp
-                            .as_deref()
-                            .is_some_and(|fp| suppress.take_if_matches(fp))
-                        {
-                            false
-                        } else {
-                            st.ingest(capture, now_unix_secs()).is_some()
-                        }
-                    };
-
-                    if changed {
+                    if ingest_capture(capture, &store, &suppress) {
                         revision.fetch_add(1, Ordering::AcqRel);
                         on_change();
                     }
@@ -167,6 +196,11 @@ impl ClipboardWatcher {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        #[cfg(not(target_os = "linux"))]
         if let Some(ctl) = self.control.take() {
             ctl.stop.store(true, Ordering::Release);
             ctl.cvar.notify_all();
@@ -181,6 +215,26 @@ impl Drop for ClipboardWatcher {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Saves `capture` unless Launch itself just wrote it (`suppress_fingerprint`); whether the
+/// history changed.
+fn ingest_capture(
+    capture: ClipboardCapture,
+    store: &Mutex<ClipboardStore>,
+    suppress: &SuppressSlot,
+) -> bool {
+    let Ok(mut st) = store.lock() else {
+        return false;
+    };
+    let preview_fp = preview_fingerprint(&capture);
+    if preview_fp
+        .as_deref()
+        .is_some_and(|fp| suppress.take_if_matches(fp))
+    {
+        return false;
+    }
+    st.ingest(capture, now_unix_secs()).is_some()
 }
 
 fn preview_fingerprint(capture: &ClipboardCapture) -> Option<String> {
@@ -539,13 +593,12 @@ mod imp {
 mod imp {
     use std::path::{Path, PathBuf};
 
-    use crate::ClipboardCapture;
-
     pub fn current_change_count() -> isize {
         0
     }
 
-    pub fn read_pasteboard_capture(_skip_concealed: bool) -> Option<ClipboardCapture> {
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_pasteboard_capture(_skip_concealed: bool) -> Option<crate::ClipboardCapture> {
         None
     }
 
@@ -577,6 +630,7 @@ pub use imp::{
     write_png_to_pasteboard, write_text_to_pasteboard,
 };
 
+#[cfg(not(target_os = "linux"))]
 fn read_pasteboard_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
     imp::read_pasteboard_capture(skip_concealed)
 }
