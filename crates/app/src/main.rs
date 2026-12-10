@@ -7772,6 +7772,8 @@ fn main() {
                 }),
                 ("quick-ai", ai_view::load_ai_chat_scene),
                 ("quick-ai-error", ai_view::load_ai_error_scene),
+                ("quick-ai-markdown", ai_view::load_ai_markdown_scene),
+                ("quick-ai-streaming", ai_view::load_ai_streaming_scene),
                 ("quick-ai-history", ai_view::load_ai_history_scene),
                 (
                     "quick-ai-history-pinned-empty",

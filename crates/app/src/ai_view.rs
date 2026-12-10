@@ -14,9 +14,11 @@ use launch_ai::{
 };
 use nucleo_matcher::{Config, Matcher};
 use rune::{
-    Align, Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text, text_input,
+    Align, Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
+    spacer, text, text_input,
 };
+
+use rune_kit::{Markdown, MarkdownStyle};
 
 use crate::icons::{self, Glyph};
 use crate::theme::Palette;
@@ -1048,6 +1050,7 @@ fn header_pill(
 
 fn render_turn_block(
     turn: &AiTurn,
+    index: usize,
     is_last: bool,
     is_streaming: bool,
     scale: f32,
@@ -1143,7 +1146,13 @@ fn render_turn_block(
             .px(4.0)
             .gap(8.0)
             .child(meta)
-            .into_response_body(&turn.response, scale, p),
+            .into_response_body(
+                &turn.response,
+                index,
+                is_last && is_streaming && turn.error.is_none(),
+                scale,
+                p,
+            ),
     );
     if !is_last {
         block = block.pb(4.0);
@@ -1152,28 +1161,152 @@ fn render_turn_block(
 }
 
 trait ResponseBodyExt {
-    fn into_response_body(self, body: &str, scale: f32, p: &Palette) -> El;
+    fn into_response_body(
+        self,
+        body: &str,
+        index: usize,
+        streaming: bool,
+        scale: f32,
+        p: &Palette,
+    ) -> El;
 }
 
 impl ResponseBodyExt for El {
-    fn into_response_body(self, body: &str, scale: f32, p: &Palette) -> El {
+    fn into_response_body(
+        self,
+        body: &str,
+        index: usize,
+        streaming: bool,
+        scale: f32,
+        p: &Palette,
+    ) -> El {
         if body.is_empty() {
             return self;
         }
-        let font = 13.5 * scale;
-        let (spans, strikes, fills) = crate::notes_view::markdown_decorations(body, font, p);
-        self.child(
-            text(body.to_owned())
-                .font(TextStyle::new(font, 400.0).lh((font * 1.5).round()))
-                .color(p.text)
-                .wrap()
-                .w_full()
-                .selectable(true)
-                .spans(spans)
-                .strikes(strikes)
-                .line_fills(fills),
-        )
+        self.child(render_markdown_answer(body, index, streaming, scale, p))
     }
+}
+
+/// A reply drawn as Markdown (headings, lists, quotes, tables, links, syntax-coloured code)
+/// instead of its source. Partial text while streaming is fine: an unclosed fence is a code
+/// block that keeps growing. Selecting and copying still copies the Markdown source.
+fn render_markdown_answer(
+    body: &str,
+    index: usize,
+    streaming: bool,
+    scale: f32,
+    p: &Palette,
+) -> El {
+    let (muted, faint, border, hover, surface) =
+        (p.text_muted, p.text_faint, p.border, p.hover, p.surface);
+    Markdown::new(body)
+        .style(markdown_style(scale, p))
+        .streaming(streaming)
+        .selectable(true)
+        .scroll_wide(true)
+        // Rune's Open Link menu opens through `open_url`, which runs `xdg-open` as Launch's own
+        // child on Linux; links open through `open_web_link` instead.
+        .link_menu(!cfg!(target_os = "linux"))
+        .on_link_tx(|_: &mut Launcher, url: &str, tx: &mut Tx| {
+            if is_web_link(url) {
+                crate::open_web_link(tx, url);
+            }
+        })
+        .code_frame(move |card, code| {
+            let source = code.source.to_owned();
+            let language = code.language.unwrap_or("").to_owned();
+            let copy = row()
+                .key(format!("ai-code-copy-{index}-{}", code.index))
+                .role("button")
+                .label("Copy code")
+                .h((22.0 * scale).round())
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(surface)
+                .border(1.0, border)
+                .hover(hover)
+                .on_press_tx(move |s: &mut Launcher, tx: &mut Tx| {
+                    tx.copy(source.clone());
+                    s.ai.flash = Some("Copied code".to_owned());
+                })
+                .child(icons::render_glyph(
+                    Glyph::Clipboard,
+                    (11.0 * scale).round(),
+                    muted,
+                ))
+                .child(
+                    text("Copy")
+                        .font(TextStyle::new(11.0 * scale, 500.0))
+                        .color(muted),
+                );
+            col()
+                .key(format!("ai-code-{index}-{}", code.index))
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .px(2.0)
+                        .child(
+                            text(language)
+                                .font(TextStyle::new(11.0 * scale, 500.0).family(Family::Mono))
+                                .color(faint),
+                        )
+                        .child(spacer())
+                        .child(copy),
+                )
+                .child(card)
+        })
+        .render(&markdown_style(scale, p))
+        .key(format!("ai-md-{index}"))
+}
+
+/// Only web and mail links open from an answer (never `file:` or app schemes).
+fn is_web_link(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+}
+
+/// The answer's look from the current theme: body text at the chat's size, code in the mono
+/// face on the theme's surface, accent links.
+fn markdown_style(scale: f32, p: &Palette) -> MarkdownStyle {
+    let body = 13.5 * scale;
+    let heading = |size: f32, weight: f32| {
+        TextStyle::new(body * size, weight).lh((body * size * 1.35).round())
+    };
+    MarkdownStyle::neutral(p.dark)
+        .text(p.text)
+        .muted(p.text_muted)
+        .link(p.accent)
+        .link_underline(p.accent.alpha(0.45))
+        .link_hover(p.accent)
+        .inline_code_bg(p.surface)
+        .inline_code_text(p.text)
+        .code_block(p.surface, p.border)
+        .code_block_text(p.text)
+        .plain_code_text(p.text)
+        .code_block_radius(8.0)
+        .quote(p.border, 3.0, 12.0, p.text_muted)
+        .rule(p.separator)
+        .table(p.border, p.surface)
+        .table_rules(p.separator)
+        .table_header_text(p.text)
+        .table_scroll_bar(p.border, p.text_faint)
+        .selection(p.accent.alpha(0.28))
+        .body_font(TextStyle::new(body, 400.0).lh((body * 1.5).round()))
+        .heading_font(1, heading(1.4, 650.0))
+        .heading_font(2, heading(1.22, 650.0))
+        .heading_font(3, heading(1.08, 600.0))
+        .code_block_font(
+            TextStyle::new(12.5 * scale, 400.0)
+                .lh((12.5 * scale * 1.55).round())
+                .family(Family::Mono),
+        )
 }
 
 fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
@@ -1254,6 +1387,7 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
         for (idx, turn) in conv.turns.iter().enumerate() {
             thread = thread.child(render_turn_block(
                 turn,
+                idx,
                 idx == last_idx,
                 is_streaming,
                 scale,
@@ -1714,7 +1848,14 @@ fn render_ai_history_preview(s: &Launcher, now: i64, scale: f32, p: &Palette) ->
     let mut turns_col = col().w_full().padding(16.0).gap(12.0);
     let last_idx = conv.turns.len().saturating_sub(1);
     for (idx, turn) in conv.turns.iter().enumerate() {
-        turns_col = turns_col.child(render_turn_block(turn, idx == last_idx, false, scale, p));
+        turns_col = turns_col.child(render_turn_block(
+            turn,
+            idx,
+            idx == last_idx,
+            false,
+            scale,
+            p,
+        ));
     }
 
     let info_row = |label: &str, value: String| {
@@ -1791,6 +1932,86 @@ pub(crate) fn load_ai_chat_scene(s: &mut Launcher) {
     s.enter_ai_mode(None, None);
 }
 
+/// A single-turn conversation for the Markdown scenes.
+fn markdown_scene_conversation(now: i64, prompt: &str, response: &str) -> AiConversation {
+    AiConversation {
+        id: "ai-md-scene".to_owned(),
+        title: prompt.to_owned(),
+        model: "gpt-4o-mini".to_owned(),
+        pinned: false,
+        turns: vec![AiTurn {
+            prompt: prompt.to_owned(),
+            response: response.to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            error: None,
+            created_at_secs: now - 30,
+        }],
+        created_at_secs: now - 30,
+        updated_at_secs: now - 30,
+    }
+}
+
+fn load_markdown_scene(s: &mut Launcher, conversation: AiConversation) {
+    let fixed = scene_now_zoned();
+    s.fixed_now = Some(fixed);
+    s.prefs.theme = launch_core::ThemeRef::tokyo_night();
+    s.prefs.ai.enabled = true;
+    *s.ai.store.lock().unwrap_or_else(|e| e.into_inner()) =
+        AiConversationStore::in_memory(vec![conversation.clone()]);
+    s.ai.active = Some(conversation);
+    s.enter_ai_mode(None, None);
+}
+
+/// Headless scene: a reply using most of Markdown (headings, numbered and nested lists, a
+/// quote, a table, a link, a rule and code).
+pub(crate) fn load_ai_markdown_scene(s: &mut Launcher) {
+    let now = scene_now_zoned().timestamp().as_second();
+    load_markdown_scene(
+        s,
+        markdown_scene_conversation(
+            now,
+            "Compare Vec and VecDeque",
+            "## Vec vs VecDeque\n\n\
+             Both are growable, but they suit different access patterns.\n\n\
+             1. **`Vec<T>`**: one contiguous buffer.\n   \
+             - Fast push/pop at the *end*\n   \
+             - Cheapest iteration\n\
+             2. **`VecDeque<T>`**: a ring buffer.\n   \
+             - Fast push/pop at *both* ends\n\n\
+             | Operation | `Vec` | `VecDeque` |\n\
+             | --- | --- | --- |\n\
+             | push back | O(1)* | O(1)* |\n\
+             | push front | O(n) | O(1)* |\n\
+             | index | O(1) | O(1) |\n\n\
+             > *Amortized: an occasional push reallocates.\n\n\
+             ---\n\n\
+             ### When to switch\n\n\
+             Reach for `VecDeque` for queues; see the [std docs](https://doc.rust-lang.org/std/collections/struct.VecDeque.html).\n\n\
+             ```rust\nuse std::collections::VecDeque;\n\n\
+             let mut q = VecDeque::from([1, 2, 3]);\nq.push_front(0);\nassert_eq!(q.pop_back(), Some(3));\n```\n",
+        ),
+    );
+}
+
+/// Headless scene: a reply cut off mid-stream inside an unclosed code fence.
+pub(crate) fn load_ai_streaming_scene(s: &mut Launcher) {
+    let now = scene_now_zoned().timestamp().as_second();
+    load_markdown_scene(
+        s,
+        markdown_scene_conversation(
+            now,
+            "Show a Python retry decorator",
+            "Here's a small **retry** decorator:\n\n\
+             ```python\nimport time\n\ndef retry(times=3, delay=0.5):\n    def wrap(fn):\n        \
+             def inner(*args, **kwargs):\n            for attempt in range(times):\n                try:\n",
+        ),
+    );
+    s.ai.streaming = Some(ActiveStream {
+        generation: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+}
+
 /// Headless scene: Quick AI error state (mirrors Raycast's error-tinted prompt card + red error).
 pub(crate) fn load_ai_error_scene(s: &mut Launcher) {
     let fixed = scene_now_zoned();
@@ -1848,4 +2069,19 @@ pub(crate) fn load_ai_history_pinned_empty_scene(s: &mut Launcher) {
         }
     }
     s.set_ai_history_filter(AiHistoryFilter::Pinned);
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::is_web_link;
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        assert!(is_web_link("https://example.com"));
+        assert!(is_web_link("HTTP://example.com"));
+        assert!(is_web_link("mailto:a@b.c"));
+        assert!(!is_web_link("file:///etc/passwd"));
+        assert!(!is_web_link("javascript:alert(1)"));
+        assert!(!is_web_link("raycast://x"));
+    }
 }

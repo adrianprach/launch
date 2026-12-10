@@ -25,6 +25,7 @@ launch-macos-ffi = { workspace = true }
 jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
 rune = { workspace = true }
+rune-kit = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
