@@ -81,6 +81,46 @@ impl AiProviderPreset {
     }
 }
 
+/// A ready-made Quick AI request about a piece of text (Clipboard History → ⌘K): its `name` in
+/// the action list and the `prompt` sent with the text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiPreset {
+    pub name: String,
+    pub prompt: String,
+}
+
+impl AiPreset {
+    pub fn new(name: &str, prompt: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            prompt: prompt.to_owned(),
+        }
+    }
+}
+
+/// At most this many presets are kept.
+pub const MAX_AI_PRESETS: usize = 20;
+
+/// The presets a new install starts with; the user can edit, remove or add to them.
+pub fn default_ai_presets() -> Vec<AiPreset> {
+    vec![
+        AiPreset::new(
+            "Summarize",
+            "Summarize this text in a few short bullet points.",
+        ),
+        AiPreset::new("Explain", "Explain this clearly and briefly."),
+        AiPreset::new(
+            "Fix Spelling & Grammar",
+            "Fix the spelling and grammar of this text. Keep its meaning, tone and formatting. \
+             Reply with the corrected text only.",
+        ),
+        AiPreset::new(
+            "Translate to English",
+            "Translate this text to English. Reply with the translation only.",
+        ),
+    ]
+}
+
 fn default_true() -> bool {
     true
 }
@@ -117,6 +157,9 @@ pub struct AiSettings {
     pub save_history: bool,
     #[serde(default = "default_retention_days")]
     pub retention_days: u32,
+    /// Ready-made requests offered on Clipboard History entries.
+    #[serde(default = "default_ai_presets")]
+    pub presets: Vec<AiPreset>,
 }
 
 impl Default for AiSettings {
@@ -129,6 +172,7 @@ impl Default for AiSettings {
             system_prompt: default_system_prompt(),
             save_history: true,
             retention_days: default_retention_days(),
+            presets: default_ai_presets(),
         }
     }
 }
@@ -150,6 +194,13 @@ impl AiSettings {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_owned();
         self.model = self.model.trim().to_owned();
         self.retention_days = self.retention_days.min(3_650);
+        for preset in &mut self.presets {
+            preset.name = preset.name.trim().to_owned();
+            preset.prompt = preset.prompt.trim().to_owned();
+        }
+        self.presets
+            .retain(|p| !p.name.is_empty() && !p.prompt.is_empty());
+        self.presets.truncate(MAX_AI_PRESETS);
         self
     }
 }
@@ -177,6 +228,26 @@ mod tests {
         assert!(!AiProviderPreset::Custom.requires_api_key());
         assert!(AiProviderPreset::OpenRouter.requires_api_key());
         assert!(AiProviderPreset::Gemini.requires_api_key());
+    }
+
+    #[test]
+    fn presets_default_and_clean_up() {
+        let def = AiSettings::default();
+        assert_eq!(def.presets, default_ai_presets());
+        // Older settings without presets get the defaults; a saved empty list stays empty.
+        let old: AiSettings = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(old.presets, default_ai_presets());
+        let none: AiSettings = serde_json::from_str(r#"{"presets": []}"#).unwrap();
+        assert!(none.presets.is_empty());
+        let messy: AiSettings = serde_json::from_str(
+            r#"{"presets": [{"name": " Shorten ", "prompt": " Make it shorter. "},
+                            {"name": "", "prompt": "x"}, {"name": "y", "prompt": " "}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            messy.sanitized().presets,
+            vec![AiPreset::new("Shorten", "Make it shorter.")]
+        );
     }
 
     #[test]

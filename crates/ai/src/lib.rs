@@ -14,7 +14,7 @@ pub use client::{
 pub use key_store::{KEY_FILE, has_api_key, load_api_key, save_api_key};
 pub use store::{
     AiConversation, AiConversationStore, AiTurn, MAX_CONVERSATIONS, STORE_FILE, UNTITLED,
-    derive_title, sample_conversations,
+    derive_title, prompt_with_context, sample_conversations,
 };
 
 pub fn now_unix_secs() -> i64 {

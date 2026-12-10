@@ -4733,6 +4733,21 @@ fn move_snippet_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
     }
 }
 
+/// Text and link entries can be sent to Quick AI (images and files can't).
+fn clip_can_ask_ai(item: &ClipboardItem) -> bool {
+    matches!(item.kind, ClipboardKind::Text | ClipboardKind::Link)
+        && !item.content.trim().is_empty()
+}
+
+/// Opens Quick AI about the picked Clipboard History entry (`preset`: send that one now).
+fn ask_ai_about_picked_clip(s: &mut Launcher, preset: Option<usize>, tx: &mut Tx) {
+    let Some(item) = s.selected_clipboard_item().filter(clip_can_ask_ai) else {
+        return;
+    };
+    s.action_panel.close();
+    s.ask_ai_about_text(&item.content, preset, tx);
+}
+
 pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if is_cmd_char(ev, 'k') {
         s.toggle_action_panel(tx);
@@ -4764,6 +4779,10 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
     }
     if is_cmd_char(ev, 'p') {
         s.toggle_pin_selected_clipboard();
+        return true;
+    }
+    if is_cmd_shift_char(ev, 'a') {
+        ask_ai_about_picked_clip(s, None, tx);
         return true;
     }
     if is_cmd_char(ev, 'y') {
@@ -5077,6 +5096,8 @@ enum PanelActionId {
     ClipCopy,
     ClipPaste,
     ClipTogglePin,
+    /// Quick AI about the picked entry: `None` waits for a question, `Some(i)` sends preset `i`.
+    ClipAskAi(Option<usize>),
     ClipPreview,
     ClipQuickLook,
     ClipOpenUrl(String),
@@ -5560,6 +5581,24 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                     keycaps: &["⌘", "Y"],
                     destructive: false,
                 });
+                if clip_can_ask_ai(&item) {
+                    actions.push(PanelActionItem {
+                        id: PanelActionId::ClipAskAi(None),
+                        group: 1,
+                        label: "Ask AI…".to_owned(),
+                        keycaps: &["⌘", "⇧", "A"],
+                        destructive: false,
+                    });
+                    for (i, preset) in s.prefs.ai.presets.iter().enumerate() {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::ClipAskAi(Some(i)),
+                            group: 1,
+                            label: format!("AI: {}", preset.name),
+                            keycaps: &[],
+                            destructive: false,
+                        });
+                    }
+                }
                 if item.kind == ClipboardKind::Link {
                     actions.push(PanelActionItem {
                         id: PanelActionId::ClipOpenUrl(item.content.clone()),
@@ -5775,6 +5814,9 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         }
         PanelActionId::ClipTogglePin => {
             s.toggle_pin_selected_clipboard();
+        }
+        PanelActionId::ClipAskAi(preset) => {
+            ask_ai_about_picked_clip(s, preset, tx);
         }
         PanelActionId::ClipPreview => {
             s.preview_selected_clipboard(tx);
@@ -7441,6 +7483,13 @@ fn main() {
                     st.ai_ui.model = rune::TextEdit::new(&st.prefs.ai.model);
                     st.ai_ui.api_key = rune::TextEdit::new("sk-launch-demo-key").secure();
                     st.ai_ui.system_prompt = rune::TextEdit::new(&st.prefs.ai.system_prompt);
+                    st.ai_ui.presets = st
+                        .prefs
+                        .ai
+                        .presets
+                        .iter()
+                        .map(|p| (rune::TextEdit::new(&p.name), rune::TextEdit::new(&p.prompt)))
+                        .collect();
                     st.ai_ui.key_present = true;
                     st.ai_ui.loaded = true;
                 }),
@@ -7774,6 +7823,11 @@ fn main() {
                 ("quick-ai-error", ai_view::load_ai_error_scene),
                 ("quick-ai-markdown", ai_view::load_ai_markdown_scene),
                 ("quick-ai-streaming", ai_view::load_ai_streaming_scene),
+                ("quick-ai-clipboard", ai_view::load_ai_clipboard_scene),
+                (
+                    "quick-ai-clipboard-turn",
+                    ai_view::load_ai_clipboard_turn_scene,
+                ),
                 ("quick-ai-history", ai_view::load_ai_history_scene),
                 (
                     "quick-ai-history-pinned-empty",
