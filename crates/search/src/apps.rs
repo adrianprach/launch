@@ -140,7 +140,7 @@ pub fn filter_items_with_options(
     let min_score = min_score_for(sensitivity, query_chars);
     let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
     let mut buf = Vec::new();
-    let mut scored: Vec<(u32, u8, usize, usize)> = items
+    let mut scored: Vec<(u32, u8, bool, usize, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
@@ -203,7 +203,11 @@ pub fn filter_items_with_options(
                     (None, None) => return None,
                 }
             };
-            Some((best, tier, item.title.len(), idx))
+            // Snippets sit below apps, commands and quicklinks that match just as
+            // well (same name, same keyword); typing a snippet's exact keyword or
+            // alias still puts it above fuzzy matches.
+            let snippet = item.kind == ItemKind::Snippet;
+            Some((best, tier, snippet, item.title.len(), idx))
         })
         .collect();
 
@@ -211,12 +215,13 @@ pub fn filter_items_with_options(
         b.1.eq(&0)
             .cmp(&a.1.eq(&0))
             .then_with(|| b.1.eq(&1).cmp(&a.1.eq(&1)))
+            .then_with(|| a.2.cmp(&b.2))
             .then_with(|| b.0.cmp(&a.0))
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
-    scored.into_iter().map(|(_, _, _, idx)| idx).collect()
+    scored.into_iter().map(|(_, _, _, _, idx)| idx).collect()
 }
 
 pub fn filter_items(matcher: &mut Matcher, items: &[SearchItem], query: &str) -> Vec<usize> {
