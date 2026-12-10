@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install Launch on Arch Linux (Hyprland first). Builds from source.
 #
-# One-liner (after this branch is on GitHub):
-#   curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/linux-support/packaging/linux/install-arch.sh | bash
+# One-liner:
+#   curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/main/packaging/linux/install-arch.sh | bash
 #
 # From a clone:
 #   ./packaging/linux/install-arch.sh
@@ -10,9 +10,11 @@
 # Env:
 #   LAUNCH_PREFIX   install root (default: ~/.local)
 #   LAUNCH_REPO     git URL (default: https://github.com/adrianprach/launch.git)
-#   LAUNCH_REF      branch/tag/commit (default: linux-support)
+#   LAUNCH_REF      branch/tag/commit (default: main)
 #   LAUNCH_SRC      existing checkout to build (skips clone)
 #   LAUNCH_SKIP_DEPS=1  skip pacman installs
+#   LAUNCH_NO_UPGRADE=1 install missing packages without `pacman -Syu` first (only safe when
+#                       the system was upgraded recently; a stale package list gives 404s)
 set -euo pipefail
 
 PREFIX="${LAUNCH_PREFIX:-$HOME/.local}"
@@ -23,7 +25,7 @@ ICON_512="$ICON_HICOLOR/512x512/apps"
 ICON_SCALABLE="$ICON_HICOLOR/scalable/apps"
 SHARE_LAUNCH="$PREFIX/share/launch"
 REPO_URL="${LAUNCH_REPO:-https://github.com/adrianprach/launch.git}"
-REPO_REF="${LAUNCH_REF:-linux-support}"
+REPO_REF="${LAUNCH_REF:-main}"
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -43,18 +45,55 @@ install_deps() {
     [[ "${LAUNCH_SKIP_DEPS:-0}" == "1" ]] && return 0
     need_cmd pacman
     need_cmd sudo
-    log "Installing build and runtime packages"
     # clang/pkgconf/openssl/wayland-protocols: Rust + native-tls + wl-clipboard-rs.
     # wayland/libxkbcommon/mesa: Rune. xdg-desktop-portal-gtk: Settings → Data folder
     # (xdph has no file chooser). pipewire-pulse: notch volume over PulseAudio protocol.
-    sudo pacman -S --needed --noconfirm \
-        base-devel git curl clang pkgconf openssl wayland-protocols \
-        rustup \
-        wayland libxkbcommon mesa vulkan-icd-loader fontconfig \
-        dbus xdg-desktop-portal xdg-desktop-portal-gtk \
-        xdg-desktop-portal-hyprland \
-        pipewire pipewire-pulse \
+    local wanted=(
+        base-devel git curl clang pkgconf openssl wayland-protocols
+        wayland libxkbcommon mesa vulkan-icd-loader fontconfig
+        dbus xdg-desktop-portal xdg-desktop-portal-gtk
+        xdg-desktop-portal-hyprland
+        pipewire pipewire-pulse
         hyprland
+    )
+    # A Rust toolchain from anywhere (rustup.rs, the `rust` package) is fine; only add
+    # rustup when there's none, since it conflicts with the `rust` package.
+    command -v cargo >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1 || wanted+=(rustup)
+
+    # Only what's missing: `pacman -T` prints the ones not installed.
+    local missing=()
+    mapfile -t missing < <(pacman -T "${wanted[@]}" || true)
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        log "Build and runtime packages already installed"
+        return 0
+    fi
+
+    # Under `curl … | bash` stdin is this script, so prompts must read the terminal.
+    local tty_args=()
+    if [[ -r /dev/tty ]] && { : </dev/tty; } 2>/dev/null; then
+        tty_args=(--confirm)
+        exec 3</dev/tty
+    else
+        tty_args=(--noconfirm)
+        exec 3</dev/null
+    fi
+
+    # Arch doesn't support partial upgrades: installing from a stale package list asks the
+    # mirror for versions it has already deleted (404). Sync and upgrade first.
+    local sync=(-Syu)
+    local note="syncs and upgrades the system first"
+    if [[ "${LAUNCH_NO_UPGRADE:-0}" == "1" ]]; then
+        sync=(-S)
+        note="no upgrade"
+    fi
+    log "Installing ${missing[*]} (pacman ${sync[*]}: $note)"
+    if ! sudo pacman "${sync[@]}" --needed "${tty_args[@]}" "${missing[@]}" <&3; then
+        exec 3<&-
+        die "pacman failed. If packages 404, your mirrors may be out of date: run
+  sudo pacman -Syu
+(or refresh /etc/pacman.d/mirrorlist) and run this installer again."
+    fi
+    exec 3<&-
 }
 
 ensure_rust() {
@@ -139,7 +178,16 @@ Installed:
   binds:   $SHARE_LAUNCH/hyprland-binds.example.conf
   data:    \${XDG_DATA_HOME:-\$HOME/.local/share}/launch
 
-Add to your Hyprland config (see the example file above):
+Add the binds to your Hyprland config.
+
+Hyprland 0.57+ (Lua, ~/.config/hypr/hyprland.lua):
+
+  hl.bind("ALT + SPACE", hl.dsp.exec_cmd("launch --toggle"))
+  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd("launch --clipboard"))
+  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd("launch --snippets"))
+  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd("launch --panel"))
+
+Older Hyprland (hyprland.conf; window rules in the example file above):
 
   bind = ALT, SPACE, exec, launch --toggle
   bind = ALT SHIFT, V, exec, launch --clipboard
@@ -147,12 +195,9 @@ Add to your Hyprland config (see the example file above):
   bind = ALT SHIFT, P, exec, launch --panel
   exec-once = launch
 
-  windowrulev2 = float, class:^(dev\\.launch\\.app)$
-  windowrulev2 = center, class:^(dev\\.launch\\.app)$
-  windowrulev2 = pin, class:^(dev\\.launch\\.app)$
-  windowrulev2 = noborder, class:^(dev\\.launch\\.app)$
-
 Optional companions (install if you want the matching Launch features):
+  hyprpolkitagent   password prompt for Shut Down / Restart while another session is open
+                    (exec-once = systemctl --user start hyprpolkitagent)
   hyprsunset   night light + software brightness
   hyprpaper    wallpaper picker
   hyprlock / hypridle   lock screen
