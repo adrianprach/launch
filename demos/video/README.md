@@ -25,6 +25,16 @@ for d in answers clipboard snippets define emoji system ports themes; do
 done
 ```
 
+The README shows GIFs, since GitHub doesn't play `.mp4` files from the repo. Make them from
+the clips (ffmpeg):
+
+```bash
+cd docs/demos
+for f in *.mp4; do
+    ffmpeg -y -i "$f" -vf "fps=12,scale=640:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" "${f%.mp4}.gif"
+done
+```
+
 `cargo run --release -- --demo answers strip -n 12` writes a contact sheet, and
 `preview 0s` opens the real-time player.
 

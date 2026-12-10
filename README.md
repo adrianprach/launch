@@ -33,14 +33,14 @@ Everything lives in `~/Library/Application Support/Launch`.
 
 ### See it in action
 
-Short clips of the real launcher (click one to play it):
+Short clips of the real launcher:
 
 | | |
 |---|---|
-| [![Answers: math, units, currency and dates](docs/demos/answers.png)](docs/demos/answers.mp4) | [![Clipboard history](docs/demos/clipboard.png)](docs/demos/clipboard.mp4) |
-| [![Snippets](docs/demos/snippets.png)](docs/demos/snippets.mp4) | [![Dictionary](docs/demos/define.png)](docs/demos/define.mp4) |
-| [![Emoji & symbols](docs/demos/emoji.png)](docs/demos/emoji.mp4) | [![System Monitor](docs/demos/system.png)](docs/demos/system.mp4) |
-| [![Open Ports](docs/demos/ports.png)](docs/demos/ports.mp4) | [![Themes](docs/demos/themes.png)](docs/demos/themes.mp4) |
+| ![Answers: math, units, currency and dates](docs/demos/answers.gif) | ![Clipboard history](docs/demos/clipboard.gif) |
+| ![Snippets](docs/demos/snippets.gif) | ![Dictionary](docs/demos/define.gif) |
+| ![Emoji & symbols](docs/demos/emoji.gif) | ![System Monitor](docs/demos/system.gif) |
+| ![Open Ports](docs/demos/ports.gif) | ![Themes](docs/demos/themes.gif) |
 
 They're recorded headless with sample data and framed with [fframes](https://github.com/dmtrKovalenko/fframes); [demos/](demos/) has the scripts to make them again.
 
