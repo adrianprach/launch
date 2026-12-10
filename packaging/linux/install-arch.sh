@@ -15,6 +15,7 @@
 #   LAUNCH_SKIP_DEPS=1  skip pacman installs
 #   LAUNCH_NO_UPGRADE=1 install missing packages without `pacman -Syu` first (only safe when
 #                       the system was upgraded recently; a stale package list gives 404s)
+#   LAUNCH_NO_PATH=1    don't add the bin dir to PATH in your shell's startup file
 set -euo pipefail
 
 PREFIX="${LAUNCH_PREFIX:-$HOME/.local}"
@@ -26,6 +27,11 @@ ICON_SCALABLE="$ICON_HICOLOR/scalable/apps"
 SHARE_LAUNCH="$PREFIX/share/launch"
 REPO_URL="${LAUNCH_REPO:-https://github.com/adrianprach/launch.git}"
 REPO_REF="${LAUNCH_REF:-main}"
+PATH_MARKER="# Added by the Launch installer"
+# What the printed binds run: plain `launch` when the bin dir was already on PATH, else
+# its full path (Hyprland doesn't read shell startup files).
+LAUNCH_CMD="launch"
+PATH_NOTE=""
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -169,6 +175,53 @@ build_and_install() {
     fi
 }
 
+on_path() {
+    case ":$PATH:" in
+        *":$1:"* | *":$1/:"*) return 0 ;;
+    esac
+    return 1
+}
+
+# Puts $BIN_DIR on PATH in the login shell's startup file (once; marked so it is never
+# added twice). New terminals pick it up; the current one needs the printed export.
+ensure_on_path() {
+    on_path "$BIN_DIR" && return 0
+    LAUNCH_CMD="$BIN_DIR/launch"
+    if [[ "${LAUNCH_NO_PATH:-0}" == "1" ]]; then
+        PATH_NOTE="$BIN_DIR isn't on your PATH (LAUNCH_NO_PATH=1, left alone). Run $BIN_DIR/launch or add it yourself."
+        return 0
+    fi
+    local shell_name rc line
+    shell_name="$(basename "${SHELL:-bash}")"
+    case "$shell_name" in
+        zsh)
+            rc="${ZDOTDIR:-$HOME}/.zshrc"
+            line="export PATH=\"$BIN_DIR:\$PATH\""
+            ;;
+        fish)
+            rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/launch-path.fish"
+            line="fish_add_path -g \"$BIN_DIR\""
+            ;;
+        bash)
+            rc="$HOME/.bashrc"
+            line="export PATH=\"$BIN_DIR:\$PATH\""
+            ;;
+        *)
+            PATH_NOTE="$BIN_DIR isn't on your PATH and $shell_name isn't handled. Add it in your shell's startup file."
+            return 0
+            ;;
+    esac
+    if [[ -f "$rc" ]] && grep -qF "$PATH_MARKER" "$rc"; then
+        PATH_NOTE="$rc already adds $BIN_DIR to PATH; open a new terminal (or: source $rc)."
+        return 0
+    fi
+    mkdir -p "$(dirname "$rc")"
+    printf '\n%s\n%s\n' "$PATH_MARKER" "$line" >>"$rc"
+    log "Added $BIN_DIR to PATH in $rc"
+    PATH_NOTE="Added $BIN_DIR to PATH in $rc. Open a new terminal, or in this one run:
+  export PATH=\"$BIN_DIR:\$PATH\""
+}
+
 print_hypr_hint() {
     cat <<EOF
 
@@ -182,18 +235,18 @@ Add the binds to your Hyprland config.
 
 Hyprland 0.57+ (Lua, ~/.config/hypr/hyprland.lua):
 
-  hl.bind("ALT + SPACE", hl.dsp.exec_cmd("launch --toggle"))
-  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd("launch --clipboard"))
-  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd("launch --snippets"))
-  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd("launch --panel"))
+  hl.bind("ALT + SPACE", hl.dsp.exec_cmd("$LAUNCH_CMD --toggle"))
+  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd("$LAUNCH_CMD --clipboard"))
+  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd("$LAUNCH_CMD --snippets"))
+  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd("$LAUNCH_CMD --panel"))
 
 Older Hyprland (hyprland.conf; window rules in the example file above):
 
-  bind = ALT, SPACE, exec, launch --toggle
-  bind = ALT SHIFT, V, exec, launch --clipboard
-  bind = ALT SHIFT, S, exec, launch --snippets
-  bind = ALT SHIFT, P, exec, launch --panel
-  exec-once = launch
+  bind = ALT, SPACE, exec, $LAUNCH_CMD --toggle
+  bind = ALT SHIFT, V, exec, $LAUNCH_CMD --clipboard
+  bind = ALT SHIFT, S, exec, $LAUNCH_CMD --snippets
+  bind = ALT SHIFT, P, exec, $LAUNCH_CMD --panel
+  exec-once = $LAUNCH_CMD
 
 Optional companions (install if you want the matching Launch features):
   hyprpolkitagent   password prompt for Shut Down / Restart while another session is open
@@ -202,11 +255,12 @@ Optional companions (install if you want the matching Launch features):
   hyprpaper    wallpaper picker
   hyprlock / hypridle   lock screen
 
-Start once (or on login):  launch &
+Start once (or on login):  $LAUNCH_CMD &
 Then press Alt+Space.
-
-PATH: make sure $BIN_DIR is on your PATH (e.g. export PATH="\$HOME/.local/bin:\$PATH").
 EOF
+    if [[ -n "$PATH_NOTE" ]]; then
+        printf '\nPATH: %s\n' "$PATH_NOTE"
+    fi
 }
 
 main() {
@@ -215,6 +269,7 @@ main() {
     ensure_rust
     resolve_src
     build_and_install
+    ensure_on_path
     print_hypr_hint
     log "Done"
 }

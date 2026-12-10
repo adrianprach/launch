@@ -78,7 +78,7 @@ What the script does:
 
 Then:
 
-- Put `~/.local/bin` on your `PATH`.
+- If `~/.local/bin` wasn't on your `PATH`, the script adds it to your shell's startup file (`~/.bashrc`, `~/.zshrc` or fish `conf.d`; `LAUNCH_NO_PATH=1` skips this). Open a new terminal before running `launch`. The binds it prints then use the full path `~/.local/bin/launch`, which works whatever `PATH` Hyprland has.
 - Add the binds to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`):
 
   ```lua
