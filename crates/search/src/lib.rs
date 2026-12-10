@@ -488,6 +488,18 @@ mod tests {
         assert_eq!(at("sin pi").as_deref(), Some("0"));
         assert_eq!(at("Cos 0").as_deref(), Some("1"));
         assert_eq!(at("log 2 + 1").as_deref(), Some("approx. 1.3010299957"));
+        // The argument runs to the next + or -, as written by hand.
+        assert_eq!(at("log 3/2"), at("log(3/2)"));
+        assert_eq!(at("log 3/2").as_deref(), Some("approx. 0.176091260"));
+        assert_eq!(at("sin pi/2").as_deref(), Some("1"));
+        assert_eq!(at("sqrt 2*8").as_deref(), Some("4"));
+        assert_eq!(at("sqrt 16 - 1").as_deref(), Some("3"));
+        assert_eq!(at("2 * log 100"), at("2 * log(100)"));
+        assert_eq!(at("log 10^3"), at("log(10^3)"));
+        assert_eq!(at("sqrt log 10000 * 4"), at("sqrt(log(10000 * 4))"));
+        assert_eq!(at("1 + ln e^2"), at("1 + ln(e^2)"));
+        assert_eq!(at("(log 100) / 2"), at("(log(100)) / 2"));
+        assert_eq!(at("exp -0"), at("exp(-0)"));
         // Words after a function name stay searches.
         for q in [
             "log in",
