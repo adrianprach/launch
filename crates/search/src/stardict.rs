@@ -235,6 +235,16 @@ pub fn installed_lookup(term: &str) -> Option<String> {
         .find_map(|d| d.define(term))
 }
 
+/// Every headword in the installed dictionaries (loading them if needed), for spelling
+/// suggestions.
+pub fn installed_headwords() -> Vec<String> {
+    INSTALLED
+        .get_or_init(|| load_all(&dictionary_dirs()))
+        .iter()
+        .flat_map(|d| d.index.iter().map(|(word, ..)| word.to_string()))
+        .collect()
+}
+
 /// Whether any StarDict dictionary is installed (cheap: looks for an `.ifo` only).
 pub fn any_installed() -> bool {
     let mut ifos = Vec::new();

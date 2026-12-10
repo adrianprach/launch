@@ -7,7 +7,7 @@
 //! network, and with no lookup installed (tests, headless runs, other platforms) queries get
 //! no card.
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use launch_core::{AnswerCard, AnswerKind, DefinitionPreview};
 
@@ -33,6 +33,197 @@ pub fn lookup(term: &str) -> Option<Entry> {
     let lookup = (*LOOKUP.read().ok()?)?;
     let raw = lookup(term)?;
     Entry::parse(&raw, term)
+}
+
+/// Lists the words spelling suggestions are picked from (lowercase or not; anything that
+/// isn't a plain word is skipped).
+pub type WordsFn = fn() -> Vec<String>;
+
+static WORDS_SOURCE: RwLock<Option<WordsFn>> = RwLock::new(None);
+/// The word list, read from [`WORDS_SOURCE`] on the first suggestion and kept.
+static WORDS: RwLock<Option<Arc<[Box<str>]>>> = RwLock::new(None);
+
+/// Installs (or removes) where spelling suggestions come from. With none (tests, headless
+/// runs), a word with no entry gets no suggestions.
+pub fn set_words(source: Option<WordsFn>) {
+    if let Ok(mut slot) = WORDS_SOURCE.write() {
+        *slot = source;
+    }
+    if let Ok(mut words) = WORDS.write() {
+        *words = None;
+    }
+}
+
+/// The local word lists: `/usr/share/dict/words` (macOS ships one; on Linux it comes with a
+/// `words` package) and, on Linux, the headwords of the installed StarDict dictionaries.
+/// File reads only.
+pub fn system_words() -> Vec<String> {
+    let words: Vec<String> = std::fs::read_to_string("/usr/share/dict/words")
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let words = {
+        let mut words = words;
+        words.extend(crate::stardict::installed_headwords());
+        words
+    };
+    words
+}
+
+fn word_list() -> Option<Arc<[Box<str>]>> {
+    if let Some(words) = WORDS.read().ok()?.as_ref() {
+        return Some(Arc::clone(words));
+    }
+    let source = (*WORDS_SOURCE.read().ok()?)?;
+    let mut list: Vec<Box<str>> = source()
+        .into_iter()
+        .filter(|w| is_plain_word(w))
+        .map(|w| w.to_lowercase().into_boxed_str())
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    let list: Arc<[Box<str>]> = list.into();
+    if let Ok(mut slot) = WORDS.write() {
+        *slot = Some(Arc::clone(&list));
+    }
+    Some(list)
+}
+
+/// A single lowercase-able word: letters (and inner hyphens or apostrophes), no capital
+/// first letter (the macOS list's proper nouns: "Paris" is no suggestion for "parse").
+fn is_plain_word(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(char::is_lowercase)
+        && word.chars().count() <= MAX_TERM_CHARS
+        && chars.all(|c| c.is_alphabetic() || matches!(c, '-' | '\''))
+}
+
+/// Most suggestions shown for a word with no entry.
+pub const MAX_SUGGESTIONS: usize = 4;
+
+/// Close spellings of `term` that the dictionary has entries for, best first. Empty for
+/// phrases, very short words, or when no word list or lookup is installed.
+pub fn suggestions(term: &str) -> Vec<String> {
+    let Some(lookup) = LOOKUP.read().ok().and_then(|slot| *slot) else {
+        return Vec::new();
+    };
+    let Some(words) = word_list() else {
+        return Vec::new();
+    };
+    suggestions_from(term, lookup, &words)
+}
+
+/// [`suggestions`] with the lookup and word list given. The usual typos (swapped letters, a
+/// doubled or missing double letter) come first and are checked against the dictionary
+/// directly, which also finds forms a word list leaves out ("occurred"); then close words
+/// from the list.
+fn suggestions_from(term: &str, lookup: LookupFn, words: &[Box<str>]) -> Vec<String> {
+    let term = term.trim().to_lowercase();
+    let mut candidates = typo_fixes(&term);
+    candidates.extend(close_words(&term, words, 12));
+    let mut out: Vec<String> = Vec::new();
+    for word in candidates {
+        if out.len() == MAX_SUGGESTIONS {
+            break;
+        }
+        if word != term && !out.contains(&word) && lookup(&word).is_some() {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// The spellings one common slip away: neighbours swapped ("teh"), a double letter typed
+/// once ("ocured", "occured") or a single letter typed twice ("neccessary").
+fn typo_fixes(term: &str) -> Vec<String> {
+    let chars: Vec<char> = term.chars().collect();
+    if chars.len() < 3 || chars.iter().any(|c| !c.is_alphabetic()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..chars.len() - 1 {
+        if chars[i] != chars[i + 1] {
+            let mut swapped = chars.clone();
+            swapped.swap(i, i + 1);
+            out.push(swapped.into_iter().collect());
+        }
+    }
+    for i in 0..chars.len() {
+        let doubled_here = i > 0 && chars[i - 1] == chars[i];
+        let mut fixed = chars.clone();
+        if doubled_here {
+            fixed.remove(i);
+        } else {
+            fixed.insert(i, chars[i]);
+        }
+        out.push(fixed.into_iter().collect());
+    }
+    out
+}
+
+/// Up to `limit` words from `words` (sorted, lowercase) within a small edit distance of
+/// `term`: one edit for words of up to 4 letters, two for longer ones. Swapped neighbours
+/// count as one edit ("recieve"). Ranked by distance, then a matching first letter, then
+/// the closest length.
+pub fn close_words(term: &str, words: &[Box<str>], limit: usize) -> Vec<String> {
+    let term: Vec<char> = term.trim().to_lowercase().chars().collect();
+    if term.len() < 3 || term.iter().any(|c| c.is_whitespace()) {
+        return Vec::new();
+    }
+    let max = if term.len() <= 4 { 1 } else { 2 };
+    let mut found: Vec<(usize, bool, usize, &str)> = Vec::new();
+    let mut scratch = Vec::new();
+    for word in words {
+        let len = word.chars().count();
+        if len.abs_diff(term.len()) > max {
+            continue;
+        }
+        let cand: Vec<char> = word.chars().collect();
+        if cand == term {
+            continue;
+        }
+        if let Some(d) = edit_distance(&term, &cand, max, &mut scratch) {
+            found.push((d, cand[0] != term[0], len.abs_diff(term.len()), word));
+        }
+    }
+    found.sort_unstable();
+    found
+        .into_iter()
+        .take(limit)
+        .map(|(.., w)| w.to_owned())
+        .collect()
+}
+
+/// Optimal-string-alignment distance between `a` and `b`, or `None` once it must exceed
+/// `max`. `scratch` is reused between calls.
+fn edit_distance(a: &[char], b: &[char], max: usize, scratch: &mut Vec<usize>) -> Option<usize> {
+    let w = b.len() + 1;
+    scratch.clear();
+    scratch.resize((a.len() + 1) * w, 0);
+    let at = |i: usize, j: usize| i * w + j;
+    for j in 0..=b.len() {
+        scratch[at(0, j)] = j;
+    }
+    for i in 1..=a.len() {
+        scratch[at(i, 0)] = i;
+        let mut row_min = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut d = (scratch[at(i - 1, j)] + 1)
+                .min(scratch[at(i, j - 1)] + 1)
+                .min(scratch[at(i - 1, j - 1)] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(scratch[at(i - 2, j - 2)] + 1);
+            }
+            scratch[at(i, j)] = d;
+            row_min = row_min.min(d);
+        }
+        if row_min > max {
+            return None;
+        }
+    }
+    let d = scratch[at(a.len(), b.len())];
+    (d <= max).then_some(d)
 }
 
 /// Longest term accepted from a query, in characters.
@@ -109,22 +300,22 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
     }
     Some(match lookup(&term) {
         Some(entry) => entry.card(&term),
-        None => not_found_card(&term),
+        None => not_found_card(&term, suggestions(&term)),
     })
 }
 
-fn not_found_card(term: &str) -> AnswerCard {
+fn not_found_card(term: &str, suggestions: Vec<String>) -> AnswerCard {
+    let secondary = match suggestions.first() {
+        Some(best) => format!("Did you mean “{best}”? Enter looks it up"),
+        None if cfg!(target_os = "macos") => "Enter searches Dictionary.app".to_owned(),
+        None => "Not in your StarDict dictionaries".to_owned(),
+    };
     AnswerCard {
         kind: AnswerKind::Definition,
         badge: "DICT",
         input_echo: term.to_owned(),
         primary: format!("No entry for “{term}”"),
-        secondary: if cfg!(target_os = "macos") {
-            "Enter searches Dictionary.app"
-        } else {
-            "Not in your StarDict dictionaries"
-        }
-        .to_owned(),
+        secondary,
         copy_value: term.to_owned(),
         alt_copy_value: None,
         zones: Vec::new(),
@@ -137,6 +328,7 @@ fn not_found_card(term: &str) -> AnswerCard {
             definition: None,
             example: None,
             more: 0,
+            suggestions,
         }),
     }
 }
@@ -391,6 +583,7 @@ impl Entry {
                 definition,
                 example,
                 more,
+                suggestions: Vec::new(),
             }),
         }
     }
@@ -667,6 +860,106 @@ fn clean_example(example: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list(words: &[&str]) -> Vec<Box<str>> {
+        let mut out: Vec<Box<str>> = words.iter().map(|w| (*w).into()).collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn close_words_catch_common_typos() {
+        let words = list(&[
+            "receive",
+            "recede",
+            "relieve",
+            "separate",
+            "desperate",
+            "definitely",
+            "defiantly",
+            "accommodate",
+            "the",
+            "then",
+            "tea",
+            "serendipity",
+        ]);
+        assert_eq!(close_words("recieve", &words, 3)[0], "receive");
+        assert_eq!(close_words("seperate", &words, 3)[0], "separate");
+        assert_eq!(close_words("definately", &words, 3)[0], "definitely");
+        assert_eq!(close_words("accomodate", &words, 3), vec!["accommodate"]);
+        assert_eq!(close_words("serendipty", &words, 3), vec!["serendipity"]);
+        // Short words allow one edit only; a correct word isn't suggested to itself.
+        assert_eq!(close_words("teh", &words, 5), vec!["tea", "the"]);
+        assert!(
+            close_words("receive", &words, 3)
+                .iter()
+                .all(|w| w != "receive")
+        );
+        // Phrases and tiny words get nothing.
+        assert!(close_words("look up", &words, 3).is_empty());
+        assert!(close_words("th", &words, 3).is_empty());
+    }
+
+    #[test]
+    fn suggestions_only_offer_words_with_entries() {
+        // The shared lookup isn't touched: other tests run alongside.
+        fn lookup(term: &str) -> Option<String> {
+            matches!(term, "receive" | "occurred" | "the" | "necessary")
+                .then(|| format!("{term} | x | noun a word."))
+        }
+        let words = list(&["receive", "relieve", "recife", "necessary", "occur"]);
+        assert_eq!(suggestions_from("recieve", lookup, &words), vec!["receive"]);
+        // Not in the word list, found as a typo fix.
+        assert_eq!(
+            suggestions_from("occured", lookup, &words),
+            vec!["occurred"]
+        );
+        assert_eq!(suggestions_from("Teh", lookup, &words), vec!["the"]);
+        assert_eq!(
+            suggestions_from("neccessary", lookup, &words),
+            vec!["necessary"]
+        );
+        assert!(suggestions_from("zzzzzz", lookup, &words).is_empty());
+
+        let card = not_found_card("recieve", vec!["receive".to_owned()]);
+        assert!(card.secondary.starts_with("Did you mean “receive”"));
+        assert_eq!(
+            card.definition.map(|d| d.suggestions),
+            Some(vec!["receive".to_owned()])
+        );
+    }
+
+    /// Run by hand: `cargo test -p launch-search real_word_list -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the system word list"]
+    fn real_word_list() {
+        let words: Vec<Box<str>> = {
+            let mut w: Vec<Box<str>> = system_words()
+                .into_iter()
+                .filter(|w| is_plain_word(w))
+                .map(|w| w.to_lowercase().into_boxed_str())
+                .collect();
+            w.sort_unstable();
+            w.dedup();
+            w
+        };
+        for typo in [
+            "recieve",
+            "seperate",
+            "definately",
+            "accomodate",
+            "serendipty",
+            "teh",
+            "ephemral",
+            "occured",
+            "wierd",
+            "neccessary",
+        ] {
+            let start = std::time::Instant::now();
+            let found = close_words(typo, &words, 8);
+            println!("{typo:>12} {:>6.1?} {found:?}", start.elapsed());
+        }
+    }
 
     const SERENDIPITY: &str = "serendipity | ˌsɛr(ə)nˈdɪpɪti | noun [mass noun] the occurrence and development of events by chance in a happy or beneficial way: a fortunate stroke of serendipity | [count noun] : a series of small serendipities. ORIGIN 1754: coined by Horace Walpole, suggested by The Three Princes of Serendip, the title of a fairy tale in which the heroes ‘were always making discoveries, by accidents and sagacity, of things they were not in quest of’.";
 

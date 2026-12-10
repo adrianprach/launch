@@ -664,8 +664,13 @@ impl Launcher {
     }
 
     pub(crate) fn open_ai_settings(&mut self) {
-        self.settings.update(|st, _| {
-            st.ui.section = crate::settings::SettingsSection::Ai;
+        self.open_settings_at(crate::settings::SettingsSection::Ai);
+    }
+
+    /// Opens the Settings window on `section`.
+    pub(crate) fn open_settings_at(&mut self, section: crate::settings::SettingsSection) {
+        self.settings.update(move |st, _| {
+            st.ui.section = section;
             st.ui.open_dropdown = None;
         });
         self.settings.open();

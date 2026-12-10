@@ -2335,6 +2335,7 @@ impl Launcher {
             || self.prefs.show_suggestions != prefs.show_suggestions
             || self.prefs.answer_cards != prefs.answer_cards
             || self.prefs.currency_conversion != prefs.currency_conversion
+            || self.prefs.place_nicknames != prefs.place_nicknames
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
@@ -2353,6 +2354,7 @@ impl Launcher {
         }
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
+        sync_place_nicknames(&self.prefs);
         tx.color_motion(tok::motion::CALM);
         self.caffeine.set_keep_display(
             self.prefs.caffeinate_keep_display_awake,
@@ -3681,6 +3683,7 @@ impl Launcher {
         self.use_latest = !rune::is_headless();
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
+        sync_place_nicknames(&self.prefs);
         // Real dictionary offline; headless scenes install a sample lookup themselves.
         if self.use_latest {
             // macOS: Dictionary Services. Linux: installed StarDict dictionaries.
@@ -3690,6 +3693,8 @@ impl Launcher {
                 launch_macos_ffi::dictionary_definition
             };
             launch_search::dictionary::set_lookup(Some(lookup));
+            // Spelling suggestions: local word lists, read on the first miss.
+            launch_search::dictionary::set_words(Some(launch_search::dictionary::system_words));
             if self.prefs.clipboard_enabled {
                 self.start_watcher_if_ready();
             }
@@ -4355,6 +4360,14 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.open_answer_definition(tx);
             return;
         }
+        if s.answer
+            .as_ref()
+            .is_some_and(|c| c.kind == AnswerKind::CurrencyOff)
+        {
+            s.open_settings_at(settings::SettingsSection::Advanced);
+            reset_and_close(s, tx);
+            return;
+        }
         copy_answer(s, tx, alt);
         return;
     }
@@ -4737,6 +4750,16 @@ fn move_snippet_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
 fn clip_can_ask_ai(item: &ClipboardItem) -> bool {
     matches!(item.kind, ClipboardKind::Text | ClipboardKind::Link)
         && !item.content.trim().is_empty()
+}
+
+/// Hands the world clock the user's place nicknames (Settings → Advanced).
+fn sync_place_nicknames(prefs: &UserPrefs) {
+    launch_search::set_place_nicknames(
+        prefs
+            .place_nicknames
+            .iter()
+            .map(|n| (n.nickname.clone(), n.place.clone())),
+    );
 }
 
 /// Opens Quick AI about the picked Clipboard History entry (`preset`: send that one now).
@@ -5185,9 +5208,17 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         if let Some(preview) = s.answer.as_ref().and_then(|c| c.definition.as_ref()) {
             return if preview.definition.is_some() {
                 "Show Entry"
+            } else if !preview.suggestions.is_empty() {
+                "Look Up Suggestion"
             } else {
                 dictionary_view::MISSING_ENTRY_ACTION
             };
+        }
+        if s.answer
+            .as_ref()
+            .is_some_and(|c| c.kind == AnswerKind::CurrencyOff)
+        {
+            return "Open Settings";
         }
         return "Copy Answer";
     }
@@ -6725,7 +6756,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
 
     if let Some(card) = s.answer.as_ref().filter(|_| prompt.is_none()) {
         let context_tag = match card.kind {
-            AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base => "Calculator",
+            AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base | AnswerKind::CurrencyOff => {
+                "Calculator"
+            }
             AnswerKind::Date
             | AnswerKind::Duration
             | AnswerKind::TimeZone
@@ -6995,7 +7028,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
 
     let context_left = match (&s.answer, s.list_len()) {
         (Some(card), 0) => match card.kind {
-            AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base => "Calculator".to_owned(),
+            AnswerKind::Math | AnswerKind::Unit | AnswerKind::Base | AnswerKind::CurrencyOff => {
+                "Calculator".to_owned()
+            }
             AnswerKind::Definition => "Dictionary".to_owned(),
             _ => "Calendar".to_owned(),
         },
@@ -7499,6 +7534,15 @@ fn main() {
                 ("advanced", |st| {
                     st.ui.section = SettingsSection::Advanced;
                 }),
+                ("place-nicknames", |st| {
+                    st.ui.section = SettingsSection::Advanced;
+                    st.prefs.place_nicknames = vec![
+                        launch_core::PlaceNickname::new("pp", "Phnom Penh"),
+                        launch_core::PlaceNickname::new("home", "Adelaide"),
+                        launch_core::PlaceNickname::new("fam", "usa"),
+                        launch_core::PlaceNickname::new("work", "Sydnee"),
+                    ];
+                }),
                 ("data-folder", |st| {
                     st.ui.section = SettingsSection::Advanced;
                     st.prefs.library_dir = Some(PathBuf::from("/Users/me/Sync/Launch"));
@@ -7705,6 +7749,10 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "now in us + 10 hrs", true);
                 }),
+                ("clock-at-city", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "10pm at pp", true);
+                }),
                 ("clock-city", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "time in ulaanbaatar", true);
@@ -7809,6 +7857,23 @@ fn main() {
                     launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
                     set_scene_query(s, "define ephemeral", false);
                 }),
+                ("currency-off", |s| {
+                    s.mode = LauncherMode::Root;
+                    launch_search::currency::set_enabled(false);
+                    s.prefs.currency_conversion = false;
+                    set_scene_query(s, "100 usd to eur", true);
+                }),
+                ("define-typo", |s| {
+                    s.mode = LauncherMode::Root;
+                    s.prefs.theme = ThemeRef::tokyo_night();
+                    launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+                    launch_search::dictionary::set_words(Some(dictionary_view::sample_words));
+                    set_scene_query(s, "define ephemral", false);
+                }),
+                (
+                    "dictionary-typo",
+                    dictionary_view::load_dictionary_typo_scene,
+                ),
                 ("schedule", schedule_view::load_schedule_scene),
                 ("emoji", emoji_view::load_emoji_scene),
                 ("emoji-search", emoji_view::load_emoji_search_scene),

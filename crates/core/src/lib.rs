@@ -425,6 +425,8 @@ pub enum AnswerKind {
     CalendarMonth,
     /// A dictionary entry (`define serendipity`).
     Definition,
+    /// A currency conversion typed while currency conversion is off: Enter opens Settings.
+    CurrencyOff,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -519,6 +521,8 @@ pub struct DefinitionPreview {
     pub example: Option<String>,
     /// Further senses in the full entry.
     pub more: usize,
+    /// With no entry: close spellings the dictionary does have ("receive" for "recieve").
+    pub suggestions: Vec<String>,
 }
 
 pub trait SyncSearchProvider: Send + Sync {
@@ -939,6 +943,48 @@ fn macos_app_search_paths() -> Vec<PathBuf> {
 }
 
 /// The launcher panel's default width, and the range dragging its edges allows (points).
+/// A name of the user's own for a place in the world clock (`pp` for Phnom Penh).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceNickname {
+    pub nickname: String,
+    /// Any place the world clock knows: a city, country, zone name or UTC offset.
+    pub place: String,
+}
+
+impl PlaceNickname {
+    pub fn new(nickname: impl Into<String>, place: impl Into<String>) -> Self {
+        Self {
+            nickname: nickname.into(),
+            place: place.into(),
+        }
+    }
+}
+
+pub const MAX_PLACE_NICKNAMES: usize = 50;
+
+/// Trimmed, without empty or repeated nicknames (the first wins), at most
+/// [`MAX_PLACE_NICKNAMES`].
+pub fn sanitized_place_nicknames(list: Vec<PlaceNickname>) -> Vec<PlaceNickname> {
+    let mut out: Vec<PlaceNickname> = Vec::new();
+    for n in list {
+        let nickname = n.nickname.trim();
+        let place = n.place.trim();
+        if nickname.is_empty()
+            || place.is_empty()
+            || out
+                .iter()
+                .any(|o| o.nickname.eq_ignore_ascii_case(nickname))
+        {
+            continue;
+        }
+        out.push(PlaceNickname::new(nickname, place));
+        if out.len() == MAX_PLACE_NICKNAMES {
+            break;
+        }
+    }
+    out
+}
+
 pub const LAUNCHER_DEFAULT_WIDTH: u32 = 750;
 pub const LAUNCHER_MIN_WIDTH: u32 = 560;
 pub const LAUNCHER_MAX_WIDTH: u32 = 1600;
@@ -1003,6 +1049,8 @@ pub struct UserPrefs {
     pub currency_conversion: bool,
     pub week_start: WeekStart,
     pub time_format: TimeFormat,
+    /// The user's own names for world-clock places.
+    pub place_nicknames: Vec<PlaceNickname>,
     // Caffeinate
     pub caffeinate_default_duration: CaffeinateDuration,
     pub caffeinate_keep_display_awake: bool,
@@ -1074,6 +1122,7 @@ impl Default for UserPrefs {
             currency_conversion: false,
             week_start: WeekStart::Monday,
             time_format: TimeFormat::H24,
+            place_nicknames: Vec::new(),
             caffeinate_default_duration: CaffeinateDuration::Indefinite,
             caffeinate_keep_display_awake: true,
             caffeinate_shortcut: String::new(),
@@ -1258,6 +1307,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let answer_cards = json_bool(obj, "answer_cards").unwrap_or(defaults.answer_cards);
     let currency_conversion =
         json_bool(obj, "currency_conversion").unwrap_or(defaults.currency_conversion);
+    let place_nicknames = obj
+        .get("place_nicknames")
+        .and_then(|v| serde_json::from_value::<Vec<PlaceNickname>>(v.clone()).ok())
+        .map(sanitized_place_nicknames)
+        .unwrap_or(defaults.place_nicknames);
     let week_start = json_str(obj, "week_start")
         .and_then(WeekStart::from_id)
         .unwrap_or(defaults.week_start);
@@ -1340,6 +1394,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         currency_conversion,
         week_start,
         time_format,
+        place_nicknames,
         caffeinate_default_duration,
         caffeinate_keep_display_awake,
         caffeinate_shortcut,
@@ -1397,6 +1452,8 @@ struct SettingsFile<'a> {
     currency_conversion: bool,
     week_start: WeekStart,
     time_format: TimeFormat,
+    #[serde(skip_serializing_if = "<[PlaceNickname]>::is_empty")]
+    place_nicknames: &'a [PlaceNickname],
     caffeinate_default_duration: &'a str,
     caffeinate_keep_display_awake: bool,
     caffeinate_shortcut: &'a str,
@@ -1490,6 +1547,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         currency_conversion: prefs.currency_conversion,
         week_start: prefs.week_start,
         time_format: prefs.time_format,
+        place_nicknames: &prefs.place_nicknames,
         caffeinate_default_duration: prefs.caffeinate_default_duration.id(),
         caffeinate_keep_display_awake: prefs.caffeinate_keep_display_awake,
         caffeinate_shortcut: &prefs.caffeinate_shortcut,
@@ -1736,6 +1794,10 @@ mod prefs_tests {
             currency_conversion: true,
             week_start: WeekStart::Sunday,
             time_format: TimeFormat::H12,
+            place_nicknames: vec![
+                PlaceNickname::new("pp", "Phnom Penh"),
+                PlaceNickname::new("home", "Adelaide"),
+            ],
             caffeinate_default_duration: CaffeinateDuration::Hours2,
             caffeinate_keep_display_awake: false,
             caffeinate_shortcut: "ctrl+opt+c".to_owned(),
@@ -2305,6 +2367,21 @@ impl DataDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_nicknames_are_cleaned_up() {
+        let cleaned = sanitized_place_nicknames(vec![
+            PlaceNickname::new(" pp ", " Phnom Penh "),
+            PlaceNickname::new("PP", "Paris"),
+            PlaceNickname::new("", "Tokyo"),
+            PlaceNickname::new("home", " "),
+        ]);
+        assert_eq!(cleaned, vec![PlaceNickname::new("pp", "Phnom Penh")]);
+        let many = (0..80)
+            .map(|i| PlaceNickname::new(format!("n{i}"), "Tokyo"))
+            .collect();
+        assert_eq!(sanitized_place_nicknames(many).len(), MAX_PLACE_NICKNAMES);
+    }
 
     #[test]
     fn data_dir_prefers_env_override() {

@@ -269,6 +269,24 @@ impl fend_core::ExchangeRateFnV2 for Handler {
     }
 }
 
+/// fend's exchange-rate hook while currency conversion is off: notes that a currency was asked
+/// for (so the calculator can say conversion is off) and answers nothing. Unlike [`Handler`]
+/// it never asks the app for rates, so nothing is downloaded.
+pub(crate) struct Probe {
+    pub(crate) used: Arc<AtomicBool>,
+}
+
+impl fend_core::ExchangeRateFnV2 for Probe {
+    fn relative_to_base_currency(
+        &self,
+        _currency: &str,
+        _options: &fend_core::ExchangeRateFnV2Options,
+    ) -> Result<f64, Box<dyn std::error::Error + Send + Sync + 'static>> {
+        self.used.store(true, Ordering::Relaxed);
+        Err("currency conversion is off".into())
+    }
+}
+
 /// Rounds the number at the start of fend's currency result (`approx. 85.8369 EUR`) to
 /// the currency's usual decimals: `85.84 EUR`.
 pub(crate) fn tidy_amount(raw: &str) -> Option<String> {
@@ -417,7 +435,23 @@ mod tests {
     #[test]
     fn calculator_without_rates_gives_no_currency_card() {
         assert!(crate::calculator::evaluate_with("100 usd to eur", fx(None, false)).is_none());
-        assert!(crate::calculator::evaluate_with("100 usd to eur", None).is_none());
+        // Conversion off: a currency query says how to turn it on; maths doesn't.
+        let off = crate::calculator::evaluate_with("100 usd to eur", None).expect("off card");
+        assert_eq!(off.kind, launch_core::AnswerKind::CurrencyOff);
+        assert!(off.secondary.contains("Settings → Advanced"));
+        assert!(
+            crate::calculator::evaluate_with("$20 + 15 eur", None)
+                .is_some_and(|c| c.kind == launch_core::AnswerKind::CurrencyOff)
+        );
+        assert_eq!(
+            crate::calculator::evaluate_with("2 + 2", None).map(|c| c.primary),
+            Some("4".to_owned())
+        );
+        assert!(
+            crate::calculator::evaluate_with("10 km in miles", None)
+                .is_some_and(|c| c.badge == "UNIT")
+        );
+        assert!(crate::calculator::evaluate_with("hello world", None).is_none());
         // Ordinary maths and units are untouched by the currency hook.
         let km = crate::calculator::evaluate_with("10 km in miles", fx(None, false))
             .expect("units still work");

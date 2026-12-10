@@ -352,6 +352,11 @@ impl SettingsSection {
                 "week",
                 "time format",
                 "decimal",
+                "nickname",
+                "nicknames",
+                "place",
+                "world clock",
+                "time zone",
                 "raycast",
                 "import",
                 "export",
@@ -437,6 +442,7 @@ impl SettingsSection {
                 "Week starts on",
                 "Time format",
                 "Decimal separator",
+                places_section::GROUP_LABEL,
                 "Import from Raycast",
                 "Settings backup",
             ],
@@ -702,6 +708,8 @@ pub struct SettingsUiState {
     pub library_pending: Option<LibraryChoice>,
     /// Last data-folder change: status text and whether it is an error.
     pub library_status: Option<(String, bool)>,
+    /// Place nickname editors (nickname, place), created from prefs on first edit.
+    pub place_nickname_edits: Option<Vec<(TextEdit, TextEdit)>>,
 }
 
 /// A data folder change waiting for the user's answer (`None` = back to the default place).
@@ -728,6 +736,7 @@ impl Default for SettingsUiState {
             raycast_drop_hover: false,
             library_pending: None,
             library_status: None,
+            place_nickname_edits: None,
         }
     }
 }
@@ -738,6 +747,8 @@ mod ai_section;
 mod notch_section;
 #[path = "settings/permissions_section.rs"]
 mod permissions_section;
+#[path = "settings/places_section.rs"]
+mod places_section;
 
 pub use ai_section::AiSettingsUi;
 
@@ -3679,6 +3690,7 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         group("Storage", library_card, p),
         group("Search & answer cards", search_card, p),
         group("Calendar & calculator", locale_card, p),
+        places_section::render_place_nicknames_group(s, p),
         group("Import, export & reset", data_card, p),
     ]
 }

@@ -12,6 +12,7 @@ pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};
 use jiff::ZonedDateTime;
 use launch_core::AnswerCard;
+pub use timezones::{describe_place, set_place_nicknames};
 
 #[derive(Clone, Debug)]
 pub struct SearchOutput {
@@ -691,6 +692,95 @@ mod tests {
 
         let utc = calendar::evaluate_at("time in utc", &now).unwrap();
         assert!(utc.primary.starts_with("4:00 AM"));
+    }
+
+    #[test]
+    fn place_nicknames_of_your_own() {
+        let now = fixed_now();
+        let at = |q: &str| calendar::evaluate_at(q, &now);
+        assert!(at("time in grandmas").is_none());
+        set_place_nicknames([
+            ("Grandmas".to_owned(), "Siem Reap".to_owned()),
+            ("bigsmoke".to_owned(), "london".to_owned()),
+        ]);
+        let card = at("time in grandmas").expect("nickname");
+        assert!(card.secondary.contains("Siem Reap"), "{}", card.secondary);
+        assert!(at("10pm at bigsmoke").is_some_and(|c| c.secondary.contains("London")));
+        assert!(at("grandmas 9am").is_some_and(|c| c.secondary.contains("Siem Reap")));
+        assert_eq!(describe_place("siem reap").as_deref(), Some("Siem Reap"));
+        assert_eq!(describe_place("grandmas"), None);
+        assert!(describe_place("usa").is_some_and(|d| d.contains("time zones")));
+    }
+
+    #[test]
+    fn clock_time_in_a_city_shows_your_time() {
+        // Adelaide is UTC+10:30 on the fixed date; Phnom Penh is UTC+7.
+        let now = fixed_now();
+        let at = |q: &str| calendar::evaluate_at(q, &now).unwrap_or_else(|| panic!("{q}"));
+
+        let pp = at("10pm at pp");
+        assert_eq!(pp.kind, AnswerKind::TimeZone);
+        assert_eq!(pp.primary, "1:30 AM · Sat, Nov 28");
+        assert_eq!(
+            pp.secondary,
+            "Your time · Tomorrow · Phnom Penh 3h 30m behind"
+        );
+        assert_eq!(
+            pp.alt_copy_value.as_deref(),
+            Some("2026-11-28 01:30 +10:30")
+        );
+        for q in [
+            "22:00 at phnom penh",
+            "10pm in pp",
+            "10 pm in Phnom Penh",
+            "22:00 at pnh",
+        ] {
+            assert_eq!(at(q).primary, "1:30 AM · Sat, Nov 28", "{q}");
+        }
+
+        for q in ["pp 10pm", "Phnom Penh 22:00", "pp at 10pm", "pp today 10pm"] {
+            assert_eq!(at(q).primary, "1:30 AM · Sat, Nov 28", "{q}");
+        }
+        assert!(at("new york friday 9am").secondary.contains("New York"));
+        // A day and time here stays a local date, not Christmas Island.
+        assert!(
+            calendar::evaluate_at("dec 25 9am", &now)
+                .is_none_or(|c| !c.secondary.starts_with("Your time"))
+        );
+        assert!(
+            calendar::evaluate_at("christmas 9am", &now)
+                .is_none_or(|c| !c.secondary.starts_with("Your time"))
+        );
+
+        let same_day = at("9am in pp");
+        assert_eq!(same_day.primary, "12:30 PM · Fri, Nov 27");
+        assert_eq!(
+            same_day.secondary,
+            "Your time · Today · Phnom Penh 3h 30m behind"
+        );
+
+        assert!(
+            at("friday 9am in london")
+                .secondary
+                .contains("London 10h 30m behind")
+        );
+
+        let now_pp = at("now in pp");
+        assert!(now_pp.primary.starts_with("11:00 AM"));
+        assert!(now_pp.secondary.contains("3h 30m behind"));
+        assert_eq!(at("now at pp").primary, now_pp.primary);
+
+        // Sums stay clock arithmetic, and a day without a time isn't converted.
+        assert!(
+            at("9am in london + 3h")
+                .secondary
+                .contains("from 9:00 AM today in London")
+        );
+        assert!(
+            calendar::evaluate_at("christmas in pp", &now)
+                .is_none_or(|c| !c.secondary.starts_with("Your time"))
+        );
+        assert!(calendar::evaluate_at("10pm at nowhere land", &now).is_none());
     }
 
     #[test]

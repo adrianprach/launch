@@ -1127,12 +1127,17 @@ fn eval_world_clock(
     now: &ZonedDateTime,
     opts: CalendarOptions,
 ) -> Option<AnswerCard> {
-    let place = lower
+    let Some(place) = lower
         .strip_prefix("time in ")
         .or_else(|| lower.strip_prefix("now in "))
+        .or_else(|| lower.strip_prefix("time at "))
+        .or_else(|| lower.strip_prefix("now at "))
         .or_else(|| lower.strip_prefix("clock "))
-        .or_else(|| lower.strip_prefix("date in "))?
-        .trim();
+        .or_else(|| lower.strip_prefix("date in "))
+    else {
+        return eval_time_at_place(echo, lower, now, opts);
+    };
+    let place = place.trim();
 
     match timezones::resolve(place, now.timestamp())? {
         Place::One(pick) => Some(single_zone_card(echo, &pick, now, opts)),
@@ -1140,6 +1145,115 @@ fn eval_world_clock(
             Some(multi_zone_card(echo, &country, &zones, now, opts, None))
         }
     }
+}
+
+/// A clock time on another city's clock, shown on yours: `10pm at pp`, `22:00 in phnom penh`,
+/// `friday 9am in london`, or place first: `pp 10pm`. The answer is your local time; the line under it says which day that
+/// is for you and how far ahead or behind that city is.
+fn eval_time_at_place(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
+    // Sums ("9am in london + 3h", "now + 2h in tokyo") are clock arithmetic.
+    if lower.contains('+') || lower.starts_with('-') || lower.contains(" -") {
+        return None;
+    }
+    let (pick, base) = time_then_place(lower, now, opts).or_else(|| {
+        // "pp 10pm", "london friday 9am": only when the whole query isn't already a time or
+        // day here ("christmas 9am" is not Christmas Island).
+        if resolve_clock_base_in(lower, now, opts, opts.week_start).is_some() {
+            return None;
+        }
+        place_then_time(lower, now, opts)
+    })?;
+    let there = base.at;
+    let local = there.with_time_zone(now.time_zone().clone());
+
+    let day = |at: &ZonedDateTime| {
+        format!(
+            "{}, {} {}",
+            weekday_short_name(at.weekday()),
+            month_short_name(at.month()),
+            at.day()
+        )
+    };
+    let primary = format!(
+        "{} · {}",
+        format_time(local.hour(), local.minute(), opts.time_format),
+        day(&local)
+    );
+    // The query already names the time there, so the line under the answer stays short
+    // enough to fit: "Your time · Tomorrow · Phnom Penh 3h 30m behind".
+    let diff_mins = (there.offset().seconds() - local.offset().seconds()) / 60;
+    let secondary = format!(
+        "Your time · {} · {} {}",
+        relative_day_phrase(days_between(now.date(), local.date())),
+        pick.label,
+        format_hour_diff(diff_mins)
+    );
+
+    Some(AnswerCard {
+        kind: AnswerKind::TimeZone,
+        badge: "TIME",
+        input_echo: echo.to_owned(),
+        primary: primary.clone(),
+        secondary,
+        copy_value: primary,
+        alt_copy_value: Some(local.strftime("%Y-%m-%d %H:%M %:z").to_string()),
+        definition: None,
+        zones: Vec::new(),
+        calendar: None,
+    })
+}
+
+/// `10pm at pp`, `22:00 in phnom penh`: the clock time read on that city's clock.
+fn time_then_place(
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<(ZonePick, ClockBase)> {
+    let (when, place) = lower
+        .rsplit_once(" in ")
+        .or_else(|| lower.rsplit_once(" at "))?;
+    let pick = timezones::resolve_one(place.trim())?;
+    let base = clock_time_there(when.trim(), &pick, now, opts)?;
+    Some((pick, base))
+}
+
+/// `pp 10pm`, `new york friday 9am`, `tokyo at 22:00`: the place first, then the clock time.
+fn place_then_time(
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<(ZonePick, ClockBase)> {
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    (1..words.len()).find_map(|split| {
+        let pick = timezones::resolve_one(&words[..split].join(" "))?;
+        let base = clock_time_there(&words[split..].join(" "), &pick, now, opts)?;
+        Some((pick, base))
+    })
+}
+
+/// `when` read on `pick`'s clock. It needs a clock time: "now" is the world clock card, and a
+/// day alone ("christmas in tokyo") gets no answer.
+fn clock_time_there(
+    when: &str,
+    pick: &ZonePick,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<ClockBase> {
+    if when.is_empty() {
+        return None;
+    }
+    let base = resolve_clock_base_in(
+        when,
+        &now.with_time_zone(pick.tz.clone()),
+        opts,
+        opts.week_start,
+    )?;
+    (!base.date_only && base.label != "now").then_some(base)
 }
 
 fn single_zone_card(
