@@ -49,7 +49,7 @@ use std::time::Instant;
 
 use jiff::ZonedDateTime;
 use launch_ai::AiConversationStore;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use launch_clipboard::post_cmd_v_delayed;
 use launch_clipboard::{
     ClipboardConfig, ClipboardFilter, ClipboardItem, ClipboardKind, ClipboardStore,
@@ -1458,13 +1458,16 @@ pub(crate) fn paste_access() -> bool {
 }
 
 /// Whether Launch can notice keys typed in other apps (snippet keywords): Input Monitoring on
-/// macOS. Wayland never lets an app see another app's keystrokes, so never on Linux.
+/// macOS. Wayland never lets an app see another app's keystrokes, so never on Linux; Windows
+/// has no keyword watcher yet.
 pub(crate) fn keystroke_access() -> bool {
-    cfg!(not(target_os = "linux")) && has_input_monitoring_access()
+    cfg!(not(any(target_os = "linux", target_os = "windows"))) && has_input_monitoring_access()
 }
 
-/// Snippet keyword expansion needs [`keystroke_access`], which Linux/Wayland doesn't offer.
-pub(crate) const KEYWORD_EXPANSION_SUPPORTED: bool = cfg!(not(target_os = "linux"));
+/// Snippet keyword expansion needs [`keystroke_access`], which Linux/Wayland doesn't offer
+/// (and Windows doesn't have yet).
+pub(crate) const KEYWORD_EXPANSION_SUPPORTED: bool =
+    cfg!(not(any(target_os = "linux", target_os = "windows")));
 
 pub(crate) fn can_post_paste() -> bool {
     // Linux: Hyprland sends the paste shortcut (`hyprland::paste_into_active_window`).
@@ -1693,6 +1696,20 @@ impl Launcher {
     }
 
     pub(crate) fn ensure_post_paste_access(&self) -> bool {
+        // Windows: no permission to ask for, but keys can't reach an app run as administrator.
+        #[cfg(target_os = "windows")]
+        if !cfg!(test)
+            && !rune::is_headless()
+            && self
+                .paste_target_pid()
+                .is_some_and(launch_clipboard::paste_blocked_to)
+        {
+            self.notch.push_toast(
+                notch::ToastKind::Copied,
+                launch_clipboard::PasteFallback::Elevated.toast(),
+            );
+            return false;
+        }
         if can_post_paste() {
             true
         } else {
@@ -4244,8 +4261,8 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
 }
 
 /// Hides Launch and pastes `rendered` into the app that gets focus back: Linux copies it and
-/// has Hyprland send the paste shortcut; macOS posts ⌘V to `target_pid`, restoring the
-/// clipboard afterwards when `restore`.
+/// has Hyprland send the paste shortcut; Windows copies it and sends Ctrl+V to `target_pid`'s
+/// window; macOS posts ⌘V to `target_pid`, restoring the clipboard afterwards when `restore`.
 pub(crate) fn paste_rendered_after_hide(
     s: &mut Launcher,
     tx: &mut Tx,
@@ -4262,22 +4279,52 @@ pub(crate) fn paste_rendered_after_hide(
         reset_and_close(s, tx);
         hyprland::paste_into_active_window();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // No restore either: putting the old contents back could race the target's paste.
+        // The copy is Launch's own, so it stays out of clipboard history (as on macOS).
+        let _ = restore;
+        s.watcher.suppress_text(&rendered.plain);
+        match &rendered.html {
+            Some(html) => {
+                tx.copy_rich(ClipboardContent::new(&rendered.plain).with_html(html.as_str()));
+            }
+            None => tx.copy(&rendered.plain),
+        }
+        reset_and_close(s, tx);
+        windows_paste(s, target_pid, rendered.cursor_rewind_chars);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         reset_and_close(s, tx);
         launch_snippets::paste_rendered_delayed(rendered, restore, target_pid);
     }
 }
 
+/// Windows: sends Ctrl+V to `target_pid`'s window once Launch has hidden; when it can't, the
+/// item stays copied and the toast says so.
+#[cfg(target_os = "windows")]
+fn windows_paste(s: &Launcher, target_pid: Option<i32>, cursor_rewind: usize) {
+    let notch = s.notch.clone();
+    launch_clipboard::paste_into_window(target_pid, cursor_rewind, move |why| {
+        notch.push_toast(notch::ToastKind::Copied, why.toast());
+    });
+}
+
 /// Pastes what's already on the clipboard into the app that gets focus once Launch has hidden.
-pub(crate) fn post_paste_after_hide(target_pid: Option<i32>) {
+pub(crate) fn post_paste_after_hide(s: &Launcher, target_pid: Option<i32>) {
     #[cfg(target_os = "linux")]
     {
-        let _ = target_pid;
+        let _ = (s, target_pid);
         hyprland::paste_into_active_window();
     }
-    #[cfg(not(target_os = "linux"))]
-    post_cmd_v_delayed(target_pid);
+    #[cfg(target_os = "windows")]
+    windows_paste(s, target_pid, 0);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = s;
+        post_cmd_v_delayed(target_pid);
+    }
 }
 
 pub(crate) fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
@@ -4646,8 +4693,8 @@ fn copy_or_paste_clipboard_item(
 ) -> bool {
     let target_pid = s.paste_target_pid();
     let will_paste = paste && !cfg!(test) && !rune::is_headless() && s.ensure_post_paste_access();
-    // macOS writes the pasteboard itself before posting ⌘V; Linux copies through Rune as a plain
-    // copy does, then has the compositor send the paste shortcut.
+    // macOS writes the pasteboard itself before posting ⌘V; Linux and Windows copy through Rune
+    // as a plain copy does, then send the paste shortcut (Hyprland; SendInput on Windows).
     let native_write = will_paste && cfg!(target_os = "macos");
     let (abs_image_path, touched) = {
         let mut store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4724,7 +4771,7 @@ fn copy_or_paste_clipboard_item(
 
     reset_and_close(s, tx);
     if will_paste {
-        post_paste_after_hide(target_pid);
+        post_paste_after_hide(s, target_pid);
     }
     true
 }

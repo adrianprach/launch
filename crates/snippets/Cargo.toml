@@ -20,5 +20,8 @@ objc2-foundation = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-core-graphics = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+launch-macos-ffi = { workspace = true }
+
 [lints]
 workspace = true

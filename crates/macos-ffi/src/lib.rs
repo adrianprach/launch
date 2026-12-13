@@ -27,6 +27,10 @@
 //! - [`tab_titles`]: Accessibility (`AXUIElementCopyAttributeValue`) reads of another app's
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
+//! - [`clipboard`] / [`foreground`] (Windows): the clipboard history listener
+//!   (`AddClipboardFormatListener` on a message-only window) and raw clipboard reads, and paste
+//!   into the previous app (`GetForegroundWindow` / `SetForegroundWindow`, token elevation,
+//!   `SendInput` Ctrl+V).
 //!
 //! On Windows the same API is backed by Win32 (`windows_usage`, `windows_sockets`,
 //! `windows_power`, `windows_session`): CPU/memory counters, the TCP/UDP owner tables,
@@ -39,10 +43,12 @@
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
 //! No child processes, no network, no polling.
 
+pub mod clipboard;
 #[cfg(target_os = "macos")]
 mod dictionary;
 #[cfg(target_os = "macos")]
 mod events;
+pub mod foreground;
 mod geometry;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -62,6 +68,10 @@ mod sockets;
 mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
+#[cfg(target_os = "windows")]
+mod windows_foreground;
 #[cfg(any(target_os = "windows", test))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod windows_logic;

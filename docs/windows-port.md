@@ -88,3 +88,19 @@ the current code.
   copy (Windows). `crates/search/data/tzdb/{zone.tab,iso3166.tab}` (tzdata 2026f, public
   domain) are embedded and used when no zoneinfo directory exists, so country and city
   lookups work there.
+- Clipboard history listens for `WM_CLIPBOARDUPDATE` (`AddClipboardFormatListener` on a
+  message-only window, `launch_macos_ffi::clipboard`); a worker thread reads and saves each
+  copy. Order: `CF_HDROP` files, registered `PNG`, `CF_DIBV5`/`CF_DIB` (converted to PNG), then
+  `CF_UNICODETEXT`; text wins over the picture Office/Excel add (`Rich Text Format`, `Csv`,
+  `Biff*`). A copy is skipped (with Skip concealed on) when it carries
+  `ExcludeClipboardContentFromMonitorProcessing` or `Clipboard Viewer Ignore`, or when
+  `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` is 0. The source app is the
+  foreground window's executable (`notepad.exe`). GIF formats aren't read.
+- Paste into the previous app: the foreground window (`GetForegroundWindow`) is kept in the
+  `i32` slot macOS uses for a pid (window handles are 32-bit significant). Launch copies through
+  Rune, hides, gives the window focus back (`SetForegroundWindow`; if the foreground lock refuses,
+  one retry with `AttachThreadInput`), waits for Shift/Alt/Win to be released and sends Ctrl+V
+  with `SendInput`. An elevated target (UIPI) or a refused `SendInput` leaves the item copied with
+  a "Copied ·" toast. Windows has no Accessibility permission, so paste access reports granted;
+  snippets don't restore the old clipboard afterwards (as on Linux) and their own copies stay out
+  of history. Snippet keyword expansion is unavailable on Windows (status page says so).

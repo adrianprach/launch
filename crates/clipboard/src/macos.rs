@@ -7,11 +7,11 @@ use launch_core::ClipboardOpGuard;
 
 use crate::{ClipboardCapture, ClipboardStore, now_unix_secs};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
 const SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[derive(Default)]
 struct WatcherControl {
     stop: std::sync::atomic::AtomicBool,
@@ -50,17 +50,19 @@ impl SuppressSlot {
     }
 }
 
-/// Demand-driven clipboard watcher: polls the macOS pasteboard, or follows Wayland selection
-/// events on Linux (`wayland.rs`).
+/// Demand-driven clipboard watcher: polls the macOS pasteboard, follows Wayland selection
+/// events on Linux (`wayland.rs`), or listens for `WM_CLIPBOARDUPDATE` on Windows (`windows.rs`).
 /// Stops completely when disabled in Settings and exits cleanly on Drop.
 pub struct ClipboardWatcher {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     control: Option<Arc<WatcherControl>>,
     join: Option<JoinHandle<()>>,
     suppress: Arc<SuppressSlot>,
     suppressed_change: Arc<AtomicIsize>,
     #[cfg(target_os = "linux")]
     cancel: Option<wl_clipboard_rs::watch::CancelHandle>,
+    #[cfg(target_os = "windows")]
+    listener: Option<launch_macos_ffi::clipboard::ClipboardListener>,
 }
 
 impl Default for ClipboardWatcher {
@@ -72,13 +74,15 @@ impl Default for ClipboardWatcher {
 impl ClipboardWatcher {
     pub fn new() -> Self {
         Self {
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             control: None,
             join: None,
             suppress: Arc::new(SuppressSlot::default()),
             suppressed_change: Arc::new(AtomicIsize::new(isize::MIN)),
             #[cfg(target_os = "linux")]
             cancel: None,
+            #[cfg(target_os = "windows")]
+            listener: None,
         }
     }
 
@@ -90,6 +94,12 @@ impl ClipboardWatcher {
     /// async shell workers do not overwrite the original entry's source metadata.
     pub fn suppress_fingerprint(&self, fingerprint: &str) {
         self.suppress.suppress(fingerprint.to_owned());
+    }
+
+    /// [`Self::suppress_fingerprint`] for a plain-text copy Launch is about to make itself.
+    pub fn suppress_text(&self, text: &str) {
+        self.suppress
+            .suppress(blake3::hash(text.as_bytes()).to_hex().to_string());
     }
 
     /// Suppresses ingest for a specific pasteboard `changeCount` produced by an internal write.
@@ -132,11 +142,53 @@ impl ClipboardWatcher {
                 self.join = Some(join);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        // Windows: `WM_CLIPBOARDUPDATE` on a listener thread (`launch_macos_ffi::clipboard`)
+        // wakes a worker that reads and saves the copy, so a slow image conversion never holds
+        // up the listener's window; changes that arrive meanwhile are read once.
+        #[cfg(target_os = "windows")]
+        {
+            let suppress = Arc::clone(&self.suppress);
+            let (wake, woken) = std::sync::mpsc::channel::<()>();
+            let Ok(worker) = std::thread::Builder::new()
+                .name("launch-clipboard-watch".to_owned())
+                .spawn(move || {
+                    while woken.recv().is_ok() {
+                        while woken.try_recv().is_ok() {}
+                        // Launch's own copies are dropped anyway; don't read them back first.
+                        if ClipboardOpGuard::is_suppressed() {
+                            continue;
+                        }
+                        let skip_concealed = store
+                            .lock()
+                            .map(|s| s.config().skip_concealed)
+                            .unwrap_or(true);
+                        let Some(capture) = crate::windows::read_capture(skip_concealed) else {
+                            continue;
+                        };
+                        if ingest_capture(capture, &store, &suppress) {
+                            revision.fetch_add(1, Ordering::AcqRel);
+                            on_change();
+                        }
+                    }
+                })
+            else {
+                return;
+            };
+            // The listener owns the only sender: once it stops, the worker's `recv` ends.
+            self.listener = launch_macos_ffi::clipboard::listen(move || {
+                let _ = wake.send(());
+            });
+            if self.listener.is_some() {
+                self.join = Some(worker);
+            } else {
+                let _ = worker.join();
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         self.start_polling(store, revision, on_change);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn start_polling<F>(
         &mut self,
         store: Arc<Mutex<ClipboardStore>>,
@@ -196,11 +248,13 @@ impl ClipboardWatcher {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(target_os = "windows")]
+        drop(self.listener.take());
         #[cfg(target_os = "linux")]
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         if let Some(ctl) = self.control.take() {
             ctl.stop.store(true, Ordering::Release);
             ctl.cvar.notify_all();
@@ -597,7 +651,7 @@ mod imp {
         0
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub fn read_pasteboard_capture(_skip_concealed: bool) -> Option<crate::ClipboardCapture> {
         None
     }
@@ -622,7 +676,102 @@ mod imp {
         false
     }
 
-    pub fn post_cmd_v_delayed(_target_pid: Option<i32>) {}
+    pub fn post_cmd_v_delayed(target_pid: Option<i32>) {
+        #[cfg(target_os = "windows")]
+        super::paste_into_window(target_pid, 0, |_| {});
+        #[cfg(not(target_os = "windows"))]
+        let _ = target_pid;
+    }
+}
+
+/// Why a Windows paste fell back to leaving the item on the clipboard.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteFallback {
+    /// The target runs as administrator: Windows drops keys sent to it from Launch (UIPI).
+    Elevated,
+    /// The previous window couldn't be brought back, or there was none.
+    NoTarget,
+    /// `SendInput` injected nothing.
+    InputBlocked,
+}
+
+#[cfg(target_os = "windows")]
+impl PasteFallback {
+    /// The toast text: the item is on the clipboard either way.
+    pub const fn toast(self) -> &'static str {
+        match self {
+            PasteFallback::Elevated => "Copied · can't paste into an app running as administrator",
+            PasteFallback::NoTarget => "Copied · paste it with Ctrl+V",
+            PasteFallback::InputBlocked => "Copied · Windows blocked the paste, use Ctrl+V",
+        }
+    }
+}
+
+/// Whether Windows would drop Launch's Ctrl+V aimed at `window` (an elevated app, UIPI).
+#[cfg(target_os = "windows")]
+pub fn paste_blocked_to(window: i32) -> bool {
+    launch_macos_ffi::foreground::input_blocked_to(window)
+}
+
+/// Windows: once the launcher has hidden and the copy just made (through Rune) has landed,
+/// gives `target` the focus back and sends Ctrl+V, then `cursor_rewind` Left Arrows (a
+/// snippet's cursor position). Runs on its own thread; `on_fallback` is called there when the
+/// paste can't be sent, leaving the item on the clipboard.
+#[cfg(target_os = "windows")]
+pub fn paste_into_window(
+    target: Option<i32>,
+    cursor_rewind: usize,
+    on_fallback: impl FnOnce(PasteFallback) + Send + 'static,
+) {
+    use launch_macos_ffi::{clipboard, foreground};
+
+    fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // Read before Rune's clipboard worker writes the copy queued in this same update.
+    let sequence_before = clipboard::sequence_number();
+    let _ = std::thread::Builder::new()
+        .name("launch-paste-ctrlv".to_owned())
+        .spawn(move || {
+            // Let the launcher hide and the copy land before pasting it.
+            std::thread::sleep(Duration::from_millis(40));
+            wait_until(Duration::from_millis(300), || {
+                clipboard::sequence_number() != sequence_before
+            });
+            wait_until(Duration::from_millis(200), || {
+                !clipboard::is_open_elsewhere()
+            });
+
+            let Some(window) = target.or_else(foreground::foreground_window) else {
+                on_fallback(PasteFallback::NoTarget);
+                return;
+            };
+            if foreground::input_blocked_to(window) {
+                on_fallback(PasteFallback::Elevated);
+                return;
+            }
+            if !foreground::focus_window(window)
+                && !foreground::wait_for_foreground(window, Duration::from_millis(400))
+            {
+                on_fallback(PasteFallback::NoTarget);
+                return;
+            }
+            foreground::wait_for_modifiers_released(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(30));
+            if !foreground::send_paste() {
+                on_fallback(PasteFallback::InputBlocked);
+                return;
+            }
+            if cursor_rewind > 0 {
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = foreground::send_left_arrows(cursor_rewind);
+            }
+        });
 }
 
 pub use imp::{
@@ -630,7 +779,7 @@ pub use imp::{
     write_png_to_pasteboard, write_text_to_pasteboard,
 };
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn read_pasteboard_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
     imp::read_pasteboard_capture(skip_concealed)
 }
