@@ -28,6 +28,10 @@
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
 //!
+//! - Windows ([`output_volume`], [`backlight_level`], [`screens`], [`media_sessions`] and
+//!   [`on_media_change`]): Core Audio's default endpoint, DDC/CI and WMI brightness for the
+//!   primary display, its size, and WinRT's system media sessions (`windows_*.rs`).
+//!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
@@ -56,6 +60,14 @@ mod sockets;
 mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(any(target_os = "windows", test))]
+mod windows_audio;
+#[cfg(target_os = "windows")]
+mod windows_com;
+#[cfg(any(target_os = "windows", test))]
+mod windows_display;
+#[cfg(any(target_os = "windows", test))]
+mod windows_media;
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
@@ -69,6 +81,8 @@ pub struct HoverTracker {
 pub struct Observer {
     #[cfg(target_os = "macos")]
     _inner: macos::ObserverInner,
+    #[cfg(target_os = "windows")]
+    _inner: windows_media::ObserverInner,
 }
 
 /// Calls `on_change(true)` when the pointer enters the window with this window number
@@ -125,13 +139,18 @@ pub fn on_active_space_change(f: impl Fn() + 'static) -> Option<Observer> {
 }
 
 /// The connected screens with their menu-bar height and hardware notch, in AppKit order (the
-/// first holds the menu bar). Empty off the main thread or on other platforms.
+/// first holds the menu bar). On Windows only the primary display, in points, with no menu bar
+/// or notch (any thread). Empty off the main thread on macOS, or on other platforms.
 pub fn screens() -> Vec<ScreenInfo> {
     #[cfg(target_os = "macos")]
     {
         macos::screens()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_display::primary_screen().into_iter().collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -174,7 +193,12 @@ pub fn output_volume() -> Option<OutputVolume> {
         let (level, muted) = linux_audio::volume()?;
         Some(OutputVolume { level, muted })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let (level, muted) = windows_audio::volume()?;
+        Some(OutputVolume { level, muted })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -191,7 +215,11 @@ pub fn set_output_volume(level: f32) -> bool {
     {
         linux_audio::set_volume(level)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_audio::set_volume(level)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         false
     }
@@ -215,36 +243,140 @@ pub fn set_output_muted(muted: bool) -> bool {
     {
         linux_audio::set_muted(muted)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_audio::set_muted(muted)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         false
     }
 }
 
-/// The built-in panel's backlight level (0..=1) on Linux (`/sys/class/backlight`). `None` with
-/// no backlight device, and always on macOS (brightness goes through BetterDisplay there).
+/// The display brightness (0..=1): on Linux the built-in panel's backlight
+/// (`/sys/class/backlight`); on Windows the primary display's, over DDC/CI for an external
+/// monitor or WMI for a laptop panel (slow-ish: call it off the UI thread). `None` with
+/// neither, and always on macOS (brightness goes through BetterDisplay there).
 pub fn backlight_level() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
         linux_logind::brightness()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_display::brightness()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// Sets the backlight level on Linux through logind. Returns whether it took; always `false`
-/// elsewhere.
+/// Sets the brightness [`backlight_level`] reads: through logind on Linux, DDC/CI or WMI on
+/// Windows. Returns whether it took; always `false` on macOS.
 #[allow(unused_variables)]
 pub fn set_backlight_level(level: f32) -> bool {
     #[cfg(target_os = "linux")]
     {
         linux_logind::set_brightness(level)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_display::set_brightness(level)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         false
+    }
+}
+
+/// Playback state of a system media session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStatus {
+    Playing,
+    Paused,
+    /// Opened or switching tracks.
+    Changing,
+    /// Stopped or closed: nothing to show.
+    Stopped,
+}
+
+/// A transport button for a media session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCommand {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// One app's system media session (Windows' media flyout).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaSession {
+    /// The app's AppUserModelID (`Spotify.exe`, `Chrome`, `Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`).
+    pub app_id: String,
+    pub status: MediaStatus,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 0 when the app reports no length.
+    pub duration_secs: f64,
+    /// Seconds in, counted on to now while it plays.
+    pub position_secs: f64,
+}
+
+/// The system media sessions, the system's current one first. Blocks briefly on WinRT, so
+/// call it off the UI thread. Empty off Windows (macOS asks players itself: `now_playing`).
+pub fn media_sessions() -> Vec<MediaSession> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::list()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The encoded thumbnail (PNG/JPEG bytes) of the session of `app_id` (else the current one).
+/// `None` without one, or off Windows. Blocks; call it off the UI thread.
+#[allow(unused_variables)]
+pub fn media_thumbnail(app_id: &str) -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::thumbnail(app_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Sends `command` to the session of `app_id` (else the current one). Returns whether the app
+/// took it. Blocks; call it off the UI thread. `false` off Windows.
+#[allow(unused_variables)]
+pub fn media_command(app_id: &str, command: MediaCommand) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::command(app_id, command)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Calls `f` (on a WinRT thread-pool thread) whenever a media session appears or goes, or one
+/// changes track or play state; once more right after subscribing. `None` off Windows or if the
+/// subscriber thread can't start. Don't call it in headless runs or tests.
+#[allow(unused_variables)]
+pub fn on_media_change(f: impl Fn() + Send + Sync + 'static) -> Option<Observer> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::observe(std::sync::Arc::new(f)).map(|inner| Observer { _inner: inner })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -587,7 +719,8 @@ mod tests {
             assert!(track_hover(1, |_| {}).is_none());
             assert!(on_screen_parameters_change(|| {}).is_none());
             assert!(on_active_space_change(|| {}).is_none());
-            assert!(screens().is_empty());
+            // Windows reads the primary display from any thread.
+            assert!(cfg!(target_os = "windows") || screens().is_empty());
             assert!(!set_shows_in_fullscreen(1, false));
             assert!(on_distributed_notification("launch.test", |_| {}).is_none());
         });

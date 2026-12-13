@@ -1,6 +1,12 @@
 //! Hosts the virtual notch: one Rune overlay per display slot, fed through a cloneable
 //! [`NotchLink`]. AppKit hover and screen/Space changes arrive through `launch-macos-ffi`
 //! (the only crate allowed `unsafe`); everything here is safe.
+//!
+//! Windows has no notch, so the primary display gets an "island" of [`ISLAND`] size at its top
+//! centre that behaves like one: a topmost overlay with no taskbar button that doesn't take
+//! focus when it shows, opening on hover (the overlay's own pointer enter/leave) or the notch
+//! hotkey. Sound, brightness and now playing come from Core Audio, DDC/CI or WMI, and WinRT's
+//! media sessions.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -28,6 +34,21 @@ use launch_quicklinks::OpenTarget;
 pub const SLOTS: usize = 3;
 /// Menu-bar height assumed for a pill when AppKit reports none but the bar is up.
 const FALLBACK_MENU_BAR: f32 = 24.0;
+/// Width and height of the Windows island at rest, in points: narrower than a MacBook notch so
+/// it covers little of a maximised window's title bar.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const ISLAND: (f32, f32) = (160.0, 24.0);
+
+/// A Windows screen with the island as its "notch", centred at the top.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn with_island(mut screen: ScreenInfo) -> ScreenInfo {
+    screen.notch = Some(launch_macos_ffi::NotchRect {
+        x: ((screen.width - ISLAND.0) / 2.0).max(0.0).round(),
+        width: ISLAND.0,
+        height: ISLAND.1,
+    });
+    screen
+}
 
 /// What one slot shows: a display and where on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,7 +204,14 @@ fn current_screens() -> Vec<ScreenInfo> {
             notch: None,
         }]
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        launch_macos_ffi::screens()
+            .into_iter()
+            .map(with_island)
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
     {
         launch_macos_ffi::screens()
     }
@@ -292,7 +320,7 @@ impl NotchLink {
     }
 
     /// A brightness reply from BetterDisplay, for whichever slot shows that display.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn apply_brightness_reply(&self, object: &str) {
         if let Some((display_id, level)) = crate::betterdisplay::parse_get_reply(object) {
             self.broadcast(move |s, _| s.set_brightness_reply(display_id, level));
@@ -392,6 +420,12 @@ impl NotchLink {
             let clock = tx.clock();
             s.set_now_playing((*found).clone(), clock, tx);
         });
+    }
+
+    /// A Windows media session appeared, went, or changed track or state.
+    #[cfg(target_os = "windows")]
+    fn on_media_sessions_changed(&self) {
+        self.broadcast(|s, _| s.on_player_changed());
     }
 
     /// A player posted its change notification.
@@ -668,6 +702,10 @@ impl NotchLink {
                 self.broadcast(move |s, _| s.hypr_shape = shape);
             }
         }
+        // Windows: no display-change notification reaches Launch, so re-read the primary
+        // display (a quick Win32 call) on each toggle.
+        #[cfg(target_os = "windows")]
+        self.refresh_displays();
         toggle_chain(Arc::new(self.handles()), 0, false);
     }
 
@@ -791,7 +829,14 @@ pub fn install<S: 'static>(
         let spec = OverlaySpec::new("Launch Notch", (200.0, 32.0), notch_view)
             .options(OverlayOptions {
                 level: OverlayLevel::AboveStatus,
-                keys: KeyPolicy::OnDemand,
+                // Windows: never take focus (`WS_EX_NOACTIVATE`), so a click on the island
+                // doesn't pull the foreground from a game or a fullscreen video. The hotkey
+                // still toggles the panel there, without arrow-key navigation.
+                keys: if cfg!(target_os = "windows") {
+                    KeyPolicy::None
+                } else {
+                    KeyPolicy::OnDemand
+                },
                 input: OverlayInput::All,
                 exclude_from_capture: false,
                 ..Default::default()
@@ -857,9 +902,16 @@ pub fn install<S: 'static>(
                 move |_| on_change.on_player_changed(player),
             ));
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            let on_media = link.clone();
+            o.extend(launch_macos_ffi::on_media_change(move || {
+                on_media.on_media_sessions_changed();
+            }));
+        }
+        #[cfg(target_os = "macos")]
         let on_reply = link.clone();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         o.extend(launch_macos_ffi::on_distributed_notification(
             crate::betterdisplay::RESPONSE,
             move |object| {
@@ -874,13 +926,15 @@ pub fn install<S: 'static>(
 
 #[cfg(target_os = "linux")]
 use linux_media as media;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use mac_media as media;
+#[cfg(target_os = "windows")]
+use windows_media as media;
 
 /// macOS sound and brightness: CoreAudio calls are quick, so they run right away; brightness
 /// goes to BetterDisplay as a distributed notification (its reply arrives through the
 /// observer).
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod mac_media {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -925,6 +979,77 @@ mod mac_media {
                     );
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+/// Windows sound and brightness run on one worker thread: DDC/CI and WMI take tens of
+/// milliseconds a call, and a dragged slider sends many values, so only the latest of each is
+/// applied. Brightness is the primary display's (the one the island is on).
+#[cfg(target_os = "windows")]
+mod windows_media {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    use super::NotchLink;
+    use crate::notch::NotchCommand;
+
+    pub(super) struct Worker(Sender<NotchCommand>);
+
+    impl Worker {
+        pub(super) fn start(link: NotchLink) -> Self {
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new()
+                .name("launch-notch-media".to_owned())
+                .spawn(move || run(&link, &rx));
+            Self(tx)
+        }
+
+        pub(super) fn send(&self, cmd: NotchCommand) {
+            let _ = self.0.send(cmd);
+        }
+    }
+
+    #[derive(Default)]
+    struct Pending {
+        refresh: Option<u32>,
+        volume: Option<f32>,
+        muted: Option<bool>,
+        brightness: Option<f32>,
+    }
+
+    fn take(p: &mut Pending, cmd: NotchCommand) {
+        match cmd {
+            NotchCommand::RefreshMedia { display_id } => p.refresh = Some(display_id),
+            NotchCommand::SetVolume(level) => p.volume = Some(level),
+            NotchCommand::SetMuted(muted) => p.muted = Some(muted),
+            NotchCommand::SetBrightness { level, .. } => p.brightness = Some(level),
+            // Night light and keyboard layouts are Hyprland's.
+            _ => {}
+        }
+    }
+
+    fn run(link: &NotchLink, rx: &Receiver<NotchCommand>) {
+        while let Ok(first) = rx.recv() {
+            let mut p = Pending::default();
+            take(&mut p, first);
+            while let Ok(more) = rx.try_recv() {
+                take(&mut p, more);
+            }
+            if let Some(level) = p.volume {
+                launch_macos_ffi::set_output_volume(level);
+            }
+            if let Some(muted) = p.muted {
+                launch_macos_ffi::set_output_muted(muted);
+            }
+            if let Some(level) = p.brightness {
+                launch_macos_ffi::set_backlight_level(level);
+            }
+            if let Some(display_id) = p.refresh {
+                link.refresh_volume();
+                if let Some(level) = launch_macos_ffi::backlight_level() {
+                    link.broadcast(move |s, _| s.set_brightness_reply(display_id, level));
+                }
             }
         }
     }
@@ -1104,6 +1229,39 @@ mod tests {
         slots: usize,
     ) -> Vec<Option<SlotAssignment>> {
         assign_slots_on(screens, settings, slots, false)
+    }
+
+    #[test]
+    fn windows_island_sits_at_the_top_centre_like_a_notch() {
+        let primary = with_island(ScreenInfo {
+            display_id: 1,
+            name: "DISPLAY1".into(),
+            builtin: true,
+            width: 1920.0,
+            height: 1080.0,
+            menu_bar_height: 0.0,
+            notch: None,
+        });
+        assert_eq!(
+            primary.notch,
+            Some(NotchRect {
+                x: 880.0,
+                width: ISLAND.0,
+                height: ISLAND.1,
+            })
+        );
+        let slots = assign_slots(&[primary], &NotchSettings::default(), SLOTS);
+        let first = slots[0].expect("the primary display shows the island");
+        assert!(!first.menu_bar_hidden);
+        assert_eq!(
+            first.placement.anchor,
+            Anchor::Notch {
+                x: 880.0,
+                width: ISLAND.0,
+                height: ISLAND.1,
+            }
+        );
+        assert!(slots[1..].iter().all(Option::is_none));
     }
 
     #[test]
