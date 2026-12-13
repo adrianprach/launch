@@ -28,6 +28,11 @@
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
 //!
+//! - [`apps_folder_entries`] / [`request_shell_icon`] / [`shell_open`] / [`activate_app`]
+//!   (Windows): the `shell:AppsFolder` app list, shell icons (`IShellItemImageFactory`),
+//!   `ShellExecuteExW` and `IApplicationActivationManager`, on STA worker threads of their own.
+//!   The shell starts what is opened, as NSWorkspace does on macOS.
+//!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
@@ -56,6 +61,8 @@ mod sockets;
 mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(target_os = "windows")]
+mod windows_shell;
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
@@ -576,6 +583,142 @@ pub fn calendar_events(start_unix: i64, end_unix: i64) -> Vec<CalendarEvent> {
     }
 }
 
+/// An app in the Windows Start menu's "All apps" list (`shell:AppsFolder`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppsFolderEntry {
+    /// The name the Start menu shows.
+    pub name: String,
+    /// The AppUserModelID of a Store/UWP app (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`),
+    /// or a desktop app's parsing name (an AUMID, or a known-folder path to its `.exe`).
+    pub parsing_name: String,
+}
+
+/// Every app in `shell:AppsFolder` (Windows). Blocks for up to a few seconds while the shell
+/// lists them; empty on other platforms or when the shell can't list them.
+pub fn apps_folder_entries() -> Vec<AppsFolderEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::apps_folder_entries()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// A rasterised icon: straight-alpha sRGB RGBA8, rows top first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Asks the Windows shell for the icon of `item` (a file, `.lnk` shortcut, `.exe`, or a parsing
+/// name such as `shell:AppsFolder\<AUMID>`) at about `px` pixels square. `on_done` runs on a
+/// worker thread with the icon, or `None` when there is none. Returns `false` (and never calls
+/// `on_done`) when the request couldn't be queued, and always off Windows.
+#[allow(unused_variables)]
+pub fn request_shell_icon(
+    item: &std::path::Path,
+    px: u32,
+    on_done: impl FnOnce(Option<ShellIcon>) + Send + 'static,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::request_shell_icon(item.to_path_buf(), px, on_done)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Opens `target` (a file, folder, shortcut, or URL of any scheme) with its default handler,
+/// or with `program` (an `.exe` path, or a name registered under App Paths such as
+/// `chrome.exe`) given `target` as its one argument, via `ShellExecuteExW` (Windows). Waits at
+/// most a second for the shell. An error off Windows.
+#[allow(unused_variables)]
+pub fn shell_open(
+    target: &std::ffi::OsStr,
+    program: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::shell_open(target, program)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Opening through the Windows shell is only supported on Windows.".to_owned())
+    }
+}
+
+/// Starts the app with this AppUserModelID or AppsFolder parsing name (Windows): packaged apps
+/// through `IApplicationActivationManager`, others as `shell:AppsFolder\<id>`. Returns once the
+/// request is queued, without waiting for the app; `false` off Windows.
+#[allow(unused_variables)]
+pub fn activate_app(app_id: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        !app_id.trim().is_empty() && windows_shell::activate_app(app_id.trim())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Quotes one command-line argument so `CommandLineToArgvW` (and the MSVC runtime) reads it
+/// back unchanged: wrapped in quotes when it has spaces, tabs or quotes, with `"` escaped and
+/// the backslashes before a quote doubled.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Premultiplied BGRA8 in place to straight-alpha RGBA8. A bitmap whose alpha is zero
+/// everywhere has no alpha channel and becomes opaque.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn unpremultiply_bgra(pixels: &mut [u8]) {
+    let no_alpha = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        if no_alpha {
+            p[3] = 255;
+            continue;
+        }
+        let a = u32::from(p[3]);
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +735,51 @@ mod tests {
             assert!(on_distributed_notification("launch.test", |_| {}).is_none());
         });
         handle.join().expect("no panic off the main thread");
+    }
+
+    #[test]
+    fn windows_args_are_quoted_for_command_line_to_argv() {
+        assert_eq!(
+            quote_windows_arg("https://example.com/?q=1"),
+            "https://example.com/?q=1"
+        );
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\Users\Me\My Notes.txt"),
+            r#""C:\Users\Me\My Notes.txt""#
+        );
+        assert_eq!(quote_windows_arg(r"C:\My Dir\"), r#""C:\My Dir\\""#);
+        assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn shell_bitmaps_become_straight_rgba() {
+        // Premultiplied half-transparent blue (BGRA) and an opaque red pixel.
+        let mut px = vec![64, 0, 0, 128, 0, 0, 255, 255];
+        unpremultiply_bgra(&mut px);
+        assert_eq!(px, vec![0, 0, 128, 128, 255, 0, 0, 255]);
+        // No alpha channel at all: opaque.
+        let mut px = vec![10, 20, 30, 0];
+        unpremultiply_bgra(&mut px);
+        assert_eq!(px, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn windows_shell_calls_are_no_ops_elsewhere() {
+        if cfg!(target_os = "windows") {
+            return;
+        }
+        assert!(apps_folder_entries().is_empty());
+        assert!(!request_shell_icon(
+            std::path::Path::new("x.lnk"),
+            32,
+            |_| {}
+        ));
+        assert!(shell_open(std::ffi::OsStr::new("https://example.com"), None).is_err());
+        assert!(!activate_app(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
     }
 
     #[cfg(target_os = "macos")]
