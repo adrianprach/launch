@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX v3 installer manifest for Launch (`cargo-wix`).
+  Installs per-user into %LOCALAPPDATA%\Programs\Launch with a Start Menu shortcut.
+  "Launch at login" is managed inside Launch's Settings rather than by the installer.
+  The UpgradeCode never changes (winget's manifest names it); Product Id is new per build.
+  cargo-wix passes Version, CargoTargetBinDir and -arch; release.yml runs
+  cargo-wix on the launch-app package with the already-built exe (see the "Build MSI" step).
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?if $(sys.BUILDARCH) = "x86" ?>
+    <?define Win64 = "no" ?>
+  <?else?>
+    <?define Win64 = "yes" ?>
+  <?endif?>
+
+  <Product
+    Id="*"
+    Name="Launch"
+    UpgradeCode="99ED319B-9C44-4588-B133-081FC33651F8"
+    Manufacturer="Launch Contributors"
+    Language="1033"
+    Codepage="1252"
+    Version="$(var.Version)">
+
+    <Package
+      Id="*"
+      Keywords="Installer"
+      Description="Launch - fast, local-first launcher"
+      Manufacturer="Launch Contributors"
+      InstallerVersion="500"
+      Languages="1033"
+      Compressed="yes"
+      InstallScope="perUser"
+      SummaryCodepage="1252" />
+
+    <MajorUpgrade
+      Schedule="afterInstallInitialize"
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="LaunchIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)..\..\..\packaging\icon\Launch.ico" />
+    <Property Id="ARPPRODUCTICON" Value="LaunchIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/adrianprach/launch" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/adrianprach/launch" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Launch">
+            <Component Id="LaunchExecutable" Guid="71F90F1D-93B9-4568-BAFB-8E41212C22DE" Win64="$(var.Win64)">
+              <RegistryKey Root="HKCU" Key="Software\Launch">
+                <RegistryValue Type="string" Name="InstallDir" Value="[INSTALLFOLDER]" KeyPath="yes" />
+              </RegistryKey>
+              <File Id="LaunchExe" Name="launch.exe" Source="$(var.CargoTargetBinDir)\launch.exe" />
+              <File Id="LaunchLicense" Name="LICENSE" Source="$(sys.SOURCEFILEDIR)..\..\..\LICENSE" />
+              <File Id="LaunchReadme" Name="README.md" Source="$(sys.SOURCEFILEDIR)..\..\..\README.md" />
+              <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+              <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenuShortcut" Guid="DE36CDE9-24E5-4BED-97C2-A96A2C6E8750" Win64="$(var.Win64)">
+          <RegistryKey Root="HKCU" Key="Software\Launch">
+            <RegistryValue Type="integer" Name="StartMenuShortcut" Value="1" KeyPath="yes" />
+          </RegistryKey>
+          <Shortcut
+            Id="LaunchStartMenuShortcut"
+            Name="Launch"
+            Description="Fast, local-first application launcher"
+            Target="[#LaunchExe]"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="LaunchIcon.ico" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainApplication" Title="Launch" Level="1" ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentRef Id="LaunchExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)License.rtf" />
+    <UI>
+      <UIRef Id="WixUI_Minimal" />
+    </UI>
+  </Product>
+</Wix>
