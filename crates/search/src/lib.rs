@@ -7,6 +7,7 @@ pub mod dictionary;
 pub mod emoji;
 pub mod stardict;
 mod timezones;
+pub mod windows_apps;
 
 pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};

@@ -20,7 +20,7 @@ impl AppCatalog {
     /// Apps in the default places (sample apps on macOS when none are found, e.g. in CI).
     pub fn discover() -> Self {
         let mut catalog = Self::discover_in(&default_app_search_dirs());
-        if catalog.items.is_empty() && !cfg!(target_os = "linux") {
+        if catalog.items.is_empty() && cfg!(target_os = "macos") {
             catalog.items = sample_apps();
         }
         catalog
@@ -39,12 +39,44 @@ impl AppCatalog {
         }
     }
 
+    /// Windows: Start Menu shortcuts in `dirs`, plus the `shell:AppsFolder` apps (Store/UWP)
+    /// when `dirs` holds one of the default Start Menu folders, sorted by title.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn discover_start_menu_in(dirs: &[PathBuf]) -> Self {
+        use crate::windows_apps as wa;
+        let started = Instant::now();
+        let env = |name: &str| std::env::var(name).ok();
+        let shortcuts = wa::collect_shortcuts(dirs, &env);
+        let defaults = launch_core::default_app_search_paths();
+        let same = |a: &PathBuf, b: &PathBuf| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        let apps_folder: Vec<(String, String)> =
+            if dirs.iter().any(|d| defaults.iter().any(|def| same(d, def))) {
+                apps_folder_entries()
+            } else {
+                Vec::new()
+            };
+        let self_exe = std::env::current_exe().ok();
+        let mut items = wa::build_items(&shortcuts, &apps_folder, self_exe.as_deref());
+        sort_by_title(&mut items);
+        Self {
+            items,
+            discovery_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
     pub fn discover_in(dirs: &[PathBuf]) -> Self {
         #[cfg(target_os = "linux")]
         {
             Self::discover_desktop_entries_in(dirs)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            Self::discover_start_menu_in(dirs)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             Self::discover_bundles_in(dirs)
         }
@@ -291,6 +323,21 @@ pub fn stress_apps(count: usize) -> Vec<SearchItem> {
             }
         })
         .collect()
+}
+
+/// The `shell:AppsFolder` apps as `(name, parsing name)` (Windows; COM in launch-macos-ffi).
+#[cfg(target_os = "windows")]
+fn apps_folder_entries() -> Vec<(String, String)> {
+    launch_macos_ffi::apps_folder_entries()
+        .into_iter()
+        .map(|e| (e.name, e.parsing_name))
+        .collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+fn apps_folder_entries() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 fn sort_by_title(items: &mut [SearchItem]) {

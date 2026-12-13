@@ -15,6 +15,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
 
+# Windows: the `shell:AppsFolder` app list (COM) for app discovery.
+[target.'cfg(target_os = "windows")'.dependencies]
+launch-macos-ffi = { workspace = true }
+
 [dev-dependencies]
 launch-core = { workspace = true, features = ["test-support"] }
 
