@@ -1678,6 +1678,7 @@ dependencies = [
  "pulseaudio",
  "rustix 1.1.6",
  "windows",
+ "windows-registry",
  "zbus",
 ]
 

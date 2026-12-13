@@ -28,6 +28,12 @@
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
 //!
+//! On Windows the same API is backed by Win32 (`windows_usage`, `windows_sockets`,
+//! `windows_power`, `windows_session`): CPU/memory counters, the TCP/UDP owner tables,
+//! `WM_CLOSE` / `TerminateProcess`, a power request for Caffeinate, lock / sleep / restart /
+//! shut down / sign out, the Recycle Bin and the `Run` key for launch at login. Their pure
+//! parts (`windows_logic`) build everywhere so their unit tests run on every platform.
+//!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
@@ -56,6 +62,24 @@ mod sockets;
 mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod windows_logic;
+#[cfg(target_os = "windows")]
+mod windows_power;
+#[cfg(target_os = "windows")]
+pub use windows_power::{SleepInhibitor, inhibit_sleep};
+#[cfg(target_os = "windows")]
+mod windows_session;
+#[cfg(target_os = "windows")]
+pub use windows_session::{
+    AppWindow, PowerAction, app_windows, close_all_app_windows, close_app_windows,
+    empty_recycle_bin, launch_at_login, power, set_launch_at_login,
+};
+#[cfg(target_os = "windows")]
+mod windows_sockets;
+#[cfg(target_os = "windows")]
+mod windows_usage;
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
@@ -324,7 +348,11 @@ pub fn cpu_ticks() -> Option<CpuTicks> {
     {
         linux::cpu_ticks()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -340,7 +368,11 @@ pub fn memory_usage() -> Option<MemoryUsage> {
     {
         linux::memory()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::memory()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -358,7 +390,11 @@ pub fn process_usage(pid: i32) -> Option<ProcessUsage> {
     {
         linux::process(pid)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::process(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -428,7 +464,7 @@ pub enum SignalError {
     NoSuchProcess,
     /// Another user's (or a protected) process.
     NotPermitted,
-    /// PID 0/1, a negative PID, Launch itself, or another platform.
+    /// PID 0/1 (and 4 on Windows), a negative PID, Launch itself, or another platform.
     Refused,
 }
 
@@ -443,7 +479,11 @@ pub fn open_sockets() -> Vec<SocketInfo> {
     {
         linux::open_sockets()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_sockets::open_sockets()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -460,25 +500,54 @@ pub fn process_name(pid: i32) -> Option<String> {
     {
         linux::process_name(pid)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::process_name(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// This user's process IDs (Linux, from `/proc`).
-#[cfg(target_os = "linux")]
+/// This user's process IDs (Linux: from `/proc`; Windows: the processes in Launch's own
+/// session, from a Toolhelp snapshot).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn own_process_ids() -> Vec<i32> {
-    linux::own_pids()
+    #[cfg(target_os = "linux")]
+    {
+        linux::own_pids()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::own_pids()
+    }
+}
+
+/// Full path of process `pid`'s executable (Windows, `QueryFullProcessImageNameW`).
+#[cfg(target_os = "windows")]
+pub fn process_path(pid: i32) -> Option<std::path::PathBuf> {
+    windows_usage::image_path(pid)
+}
+
+/// The `FileDescription` from an exe's version resource ("Google Chrome"), Windows only.
+#[cfg(target_os = "windows")]
+pub fn exe_description(exe: &std::path::Path) -> Option<String> {
+    windows_usage::file_description(exe)
 }
 
 /// Sends `SIGTERM` (or `SIGKILL` when `force`) to exactly one process. Refuses PID <= 1 and
-/// Launch itself; the kernel refuses other users' processes.
+/// Launch itself; the kernel refuses other users' processes. On Windows, without `force` an
+/// app with windows gets `WM_CLOSE`, anything else `TerminateProcess`; PID 4 (System) is
+/// refused too.
 #[allow(unused_variables)]
 pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
     // Never 0 / negative (process groups) or init; never Launch itself. Checked here, before
     // any platform backend.
-    if pid <= 1 || u32::try_from(pid).is_ok_and(|p| p == std::process::id()) {
+    if pid <= 1
+        || (cfg!(target_os = "windows") && pid == 4)
+        || u32::try_from(pid).is_ok_and(|p| p == std::process::id())
+    {
         return Err(SignalError::Refused);
     }
     #[cfg(target_os = "macos")]
@@ -489,7 +558,11 @@ pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
     {
         linux::signal(pid, force)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_session::signal(pid, force)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err(SignalError::Refused)
     }

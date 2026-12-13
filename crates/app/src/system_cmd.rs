@@ -2,6 +2,8 @@
 //!
 //! macOS: safe AppKit / Foundation APIs. Linux: logind over D-Bus for sleep, restart, shut down
 //! and locking; Hyprland for logging out and closing windows; plain file removal for the trash.
+//! Windows: Win32 through `launch_macos_ffi` (`LockWorkStation`, `SetSuspendState`,
+//! `InitiateShutdownW`, `ExitWindowsEx`, `SHEmptyRecycleBinW`, `WM_CLOSE` to app windows).
 //!
 //! Power and Finder commands send standard Apple Events (`NSAppleEventDescriptor`) on a
 //! short-lived background thread so a first-time macOS Automation permission prompt never
@@ -46,11 +48,11 @@ pub fn run(command: SystemCommand, immediate: bool) -> Result<(), String> {
 }
 
 /// Whether `command` exists on this platform (the rest are hidden from search and Settings).
-// The arms differ per platform; on one with neither (Windows) they would all read `false`.
+// The arms differ per platform; on one with none of them they would all read `false`.
 #[allow(clippy::match_like_matches_macro)]
 pub fn supported(command: SystemCommand) -> bool {
     match command {
-        SystemCommand::LockScreen => cfg!(target_os = "linux"),
+        SystemCommand::LockScreen => cfg!(any(target_os = "linux", target_os = "windows")),
         SystemCommand::ScreenSaver | SystemCommand::HideAllApps => cfg!(target_os = "macos"),
         _ => true,
     }
@@ -315,7 +317,49 @@ fn empty_trash_at(trash: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows: power and session calls block (Sleep until the machine wakes, the Recycle Bin
+/// while it empties), so they run on a short-lived thread. Windows doesn't ask before
+/// restarting, shutting down or signing out, so Launch asks for a second ↵ as on Linux.
+#[cfg(target_os = "windows")]
+mod platform {
+    use launch_core::SystemCommand;
+    use launch_macos_ffi::{PowerAction, power};
+
+    fn in_background(
+        f: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        std::thread::Builder::new()
+            .name("launch-system-cmd".to_owned())
+            .spawn(move || {
+                if let Err(err) = f() {
+                    eprintln!("launch: system command: {err}");
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| format!("Failed to dispatch system command: {err}"))
+    }
+
+    pub(super) fn run(command: SystemCommand, _immediate: bool) -> Result<(), String> {
+        match command {
+            // Quick and their errors are worth showing in the launcher.
+            SystemCommand::LockScreen => power(PowerAction::Lock),
+            SystemCommand::LogOut => power(PowerAction::LogOff),
+            SystemCommand::Restart => power(PowerAction::Reboot),
+            SystemCommand::ShutDown => power(PowerAction::PowerOff),
+            SystemCommand::Sleep => in_background(|| power(PowerAction::Suspend)),
+            SystemCommand::EmptyTrash => in_background(launch_macos_ffi::empty_recycle_bin),
+            SystemCommand::QuitAllApps => {
+                launch_macos_ffi::close_all_app_windows();
+                Ok(())
+            }
+            SystemCommand::ScreenSaver | SystemCommand::HideAllApps => {
+                Err("Not available on Windows.".to_owned())
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     use launch_core::SystemCommand;
 
@@ -364,7 +408,7 @@ mod tests {
         assert!(supported(SystemCommand::Restart));
         assert_eq!(
             supported(SystemCommand::LockScreen),
-            cfg!(target_os = "linux")
+            cfg!(any(target_os = "linux", target_os = "windows"))
         );
         assert_eq!(
             supported(SystemCommand::ScreenSaver),

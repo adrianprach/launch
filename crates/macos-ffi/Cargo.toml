@@ -50,7 +50,23 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", default-features = false, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+# Launch at login: the HKCU `Run` key (safe API, already in the lock file through Rune).
+windows-registry = "0.6"
 
 # The one exception to the workspace-wide `unsafe_code = "forbid"` (see README): `deny`, so
 # every unsafe item needs its own `#[allow(unsafe_code)]` and a `// SAFETY:` comment.
