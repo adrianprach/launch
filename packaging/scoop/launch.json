@@ -1,0 +1,34 @@
+{
+    "version": "0.4.4",
+    "description": "A small, fast, local-only launcher written in Rust.",
+    "homepage": "https://github.com/adrianprach/launch",
+    "license": "MIT",
+    "notes": "Launch keeps its data in %APPDATA%\\Launch. Default hotkey: Ctrl+Space.",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/adrianprach/launch/releases/download/v0.4.4/Launch-0.4.4-windows-x86_64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "launch.exe",
+    "shortcuts": [
+        [
+            "launch.exe",
+            "Launch"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/adrianprach/launch"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/adrianprach/launch/releases/download/v$version/Launch-$version-windows-x86_64.zip",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS-windows.txt",
+                    "regex": "$sha256\\s+$basename"
+                }
+            }
+        }
+    }
+}
