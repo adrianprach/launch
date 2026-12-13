@@ -1,5 +1,5 @@
-//! Opens quicklink and web search targets through `NSWorkspace` (no `open` child process), or
-//! on Linux by asking Hyprland to run `xdg-open`.
+//! Opens quicklink and web search targets through `NSWorkspace` (no `open` child process), on
+//! Linux by asking Hyprland to run `xdg-open`, and on Windows through `ShellExecuteExW`.
 //!
 //! Rune's `Tx::open_url` only takes `http`, `https` and `mailto`; quicklinks may use any
 //! scheme (`vscode://`, `raycast://`), local files, and a chosen application, so they go
@@ -21,7 +21,8 @@ thread_local! {
     static RECORDED: RefCell<Vec<OpenRequest>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Opens `target`, with the application `app` (bundle id or `.app` path) when given.
+/// Opens `target`, with the application `app` when given: a bundle id or `.app` path on macOS,
+/// a program on Linux, an `.exe` path or App Paths name (`chrome.exe`) on Windows.
 pub fn open(target: &OpenTarget, app: Option<&str>) -> Result<(), String> {
     let app = app.map(str::trim).filter(|a| !a.is_empty());
     if cfg!(test) || rune::is_headless() {
@@ -34,6 +35,18 @@ pub fn open(target: &OpenTarget, app: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     platform::open(target, app)
+}
+
+/// `scheme:` with a scheme of two or more characters (RFC 3986), so not a Windows drive letter.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn has_scheme(raw: &str) -> bool {
+    raw.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() >= 2
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 /// Takes the requests recorded by tests and headless runs.
@@ -102,11 +115,52 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows: `ShellExecuteExW` opens the target with its handler (any URL scheme, files,
+/// folders), or runs `app` (an `.exe` path, or an App Paths name such as `chrome.exe`) with the
+/// target as its argument. The shell starts it, not Launch.
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::ffi::OsStr;
+
+    use launch_quicklinks::OpenTarget;
+
+    pub(super) fn open(target: &OpenTarget, app: Option<&str>) -> Result<(), String> {
+        let target = match target {
+            // A link must name its scheme, so ShellExecute never reads it as a program to run
+            // (`calc`) or a drive path (`C:\...`).
+            OpenTarget::Url(raw) if super::has_scheme(raw) => OsStr::new(raw.as_str()),
+            OpenTarget::Url(raw) => return Err(format!("Not a valid URL: {raw}")),
+            OpenTarget::File(path) => path.as_os_str(),
+        };
+        launch_macos_ffi::shell_open(target, app.map(OsStr::new))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     use launch_quicklinks::OpenTarget;
 
     pub(super) fn open(_target: &OpenTarget, _app: Option<&str>) -> Result<(), String> {
         Err("Opening links is only supported on macOS.".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_scheme;
+
+    #[test]
+    fn links_need_a_real_scheme() {
+        for ok in [
+            "https://example.com",
+            "mailto:a@b.c",
+            "vscode://file/x",
+            "ms-settings:",
+        ] {
+            assert!(has_scheme(ok), "{ok}");
+        }
+        for bad in ["calc", r"C:\Windows\notepad.exe", "1ab:x", ":x", "a b:c"] {
+            assert!(!has_scheme(bad), "{bad}");
+        }
     }
 }

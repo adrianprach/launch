@@ -890,13 +890,39 @@ pub fn default_clipboard_blacklist() -> Vec<String> {
 }
 
 /// Where apps are discovered: `.app` bundle folders on macOS, the XDG `applications`
-/// directories (`.desktop` entries) on Linux.
+/// directories (`.desktop` entries) on Linux, the Start Menu `Programs` folders (`.lnk`
+/// shortcuts) on Windows.
 pub fn default_app_search_paths() -> Vec<PathBuf> {
     if cfg!(target_os = "linux") {
         xdg_application_dirs()
+    } else if cfg!(target_os = "windows") {
+        windows_start_menu_dirs_from(
+            std::env::var("ProgramData").ok().as_deref(),
+            std::env::var("APPDATA").ok().as_deref(),
+        )
     } else {
         macos_app_search_paths()
     }
+}
+
+/// `Programs` in the all-users Start Menu (`%ProgramData%`) then the user's (`%APPDATA%`).
+pub fn windows_start_menu_dirs_from(
+    program_data: Option<&str>,
+    appdata: Option<&str>,
+) -> Vec<PathBuf> {
+    [program_data, appdata]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|root| {
+            PathBuf::from(root)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+        })
+        .collect()
 }
 
 /// `$XDG_DATA_HOME/applications` then each `$XDG_DATA_DIRS/applications`, in precedence order.
@@ -1661,6 +1687,29 @@ mod prefs_tests {
     fn temp_dir(label: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("launch-core-{label}-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn windows_start_menu_dirs_come_from_program_data_then_appdata() {
+        let programs = |root: &str| {
+            PathBuf::from(root)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+        };
+        assert_eq!(
+            windows_start_menu_dirs_from(Some(r" C:\ProgramData "), Some(r"C:\Users\me\AppData")),
+            vec![
+                programs(r"C:\ProgramData"),
+                programs(r"C:\Users\me\AppData")
+            ]
+        );
+        assert_eq!(
+            windows_start_menu_dirs_from(Some(r"C:\ProgramData"), Some("  ")),
+            vec![programs(r"C:\ProgramData")]
+        );
+        assert!(windows_start_menu_dirs_from(None, None).is_empty());
     }
 
     fn make_item(id: &str, kind: ItemKind) -> SearchItem {

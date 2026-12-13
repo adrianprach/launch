@@ -1714,6 +1714,7 @@ dependencies = [
  "flate2",
  "jiff",
  "launch-core",
+ "launch-macos-ffi",
  "nucleo-matcher",
  "serde",
  "serde_json",

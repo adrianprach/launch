@@ -115,3 +115,23 @@ the current code.
   (`windows_display.rs`); now playing, thumbnails and transport from WinRT's
   `GlobalSystemMediaTransportControlsSessionManager`, whose change events refresh the card
   (`windows_media.rs`, `now_playing::Player::Session`).
+- Apps: Start Menu shortcuts (`*.lnk` under `%ProgramData%` then `%APPDATA%`
+  `\Microsoft\Windows\Start Menu\Programs`) plus the `shell:AppsFolder` list (Store/UWP apps)
+  when a default Start Menu folder is searched. The walk, the `.lnk` target read (MS-SHLLINK, in
+  plain Rust), the uninstaller/help/website filter and the dedupe (target + arguments, then
+  name; shortcuts beat AppsFolder) live in `launch_search::windows_apps`; only the AppsFolder
+  enumeration is COM (`launch_macos_ffi::apps_folder_entries`). A Store app is the path
+  `shell:AppsFolder\<AUMID>` in the existing `Action::OpenPath` / `IconRef::AppBundle`, so
+  launch-core has no Windows-only variants; it has no Reveal or Copy Path.
+- App icons come from the shell (`IShellItemImageFactory`, icon only, 48 px) on a worker
+  thread (`crates/app/src/windows_icons.rs`); rows draw the letter tile until an icon is ready.
+  Rune's own Windows `app_icon` reads only `.exe`/`.ico` files, so it can't do shortcuts or
+  Store apps.
+- Launching: shortcuts and `.exe` files through Rune's `Tx::open_path` (`ShellExecuteW` on its
+  worker); Store apps through `IApplicationActivationManager::ActivateApplication` (packaged
+  `Family!App` IDs), falling back to `ShellExecuteExW("shell:AppsFolder\<id>")`. Reveal is
+  Rune's `Tx::reveal_path` (`SHOpenFolderAndSelectItems`).
+- Links: `url_open` uses `ShellExecuteExW` (`launch_macos_ffi::shell_open`), because Rune's
+  `Tx::open_url` takes only `http`, `https` and `mailto`. A link must name a scheme (so it is
+  never read as a program or a drive path). A quicklink's application is an `.exe` path or an
+  App Paths name (`chrome.exe`); the target is passed as its one quoted argument.
