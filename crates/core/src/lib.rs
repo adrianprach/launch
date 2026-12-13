@@ -239,7 +239,7 @@ pub enum SystemCommand {
     EmptyTrash,
     QuitAllApps,
     HideAllApps,
-    /// Lock the screen (Linux: through logind or hyprlock).
+    /// Lock the screen (Linux: through logind or hyprlock; Windows: `LockWorkStation`).
     LockScreen,
 }
 
@@ -249,14 +249,14 @@ impl SystemCommand {
         self.ends_session()
     }
 
-    /// Ends the session or turns the machine off. macOS asks first itself; on Linux Launch
-    /// asks for a second ↵ instead.
+    /// Ends the session or turns the machine off. macOS asks first itself; on Linux and
+    /// Windows Launch asks for a second ↵ instead.
     pub const fn ends_session(self) -> bool {
         matches!(self, Self::LogOut | Self::Restart | Self::ShutDown)
     }
 
-    /// Linux asks for a second ↵ before running it: the session-ending commands, and Quit All
-    /// Apps (it closes every window at once).
+    /// Linux (and Windows, which doesn't ask either) asks for a second ↵ before running it:
+    /// the session-ending commands, and Quit All Apps (it closes every window at once).
     pub const fn confirms_on_linux(self) -> bool {
         self.ends_session() || matches!(self, Self::QuitAllApps)
     }
@@ -268,6 +268,7 @@ impl SystemCommand {
             Self::ShutDown => "Shut Down…",
             Self::Sleep => "Sleep",
             Self::ScreenSaver => "Start Screen Saver",
+            Self::EmptyTrash if cfg!(target_os = "windows") => "Empty Recycle Bin",
             Self::EmptyTrash => "Empty Trash",
             Self::QuitAllApps => "Quit All Apps",
             Self::HideAllApps => "Hide All Apps",

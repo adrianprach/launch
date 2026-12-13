@@ -390,7 +390,7 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Moon,
         tile_idx: hypr_view::HYPR_TILE,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     BuiltinCommandMeta {
         id: "system:lock-screen",
         title: "Lock Screen",
@@ -401,10 +401,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:log-out",
         title: "Log Out",
-        subtitle: if cfg!(target_os = "linux") {
-            "End this desktop session"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Log out of the current macOS account"
+        } else {
+            "End this desktop session"
         },
         glyph: icons::Glyph::LogOut,
         tile_idx: 3,
@@ -412,10 +412,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:restart",
         title: "Restart",
-        subtitle: if cfg!(target_os = "linux") {
-            "Restart this computer"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Restart this Mac"
+        } else {
+            "Restart this computer"
         },
         glyph: icons::Glyph::Restart,
         tile_idx: 3,
@@ -423,10 +423,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:shut-down",
         title: "Shut Down",
-        subtitle: if cfg!(target_os = "linux") {
-            "Shut down this computer"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Shut down this Mac"
+        } else {
+            "Shut down this computer"
         },
         glyph: icons::Glyph::Power,
         tile_idx: 0,
@@ -434,10 +434,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:sleep",
         title: "Sleep",
-        subtitle: if cfg!(target_os = "linux") {
-            "Suspend this computer"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Put this Mac to sleep"
+        } else {
+            "Suspend this computer"
         },
         glyph: icons::Glyph::Moon,
         tile_idx: 4,
@@ -452,11 +452,17 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     },
     BuiltinCommandMeta {
         id: "system:empty-trash",
-        title: "Empty Trash",
-        subtitle: if cfg!(target_os = "linux") {
-            "Empty the Trash"
+        title: if cfg!(target_os = "windows") {
+            "Empty Recycle Bin"
         } else {
+            "Empty Trash"
+        },
+        subtitle: if cfg!(target_os = "macos") {
             "Empty the macOS Trash"
+        } else if cfg!(target_os = "windows") {
+            "Empty the Recycle Bin on every drive"
+        } else {
+            "Empty the Trash"
         },
         glyph: icons::Glyph::Trash,
         tile_idx: 0,
@@ -1084,13 +1090,19 @@ fn builtin_command_items_with(
                 "S",
             ),
             "system:empty-trash" => (
-                vec![
-                    "empty trash".to_owned(),
-                    "trash".to_owned(),
-                    "bin".to_owned(),
-                    "clean".to_owned(),
-                    "system".to_owned(),
-                ],
+                {
+                    let mut kws = vec![
+                        "empty trash".to_owned(),
+                        "trash".to_owned(),
+                        "bin".to_owned(),
+                        "clean".to_owned(),
+                        "system".to_owned(),
+                    ];
+                    if cfg!(target_os = "windows") {
+                        kws.extend(["empty recycle bin".to_owned(), "recycle bin".to_owned()]);
+                    }
+                    kws
+                },
                 Action::SystemCommand(SystemCommand::EmptyTrash),
                 "T",
             ),
@@ -2001,11 +2013,11 @@ impl Launcher {
         }
     }
 
-    /// Runs a system command from its hotkey. On Linux, Log Out / Restart / Shut Down and Quit
-    /// All Apps ask first, like the launcher's ↵: the launcher opens on that command with "Press ↵ again", so one
+    /// Runs a system command from its hotkey. On Linux and Windows, Log Out / Restart / Shut
+    /// Down and Quit All Apps ask first, like the launcher's ↵: the launcher opens on that command with "Press ↵ again", so one
     /// stray key press never ends the session.
     fn run_system_command_from_shortcut(&mut self, cmd: SystemCommand, tx: &mut Tx) {
-        if !(cfg!(target_os = "linux") && cmd.confirms_on_linux()) {
+        if !(cfg!(any(target_os = "linux", target_os = "windows")) && cmd.confirms_on_linux()) {
             if let Err(err) = system_cmd::run(cmd, false) {
                 // Say why in the launcher rather than failing silently.
                 self.last_hidden_at = None;
@@ -4525,7 +4537,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::SystemCommand(cmd)) => {
             let cmd = *cmd;
             let immediate = alt && cmd.supports_immediate();
-            if cfg!(target_os = "linux")
+            if cfg!(any(target_os = "linux", target_os = "windows"))
                 && !immediate
                 && cmd.confirms_on_linux()
                 && s.pending_system_confirm != Some(cmd)
