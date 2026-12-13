@@ -37,6 +37,8 @@ mod theme;
 mod tray_glyph;
 mod updates;
 mod url_open;
+#[cfg(target_os = "windows")]
+mod windows_icons;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -3673,6 +3675,8 @@ impl Launcher {
 
     fn setup(&mut self, waker: Waker) {
         self.icon_cache = Some(ImageCache::new(waker.clone()));
+        #[cfg(target_os = "windows")]
+        windows_icons::set_waker(waker.clone());
         self.search.set_waker(waker.clone());
         self.fx.set_waker(waker.clone());
         self.dict.set_waker(waker.clone());
@@ -3725,17 +3729,22 @@ impl Launcher {
         let IconRef::AppBundle(path) = &item.icon else {
             return None;
         };
-        let cache = self.icon_cache.as_ref()?;
-        Some(
-            self.icon_lru
-                .borrow_mut()
-                .get_or_load(path.clone(), |p| cache.app_icon_scaled(p, 22.0, 2.0)),
-        )
+        self.app_icon_at(path)
     }
 
     /// The icon of the app bundle at `path`, cached like the root list's app icons.
     pub(crate) fn app_icon_at(&self, path: &Path) -> Option<Image> {
         let cache = self.icon_cache.as_ref()?;
+        // Windows: the shell's icon (shortcuts, Store apps), once its worker has it.
+        #[cfg(target_os = "windows")]
+        if !rune::is_headless() {
+            let (w, h, rgba) = windows_icons::icon(path)?;
+            return Some(
+                self.icon_lru
+                    .borrow_mut()
+                    .get_or_load(path.to_path_buf(), |_| cache.rgba(w, h, rgba)),
+            );
+        }
         Some(
             self.icon_lru
                 .borrow_mut()
@@ -4057,12 +4066,26 @@ pub(crate) fn launcher_placement_for(
     }
 }
 
+/// A Windows Store/AppsFolder app (`shell:AppsFolder\\<AUMID>`), which has no file of its own.
+fn is_apps_folder_app(path: &Path) -> bool {
+    launch_search::windows_apps::apps_folder_id(path).is_some()
+}
+
 /// Opens an app item: macOS bundles through Rune (`NSWorkspace`); on Linux a `.desktop` entry
-/// is started through Hyprland. Headless runs record the request instead.
+/// is started through Hyprland; on Windows shortcuts open through Rune (`ShellExecuteW`) and
+/// Store apps through the shell's activation manager. Headless runs record the request instead.
 fn open_app_path(tx: &mut Tx, path: &Path) {
     #[cfg(target_os = "linux")]
     if !rune::is_headless() && path.extension().is_some_and(|e| e == "desktop") {
         hyprland::launch_desktop_entry(path);
+        return;
+    }
+    // Windows: a Store/AppsFolder app; shortcuts and `.exe` files open as files below.
+    #[cfg(target_os = "windows")]
+    if !rune::is_headless()
+        && let Some(app_id) = launch_search::windows_apps::apps_folder_id(path)
+    {
+        launch_macos_ffi::activate_app(app_id);
         return;
     }
     let _ = tx.open_path(path);
@@ -5359,25 +5382,30 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             keycaps: &["↵"],
                             destructive: false,
                         });
-                        actions.push(PanelActionItem {
-                            id: PanelActionId::RootRevealInFinder(path.clone()),
-                            group: 0,
-                            label: if cfg!(target_os = "macos") {
-                                "Reveal in Finder"
-                            } else {
-                                "Show in Files"
-                            }
-                            .to_owned(),
-                            keycaps: &["⌘", "↵"],
-                            destructive: false,
-                        });
-                        actions.push(PanelActionItem {
-                            id: PanelActionId::RootCopyPath(path.clone()),
-                            group: 0,
-                            label: "Copy Path".to_owned(),
-                            keycaps: &["⌘", "⇧", "C"],
-                            destructive: false,
-                        });
+                        // A Windows Store app has no file to show or copy.
+                        if !is_apps_folder_app(path) {
+                            actions.push(PanelActionItem {
+                                id: PanelActionId::RootRevealInFinder(path.clone()),
+                                group: 0,
+                                label: if cfg!(target_os = "macos") {
+                                    "Reveal in Finder"
+                                } else if cfg!(target_os = "windows") {
+                                    "Open File Location"
+                                } else {
+                                    "Show in Files"
+                                }
+                                .to_owned(),
+                                keycaps: &["⌘", "↵"],
+                                destructive: false,
+                            });
+                            actions.push(PanelActionItem {
+                                id: PanelActionId::RootCopyPath(path.clone()),
+                                group: 0,
+                                label: "Copy Path".to_owned(),
+                                keycaps: &["⌘", "⇧", "C"],
+                                destructive: false,
+                            });
+                        }
                         actions.push(PanelActionItem {
                             id: PanelActionId::OpenClipboardHistory,
                             group: 1,
@@ -6175,8 +6203,9 @@ fn row_subtitle(item: &SearchItem, is_active_theme: bool, alias: Option<&str>) -
         } else {
             String::new()
         }
-    } else if cfg!(target_os = "linux") && item.kind == ItemKind::App {
-        // `.desktop` entries carry their GenericName or Comment.
+    } else if cfg!(any(target_os = "linux", target_os = "windows")) && item.kind == ItemKind::App {
+        // `.desktop` entries carry their GenericName or Comment; Windows shortcuts their
+        // Start Menu folder.
         if item.subtitle.is_empty() {
             "Application".to_owned()
         } else {
@@ -6438,6 +6467,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .picked_app_item()
             .and_then(|it| it.actions.first())
             .cloned()
+        && !is_apps_folder_app(&path)
     {
         let _ = tx.reveal_path(&path);
         reset_and_close_launching(s, tx);
@@ -6466,6 +6496,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .picked_app_item()
             .and_then(|it| it.actions.first())
             .cloned()
+            && !is_apps_folder_app(&path)
         {
             tx.copy(path.display().to_string());
             reset_and_close(s, tx);
@@ -7429,7 +7460,7 @@ fn main() {
         AppCatalog::discover_in(&initial_prefs.app_search_paths)
     };
     if headless
-        || (!cfg!(target_os = "linux")
+        || (cfg!(target_os = "macos")
             && catalog.items.is_empty()
             && initial_prefs.app_search_paths == default_app_search_paths())
     {
