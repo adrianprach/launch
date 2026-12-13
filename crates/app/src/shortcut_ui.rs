@@ -573,19 +573,36 @@ pub fn format_shortcut_hint(accel: &str) -> String {
     }
     trimmed
         .parse::<Shortcut>()
-        .map(|s| s.keycaps().join(""))
+        .map(|s| join_keycaps(&s.keycaps()))
         .unwrap_or_else(|_| trimmed.to_owned())
+}
+
+/// macOS glyphs read as one chord ("⌥Space"); word labels elsewhere need a separator
+/// ("Ctrl+Space", not "CtrlSpace").
+pub(crate) fn join_keycaps(caps: &[String]) -> String {
+    caps.join(if cfg!(target_os = "macos") { "" } else { "+" })
 }
 
 fn friendly_shortcut_error(error: &ShortcutError, shortcut: Option<&Shortcut>) -> String {
     let chord = shortcut
-        .map(|s| s.keycaps().join(""))
+        .map(|s| join_keycaps(&s.keycaps()))
         .unwrap_or_else(|| "Shortcut".to_owned());
     match error {
         ShortcutError::InvalidAccelerator(_)
             if shortcut.is_some_and(|s| s.require_modifier().is_err()) =>
         {
-            "Add ⌘, ⌃, or ⌥ modifier.".to_owned()
+            if cfg!(target_os = "macos") {
+                "Add ⌘, ⌃, or ⌥ modifier.".to_owned()
+            } else {
+                format!(
+                    "Add a Ctrl, Alt, or {} modifier.",
+                    if cfg!(target_os = "windows") {
+                        "Win"
+                    } else {
+                        "Super"
+                    }
+                )
+            }
         }
         ShortcutError::Conflict => format!("{chord} is already in use."),
         ShortcutError::Unsupported => "Global shortcuts are unsupported here.".to_owned(),
@@ -604,7 +621,10 @@ pub(crate) fn format_register_error<S: 'static>(
         && let Some(sc) = shortcut
         && let Some(owner) = handle.shortcut_owner(sc)
     {
-        return format!("{} is used by {owner}.", sc.keycaps().join(""));
+        return format!(
+            "{} is used by {owner}.",
+            crate::shortcut_ui::join_keycaps(&sc.keycaps())
+        );
     }
     friendly_shortcut_error(error, shortcut)
 }

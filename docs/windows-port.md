@@ -70,3 +70,20 @@ branches `win/foundation`, `win/apps`, `win/clipboard`, `win/system`, `win/media
 (each ends in a `wip(windows): ...` commit). The code moved a lot since, so don't merge those
 branches. Read them for ideas (`git show win/apps -- crates/`), then write the change fresh on
 the current code.
+
+## Decisions
+
+- Data lives in `%APPDATA%\Launch` (clipboard history in `%APPDATA%\Launch\clipboard`);
+  `LAUNCH_DATA_DIR` still wins (`launch_core::DataDir`).
+- The default launcher hotkey is `ctrl+space` on Windows (Alt+Space opens the window menu
+  and is PowerToys Run's default). Clipboard and snippets keep `alt+shift+v` / `alt+shift+s`.
+  Hotkeys register through Rune's `RegisterHotKey` backend; the Linux `launch --toggle`
+  socket stays Linux-only.
+- Ctrl acts as Cmd: Rune already sets `mods.cmd` for Ctrl off macOS, so no app code is
+  needed. Shortcut hints use Rune's Windows words joined with `+` ("Ctrl+Space").
+- The launcher is a borderless, transparent, topmost tool window (no taskbar or Alt-Tab
+  entry) that takes focus when shown (`WindowsWindowOptions::tool_window`, no `no_activate`).
+- Time zones: jiff's `tzdb-bundle-platform` bundles the tzdb only where there's no system
+  copy (Windows). `crates/search/data/tzdb/{zone.tab,iso3166.tab}` (tzdata 2026f, public
+  domain) are embedded and used when no zoneinfo directory exists, so country and city
+  lookups work there.

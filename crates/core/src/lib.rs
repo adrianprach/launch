@@ -1091,7 +1091,13 @@ impl Default for UserPrefs {
             clipboard_enabled: true,
             clipboard_max_items: 500,
             clipboard_retention_days: 30,
-            launcher_shortcut: "alt+space".to_owned(),
+            // Alt+Space opens the window menu on Windows (and PowerToys Run uses it).
+            launcher_shortcut: if cfg!(target_os = "windows") {
+                "ctrl+space"
+            } else {
+                "alt+space"
+            }
+            .to_owned(),
             clipboard_shortcut: "alt+shift+v".to_owned(),
             snippets_shortcut: "alt+shift+s".to_owned(),
             snippets_expansion_enabled: true,
@@ -2287,8 +2293,9 @@ mod prefs_tests {
 pub struct DataDir;
 
 /// Where data lives without `LAUNCH_DATA_DIR`: `~/Library/Application Support/Launch` on
-/// macOS, `$XDG_DATA_HOME/launch` (`~/.local/share/launch`) on Linux.
-#[cfg(not(target_os = "linux"))]
+/// macOS, `$XDG_DATA_HOME/launch` (`~/.local/share/launch`) on Linux, `%APPDATA%\Launch`
+/// on Windows (there `home` is `%APPDATA%`, see [`home_dir_env`]).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn default_data_dir(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Application Support")
@@ -2302,9 +2309,25 @@ fn default_data_dir(home: &Path) -> PathBuf {
         .join("launch")
 }
 
+#[cfg(target_os = "windows")]
+fn default_data_dir(appdata: &Path) -> PathBuf {
+    appdata.join("Launch")
+}
+
+/// The base folder handed to [`default_data_dir`] / [`default_clipboard_dir`]: `HOME` on
+/// macOS and Linux, `APPDATA` (the roaming profile folder) on Windows.
+fn home_dir_env() -> Option<String> {
+    if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok()
+    } else {
+        std::env::var("HOME").ok()
+    }
+}
+
 /// Clipboard history without `LAUNCH_DATA_DIR`: `~/Library/Logs/Launch/clipboard` on macOS,
-/// `$XDG_STATE_HOME/launch/clipboard` (`~/.local/state/launch/clipboard`) on Linux.
-#[cfg(not(target_os = "linux"))]
+/// `$XDG_STATE_HOME/launch/clipboard` (`~/.local/state/launch/clipboard`) on Linux,
+/// `%APPDATA%\Launch\clipboard` on Windows.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn default_clipboard_dir(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Logs")
@@ -2318,6 +2341,11 @@ fn default_clipboard_dir(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".local/state"))
         .join("launch")
         .join("clipboard")
+}
+
+#[cfg(target_os = "windows")]
+fn default_clipboard_dir(appdata: &Path) -> PathBuf {
+    appdata.join("Launch").join("clipboard")
 }
 
 impl DataDir {
@@ -2335,7 +2363,7 @@ impl DataDir {
 
     pub fn resolve() -> PathBuf {
         let override_dir = std::env::var("LAUNCH_DATA_DIR").ok();
-        let home = std::env::var("HOME").ok();
+        let home = home_dir_env();
         Self::resolve_from(override_dir.as_deref(), home.as_deref())
     }
 
@@ -2359,7 +2387,7 @@ impl DataDir {
     /// Resolves Launch's clipboard log directory from the current process environment.
     pub fn resolve_clipboard() -> PathBuf {
         let override_dir = std::env::var("LAUNCH_DATA_DIR").ok();
-        let home = std::env::var("HOME").ok();
+        let home = home_dir_env();
         Self::resolve_clipboard_from(override_dir.as_deref(), home.as_deref())
     }
 }
@@ -2409,7 +2437,21 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    fn data_dir_falls_back_to_appdata_launch() {
+        let appdata = r"C:\Users\u\AppData\Roaming";
+        assert_eq!(
+            DataDir::resolve_from(None, Some(appdata)),
+            Path::new(appdata).join("Launch")
+        );
+        assert_eq!(
+            DataDir::resolve_clipboard_from(None, Some(appdata)),
+            Path::new(appdata).join("Launch").join("clipboard")
+        );
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn data_dir_falls_back_to_macos_application_support_launch() {
         let resolved = DataDir::resolve_from(Some("   "), Some("/Users/example"));
         assert_eq!(

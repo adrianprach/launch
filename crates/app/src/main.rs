@@ -2878,7 +2878,7 @@ impl Launcher {
 
     fn check_app_shortcut_conflict(&self, sc: &Shortcut) -> Option<String> {
         let canon = sc.to_string();
-        let caps = sc.keycaps().join("");
+        let caps = crate::shortcut_ui::join_keycaps(&sc.keycaps());
         let matches = |raw: &str| {
             let trimmed = raw.trim();
             !trimmed.is_empty()
@@ -8080,6 +8080,23 @@ fn main() {
         let launcher_opts = if cfg!(target_os = "macos") {
             WindowOptions::launcher_panel()
                 .macos(|m| m.corner_radius(12.0).accepts_first_mouse(true))
+        } else if cfg!(target_os = "windows") {
+            // A topmost tool window: off the taskbar and Alt-Tab, but it still takes keyboard
+            // focus when shown (no `no_activate`), so typing and dismiss-on-blur work.
+            WindowOptions {
+                visible: false,
+                borderless: true,
+                transparent: true,
+                resizable: false,
+                always_on_top: true,
+                min_size: Some((360.0, 56.0)),
+                ..Default::default()
+            }
+            .windows(
+                rune::WindowsWindowOptions::default()
+                    .tool_window(true)
+                    .undecorated_shadow(false),
+            )
         } else {
             WindowOptions {
                 visible: false,

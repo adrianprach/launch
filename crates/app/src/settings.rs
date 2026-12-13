@@ -938,7 +938,7 @@ pub(super) fn check_shortcut_collision(
     slot: ShortcutSlot<'_>,
     next: &Shortcut,
 ) -> Result<(), String> {
-    let caps = next.keycaps().join("");
+    let caps = crate::shortcut_ui::join_keycaps(&next.keycaps());
     let app_slots = [
         (
             AppShortcutSlot::Launcher,
