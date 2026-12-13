@@ -1,6 +1,6 @@
 mod ai_view;
 mod answer_card;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;

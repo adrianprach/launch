@@ -104,3 +104,14 @@ the current code.
   a "Copied ·" toast. Windows has no Accessibility permission, so paste access reports granted;
   snippets don't restore the old clipboard afterwards (as on Linux) and their own copies stay out
   of history. Snippet keyword expansion is unavailable on Windows (status page says so).
+- The notch is an "island" (160×24 pt, `notch_host::ISLAND`) at the top centre of the
+  primary display, placed as if it were a hardware notch (`Anchor::Notch`). It is a Rune
+  overlay (topmost, no taskbar button) with `KeyPolicy::None`, so it never takes focus: hover
+  (the overlay's pointer enter/leave) and the notch hotkey open it, without arrow-key
+  navigation. The display is re-read on each hotkey toggle (no display-change event yet).
+  My Schedule is hidden (macOS calendar only), as on Linux.
+- Notch media: volume from Core Audio's default render endpoint (`windows_audio.rs`);
+  brightness of the primary display over DDC/CI, else WMI for a laptop panel
+  (`windows_display.rs`); now playing, thumbnails and transport from WinRT's
+  `GlobalSystemMediaTransportControlsSessionManager`, whose change events refresh the card
+  (`windows_media.rs`, `now_playing::Player::Session`).

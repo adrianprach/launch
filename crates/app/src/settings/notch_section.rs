@@ -534,7 +534,8 @@ fn tile_name(tile: NotchTile) -> (&'static str, &'static str) {
 /// The panel's sections in order: a switch each, and arrows to move them up or down.
 fn widgets_card(n: &NotchSettings, on: bool, p: &Palette) -> El {
     let mut list = n.widget_list();
-    if LINUX {
+    // My Schedule reads the macOS calendar.
+    if !cfg!(target_os = "macos") {
         list.retain(|e| e.item != NotchWidget::Schedule);
     }
     let last = list.len().saturating_sub(1);
