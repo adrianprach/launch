@@ -27,16 +27,22 @@
 //! - [`tab_titles`]: Accessibility (`AXUIElementCopyAttributeValue`) reads of another app's
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
+//! - [`clipboard`] / [`foreground`] (Windows): the clipboard history listener
+//!   (`AddClipboardFormatListener` on a message-only window) and raw clipboard reads, and paste
+//!   into the previous app (`GetForegroundWindow` / `SetForegroundWindow`, token elevation,
+//!   `SendInput` Ctrl+V).
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
 //! No child processes, no network, no polling.
 
+pub mod clipboard;
 #[cfg(target_os = "macos")]
 mod dictionary;
 #[cfg(target_os = "macos")]
 mod events;
+pub mod foreground;
 mod geometry;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -56,6 +62,10 @@ mod sockets;
 mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
+#[cfg(target_os = "windows")]
+mod windows_foreground;
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
