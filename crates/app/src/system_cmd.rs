@@ -46,6 +46,8 @@ pub fn run(command: SystemCommand, immediate: bool) -> Result<(), String> {
 }
 
 /// Whether `command` exists on this platform (the rest are hidden from search and Settings).
+// The arms differ per platform; on one with neither (Windows) they would all read `false`.
+#[allow(clippy::match_like_matches_macro)]
 pub fn supported(command: SystemCommand) -> bool {
     match command {
         SystemCommand::LockScreen => cfg!(target_os = "linux"),

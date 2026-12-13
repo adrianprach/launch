@@ -45,6 +45,13 @@ pulseaudio = "0.3.2"
 # Notch brightness: logind's Session.SetBrightness on the system bus (Rune already uses zbus).
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
+# Windows backends for the same API: Win32/WinRT through the `windows` crate (the version Rune
+# uses). Add features one per line, sorted (see docs/windows-port.md).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+] }
+
 # The one exception to the workspace-wide `unsafe_code = "forbid"` (see README): `deny`, so
 # every unsafe item needs its own `#[allow(unsafe_code)]` and a `// SAFETY:` comment.
 [lints.rust]

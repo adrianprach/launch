@@ -1,0 +1,72 @@
+# Windows port: conventions
+
+Branch `windows-support` (from `dev`), spike issue #8. Target: Windows 10 22H2 and Windows 11,
+`x86_64-pc-windows-msvc` first, `aarch64-pc-windows-msvc` next. Read this before changing
+anything for Windows.
+
+## Where Windows code goes
+
+Follow the Linux port's shape, so the app keeps calling one cross-platform API:
+
+- **System calls live in `crates/macos-ffi` (`launch-macos-ffi`)**, despite the name. It is
+  the crate that may use `unsafe`, and it already holds the Linux backends (`linux.rs`,
+  `linux_audio.rs`, `linux_logind.rs`). Add Windows backends as `windows_*.rs` modules there,
+  each declared `#[cfg(target_os = "windows")] mod windows_<area>;` in `lib.rs`. Extend the
+  existing public functions with a `#[cfg(target_os = "windows")]` arm next to the macOS and
+  Linux arms, and narrow the fallback arm to
+  `#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]`.
+  Don't change the public types unless the shape truly differs; if it does, change the
+  macOS and Linux arms to match in the same commit.
+- **`unsafe` rules** (the crate sets `unsafe_code = "deny"`): put `#[allow(unsafe_code)]` on
+  the narrowest item that needs it, give every `unsafe` block a `// SAFETY:` comment, keep
+  the public API 100 % safe (plain values, closures, RAII guards that clean up on drop), and
+  be a no-op or return `None` / empty off Windows. Never call into the real system from unit
+  tests or headless runs (`rune::is_headless()`).
+- **Win32/WinRT bindings**: the `windows` crate, version `0.62` (the one Rune uses, so it is
+  compiled once). It is declared under `[target.'cfg(target_os = "windows")'.dependencies]`
+  in `crates/macos-ffi/Cargo.toml`; add the features you need one per line, sorted, so
+  parallel branches merge cleanly. Safe crates (`windows-registry`, plain `std`) may be used
+  directly where no `unsafe` is needed.
+- **App code** (`crates/app`, `crates/clipboard`, `crates/snippets`, `crates/search`, ...)
+  stays `unsafe_code = "forbid"`. Add Windows behaviour behind `cfg(target_os = "windows")`
+  in the module that already does it for macOS/Linux (for example a `#[cfg(target_os =
+  "windows")] mod platform` beside the macOS one). Keep edits to `crates/app/src/main.rs`
+  small and local.
+
+## Rules carried over from AGENTS.md (not tracked in git)
+
+- **No child processes** started by Launch: no `std::process::Command`, `cmd`, `powershell`,
+  `explorer.exe`, `taskkill`, `shutdown.exe`. Asking the shell to open something
+  (`ShellExecuteExW`, `IApplicationActivationManager`) is fine, the same as NSWorkspace on
+  macOS.
+- **No new network calls.** The only network use is the existing opt-in ECB rates and Quick AI.
+- **Data isolation:** tests and dev runs set `LAUNCH_DATA_DIR` to a temp dir and never touch
+  the real data dir. On Windows the real one is `%APPDATA%\Launch`.
+- **macOS and Linux behaviour must not change.**
+
+## Verify before each commit
+
+```bash
+export LAUNCH_DATA_DIR=$(mktemp -d)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features launch-app/tooling -- -D warnings
+cargo test --workspace --release
+scripts/check-windows.sh check     # cross-check for Windows from macOS
+scripts/check-windows.sh clippy    # Windows clippy, both feature sets
+scripts/check-linux.sh check       # make sure Linux still builds
+```
+
+`scripts/check-windows.sh` needs `rustup target add x86_64-pc-windows-msvc` and
+`brew install llvm`; `scripts/check-linux.sh` needs `rustup target add
+x86_64-unknown-linux-gnu` and `brew install llvm openssl`. Nothing here links or runs on
+Windows: the owner tests on a real Windows machine, so every change ends with a note of what
+to try there.
+
+## Earlier attempt
+
+A first round of delegates (old base, before Linux landed) left unverified work on the
+branches `win/foundation`, `win/apps`, `win/clipboard`, `win/system`, `win/media` and `win/ci`
+(each ends in a `wip(windows): ...` commit). The code moved a lot since, so don't merge those
+branches. Read them for ideas (`git show win/apps -- crates/`), then write the change fresh on
+the current code.
