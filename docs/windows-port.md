@@ -2,7 +2,8 @@
 
 Branch `windows-support` (from `dev`), spike issue #8. Target: Windows 10 22H2 and Windows 11,
 `x86_64-pc-windows-msvc` first, `aarch64-pc-windows-msvc` next. Read this before changing
-anything for Windows.
+anything for Windows. Building, packaging and the manual test checklist for a real Windows
+machine are in [windows.md](windows.md).
 
 ## Where Windows code goes
 
