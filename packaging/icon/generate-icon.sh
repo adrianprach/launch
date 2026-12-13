@@ -7,6 +7,7 @@ DEFAULT_SOURCE_DIR="$SCRIPT_DIR/source"
 SOURCE_PATH=""
 MENUBAR_SOURCE=""
 OUTPUT_ICNS="$SCRIPT_DIR/Launch.icns"
+OUTPUT_ICO="$SCRIPT_DIR/Launch.ico"
 MENUBAR_DIR="$SCRIPT_DIR"
 KEEP_ICONSET_DIR=""
 
@@ -14,7 +15,8 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Generates Launch.icns and menu-bar template PNGs from source SVG or PNG assets.
+Generates Launch.icns, Launch.ico (Windows exe/MSI icon; needs python3 with Pillow) and
+menu-bar template PNGs from source SVG or PNG assets.
 
 Options:
   --source <path>          App icon source (.svg or .png). Defaults to
@@ -182,6 +184,22 @@ done
 mkdir -p "$(dirname "$OUTPUT_ICNS")"
 iconutil -c icns "$ICONSET_DIR" -o "$OUTPUT_ICNS"
 echo "Generated $OUTPUT_ICNS ($(wc -c < "$OUTPUT_ICNS" | tr -d ' ') bytes)"
+
+# Windows icon (embedded in launch.exe by crates/app/build.rs and used by the MSI): one .ico
+# with the sizes the shell asks for, made from the 256 px rendering.
+if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import PIL' >/dev/null 2>&1; then
+    python3 -I -c '
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).convert("RGBA").save(
+    sys.argv[2],
+    sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)],
+)
+' "$ICONSET_DIR/icon_256x256.png" "$OUTPUT_ICO"
+    echo "Generated $OUTPUT_ICO ($(wc -c < "$OUTPUT_ICO" | tr -d ' ') bytes)"
+else
+    echo "Skipped $OUTPUT_ICO: needs python3 with Pillow (pip install pillow)" >&2
+fi
 
 if [[ -n "$MENUBAR_SOURCE" && -f "$MENUBAR_SOURCE" ]]; then
     mkdir -p "$MENUBAR_DIR"
