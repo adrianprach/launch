@@ -52,6 +52,9 @@ pub fn evaluate_at_with(
     if let Some(card) = eval_unix_epoch(trimmed, &lower, now, opts) {
         return Some(card);
     }
+    if let Some(card) = eval_time_span(trimmed, &lower, opts) {
+        return Some(card);
+    }
     if let Some(card) = eval_clock_arithmetic(trimmed, &lower, now, opts) {
         return Some(card);
     }
@@ -1877,6 +1880,123 @@ fn eval_clock_arithmetic(
         Some(note),
         city,
     ))
+}
+
+/// One end of a clock range: a full time (`10am`, `17:00`, `noon`) or a bare hour (`5`, `17`)
+/// whose half of the day comes from the other end.
+#[derive(Clone, Copy)]
+enum SpanEnd {
+    At(i16),
+    BareHour(i16),
+}
+
+fn parse_span_end(text: &str) -> Option<SpanEnd> {
+    let text = text.trim();
+    if let Some((hour, minute)) = parse_clock_time(text) {
+        return Some(SpanEnd::At(i16::from(hour) * 60 + i16::from(minute)));
+    }
+    let hour = parse_1_or_2_digits(text)?;
+    (hour <= 23).then_some(SpanEnd::BareHour(i16::from(hour)))
+}
+
+/// Minutes from `start` to `end` on a clock, going past midnight when `end` is earlier
+/// (a range that ends where it starts is a full day).
+fn clock_minutes_between(start: i16, end: i16) -> i16 {
+    match (end - start).rem_euclid(1_440) {
+        0 => 1_440,
+        mins => mins,
+    }
+}
+
+/// Reads a bare hour as whichever clock time makes the shorter range with the other end.
+fn bare_hour_candidates(hour: i16) -> Vec<i16> {
+    if hour > 12 || hour == 0 {
+        vec![hour * 60]
+    } else {
+        vec![(hour % 12) * 60, (hour % 12 + 12) * 60]
+    }
+}
+
+/// How long between two clock times: `10am to 17:00`, `5 pm - 1am`, `9:30–18:00`,
+/// `from 9am until 5pm`, `hours between 9am and 5:30pm`, `9am to 5`, `10 to 5pm`. At least one
+/// end must be a real time (so `9-5` stays maths); an end earlier than the start runs past
+/// midnight.
+fn eval_time_span(echo: &str, lower: &str, opts: CalendarOptions) -> Option<AnswerCard> {
+    let mut s = lower.trim();
+    for prefix in [
+        "how many hours ",
+        "how many minutes ",
+        "how long ",
+        "hours ",
+        "minutes ",
+        "mins ",
+        "time ",
+        "duration ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let between = s.strip_prefix("between ");
+    let s = between.unwrap_or_else(|| s.strip_prefix("from ").unwrap_or(s));
+    let (a, b) = if between.is_some() {
+        s.split_once(" and ")?
+    } else {
+        [
+            " to ", " until ", " till ", " til ", "->", "→", "–", "—", "-",
+        ]
+        .iter()
+        .find_map(|sep| s.split_once(sep))?
+    };
+    let (start, end) = (parse_span_end(a)?, parse_span_end(b)?);
+    let (start, end) = match (start, end) {
+        (SpanEnd::At(a), SpanEnd::At(b)) => (a, b),
+        (SpanEnd::BareHour(h), SpanEnd::At(b)) => (
+            bare_hour_candidates(h)
+                .into_iter()
+                .min_by_key(|&a| clock_minutes_between(a, b))?,
+            b,
+        ),
+        (SpanEnd::At(a), SpanEnd::BareHour(h)) => (
+            a,
+            bare_hour_candidates(h)
+                .into_iter()
+                .min_by_key(|&b| clock_minutes_between(a, b))?,
+        ),
+        (SpanEnd::BareHour(_), SpanEnd::BareHour(_)) => return None,
+    };
+    let mins = clock_minutes_between(start, end);
+    let length = format_clock_delta(i64::from(mins) * 60)
+        .trim_end_matches(" later")
+        .to_owned();
+    let hours = f64::from(mins) / 60.0;
+    let decimal = format!("{hours:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned();
+    let clock = |m: i16| format_time((m / 60) as i8, (m % 60) as i8, opts.time_format);
+    let mut secondary = format!(
+        "{} → {} · {decimal} {}",
+        clock(start),
+        clock(end),
+        if decimal == "1" { "hour" } else { "hours" }
+    );
+    if end <= start {
+        secondary.push_str(" · overnight");
+    }
+    Some(AnswerCard {
+        kind: AnswerKind::Duration,
+        badge: "DURATION",
+        input_echo: echo.to_owned(),
+        primary: length.clone(),
+        secondary,
+        copy_value: length,
+        alt_copy_value: Some(decimal),
+        definition: None,
+        zones: Vec::new(),
+        calendar: None,
+    })
 }
 
 fn eval_date_arithmetic(

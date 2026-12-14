@@ -112,6 +112,70 @@ mod tests {
     }
 
     #[test]
+    fn time_span_between_two_clock_times() {
+        let span = clock("10am to 17:00").expect("10am to 17:00");
+        assert_eq!(span.primary, "7h");
+        assert_eq!(span.secondary, "10:00 → 17:00 · 7 hours");
+        assert_eq!(span.badge, "DURATION");
+        assert_eq!(span.alt_copy_value.as_deref(), Some("7"));
+        for q in [
+            "10am - 5pm",
+            "10am-5pm",
+            "10:00–17:00",
+            "from 10am to 5 pm",
+            "10 AM until 5 PM",
+            "between 10am and 5pm",
+            "hours between 10am and 5pm",
+            "how long from 10am to 5pm",
+            "10 to 5pm",
+            "10am to 5",
+            "10am to 17",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, "7h", "{q}");
+        }
+
+        let half = clock("9:15am to 5:45pm").expect("minutes");
+        assert_eq!(half.primary, "8h 30m");
+        assert_eq!(half.alt_copy_value.as_deref(), Some("8.5"));
+
+        let night = clock("5 pm to 1am").expect("overnight");
+        assert_eq!(night.primary, "8h");
+        assert!(
+            night.secondary.ends_with("overnight"),
+            "{}",
+            night.secondary
+        );
+        assert_eq!(clock("11pm to 2").expect("bare end").primary, "3h");
+        assert_eq!(clock("noon to midnight").expect("words").primary, "12h");
+        assert_eq!(clock("9am to 9:20am").expect("short").primary, "20m");
+        assert_eq!(
+            clock("9am to 9:20am")
+                .expect("short")
+                .alt_copy_value
+                .as_deref(),
+            Some("0.33")
+        );
+    }
+
+    #[test]
+    fn time_span_leaves_other_queries_alone() {
+        // Two bare numbers stay maths; clock arithmetic and dates still work.
+        assert!(clock("9-5").is_none());
+        assert!(clock("9 to 5").is_none());
+        assert_eq!(
+            clock("5pm - 3h").expect("arithmetic").primary,
+            "14:00 · Friday, November 27, 2026"
+        );
+        assert!(clock("2026-12-25").is_none_or(|c| c.badge != "DURATION"));
+        assert_eq!(
+            evaluate_answer_at("9-5", &fixed_now())
+                .expect("maths")
+                .primary,
+            "4"
+        );
+    }
+
+    #[test]
     fn clock_arithmetic_chains_days_and_clock_bases() {
         let chained = clock("now + 1d - 30m").expect("chain");
         assert_eq!(chained.primary, "14:00 · Saturday, November 28, 2026");

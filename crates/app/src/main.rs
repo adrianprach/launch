@@ -7990,6 +7990,10 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "days until dec 25", true);
                 }),
+                ("time-span", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "5 pm to 1:30am", true);
+                }),
                 ("light", |s| {
                     s.mode = LauncherMode::Root;
                     s.prefs.theme = ThemeRef::light();
