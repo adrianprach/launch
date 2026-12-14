@@ -288,10 +288,17 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
             "Your compositor's key binding reaches Launch.",
             ("Working", p.success),
         )
-    } else {
+    } else if facts.hyprland {
         (
             "Bind a key to `launch --toggle` in your compositor (also `--clipboard`, \
              `--snippets`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd(\"launch --toggle\"))",
+            ("Not used yet", p.text_muted),
+        )
+    } else {
+        (
+            "GNOME 48 and later ask once to allow Launch's shortcuts. Otherwise add one in \
+             Settings → Keyboard → Custom Shortcuts that runs `launch --toggle` (the installer \
+             does this for you).",
             ("Not used yet", p.text_muted),
         )
     };
@@ -304,8 +311,9 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
         )
     } else {
         (
-            "This compositor doesn't share the clipboard with apps (no data-control protocol).",
-            ("Unavailable", p.warning),
+            "This desktop (GNOME) doesn't share each copy with apps, so Launch saves what's on \
+             the clipboard each time it opens. Copies replaced before then aren't kept.",
+            ("When Launch opens", p.text_muted),
         )
     };
     let (paste, open_apps) = if facts.hyprland {
@@ -326,8 +334,8 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
                 ("Copy only", p.text_muted),
             ),
             (
-                "Opening apps needs Hyprland for now.",
-                ("Unavailable", p.warning),
+                "Your session's systemd starts the apps you pick.",
+                ("Via systemd", p.success),
             ),
         )
     };

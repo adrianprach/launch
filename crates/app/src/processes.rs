@@ -443,6 +443,9 @@ mod platform {
             });
         }
 
+        // Off Hyprland (GNOME) there's no window list, so every matched process is listed as
+        // an app rather than as a background one.
+        let on_hyprland = crate::hyprland::socket().is_some();
         for pid in launch_macos_ffi::own_process_ids() {
             if pid == me || seen.contains(&pid) {
                 continue;
@@ -459,16 +462,16 @@ mod platform {
                 name: app.name.clone(),
                 bundle_id: None,
                 bundle_path: Some(app.path.clone()),
-                background: true,
+                background: on_hyprland,
             });
         }
         out
     }
 
     /// Whether `entry.pid` is still that app: a window app still has a window with the same
-    /// class, a background one still runs an executable of the same `.desktop` app.
+    /// class, any other one still runs an executable of the same `.desktop` app.
     pub(super) fn still_running(entry: &ProcessEntry) -> bool {
-        if !entry.background {
+        if !entry.background && crate::hyprland::socket().is_some() {
             return crate::hyprland::clients().iter().any(|c| {
                 c.pid == entry.pid
                     && (!c.class.is_empty()).then_some(c.class.as_str())

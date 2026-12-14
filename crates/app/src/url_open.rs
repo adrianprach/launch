@@ -1,5 +1,5 @@
 //! Opens quicklink and web search targets through `NSWorkspace` (no `open` child process), or
-//! on Linux by asking Hyprland to run `xdg-open`.
+//! on Linux by asking Hyprland to run `xdg-open`, or elsewhere through the OpenURI portal.
 //!
 //! Rune's `Tx::open_url` only takes `http`, `https` and `mailto`; quicklinks may use any
 //! scheme (`vscode://`, `raycast://`), local files, and a chosen application, so they go
@@ -86,19 +86,19 @@ mod platform {
     }
 }
 
-/// Linux: Hyprland runs `xdg-open` (or the quicklink's program) on the target, so the
-/// compositor spawns it, not Launch.
+/// Linux: Hyprland runs `xdg-open` (or the quicklink's program) on the target; elsewhere the
+/// OpenURI portal opens it (or the user's systemd starts the program). Launch spawns nothing.
 #[cfg(target_os = "linux")]
 mod platform {
+    use crate::desktop_launch::{Target, open as open_target};
     use launch_quicklinks::OpenTarget;
 
     pub(super) fn open(target: &OpenTarget, app: Option<&str>) -> Result<(), String> {
         let target = match target {
-            OpenTarget::Url(raw) => raw.clone(),
-            OpenTarget::File(path) => path.to_string_lossy().into_owned(),
+            OpenTarget::Url(raw) => Target::Url(raw),
+            OpenTarget::File(path) => Target::Path(path.clone()),
         };
-        crate::hyprland::run(&crate::hyprland::open_command(&target, app))
-            .map_err(|err| format!("Couldn't open the link: {err}"))
+        open_target(target, app).map_err(|err| format!("Couldn't open the link: {err}"))
     }
 }
 

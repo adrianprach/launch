@@ -136,6 +136,24 @@ pub(super) fn update_notch(st: &mut SettingsState, f: impl FnOnce(&mut NotchSett
 }
 
 pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
+    if !rune::is_headless() && !crate::notch_host::supported() {
+        let row = setting_row(
+            "Not available on GNOME",
+            Some(
+                "The notch panel needs a desktop that lets apps place panels on screen \
+                 (layer-shell: Hyprland, KDE Plasma, Sway …). GNOME doesn't offer it."
+                    .to_owned(),
+            ),
+            el(),
+            true,
+            p,
+        );
+        return vec![group(
+            "Notch",
+            settings_card("notch-unavailable-card", vec![row], p),
+            p,
+        )];
+    }
     let n = &s.prefs.notch;
     let on = n.enabled;
 
