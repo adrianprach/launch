@@ -25,6 +25,7 @@ mod ports_view;
 mod process_view;
 mod processes;
 mod quicklinks_view;
+mod quit_guard;
 mod raycast_import;
 mod schedule_view;
 mod settings;
@@ -7924,6 +7925,7 @@ fn main() {
         let mut launcher_app = App::new(launcher_spec)
             .windowless()
             .keep_running()
+            .on_quit_request(quit_guard::on_quit_request)
             .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
         let notch_link = notch_host::NotchLink::new(initial_prefs.notch.clone());
 
