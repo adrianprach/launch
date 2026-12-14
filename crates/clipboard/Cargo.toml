@@ -21,5 +21,8 @@ objc2-core-graphics = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 wl-clipboard-rs = "0.9"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+launch-macos-ffi = { workspace = true }
+
 [lints]
 workspace = true

@@ -337,8 +337,8 @@ impl NotchSettings {
     }
 
     pub fn shows(&self, widget: NotchWidget) -> bool {
-        // My Schedule reads the macOS calendar; there is none to show on Linux yet.
-        if cfg!(target_os = "linux") && widget == NotchWidget::Schedule {
+        // My Schedule reads the macOS calendar; there is none to show on Linux or Windows yet.
+        if !cfg!(target_os = "macos") && widget == NotchWidget::Schedule {
             return false;
         }
         self.widget_list()
@@ -369,11 +369,11 @@ impl NotchSettings {
 mod tests {
     use super::*;
 
-    /// The panel's widgets as this platform shows them (Linux has no Schedule).
+    /// The panel's widgets as this platform shows them (only macOS has Schedule).
     fn shown_here(widgets: Vec<NotchWidget>) -> Vec<NotchWidget> {
         widgets
             .into_iter()
-            .filter(|w| !cfg!(target_os = "linux") || *w != NotchWidget::Schedule)
+            .filter(|w| cfg!(target_os = "macos") || *w != NotchWidget::Schedule)
             .collect()
     }
 

@@ -13,6 +13,11 @@
 //!
 //! Calls block until the app answers (and, the first time, until the person answers macOS's
 //! Automation prompt), so callers run them off the main thread.
+//!
+//! On Windows the system keeps the list itself: every app that plays media (Spotify, browsers,
+//! Media Player) has a session in WinRT's media session manager
+//! (`launch_macos_ffi::media_sessions`), with its track, play state, position and thumbnail,
+//! and takes previous / play-pause / next. `notch_host` hears its change events.
 
 /// A player Launch can read and control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +26,10 @@ pub enum Player {
     Spotify,
     /// music.youtube.com in a browser tab.
     YouTubeMusic,
+    /// Another app's Windows media session (a browser, Media Player, ...); its name is in
+    /// `Track::via` when known. Spotify's session reads as `Spotify`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Session,
 }
 
 /// The players that answer Apple Events and post change notifications.
@@ -45,7 +54,7 @@ impl Player {
         match self {
             Player::Music => Some("com.apple.Music"),
             Player::Spotify => Some("com.spotify.client"),
-            Player::YouTubeMusic => None,
+            Player::YouTubeMusic | Player::Session => None,
         }
     }
 
@@ -54,6 +63,17 @@ impl Player {
             Player::Music => "Music",
             Player::Spotify => "Spotify",
             Player::YouTubeMusic => "YouTube Music",
+            Player::Session => "Now Playing",
+        }
+    }
+
+    /// Whether the player hands its artwork over locally: Music on macOS (Spotify gives a web
+    /// link), every media session on Windows.
+    pub fn local_artwork(self) -> bool {
+        if cfg!(target_os = "windows") {
+            true
+        } else {
+            self == Player::Music
         }
     }
 
@@ -62,7 +82,7 @@ impl Player {
         match self {
             Player::Music => Some("com.apple.Music.playerInfo"),
             Player::Spotify => Some("com.spotify.client.PlaybackStateChanged"),
-            Player::YouTubeMusic => None,
+            Player::YouTubeMusic | Player::Session => None,
         }
     }
 
@@ -71,7 +91,7 @@ impl Player {
     fn command_class(self) -> [u8; 4] {
         match self {
             Player::Spotify => *b"spfy",
-            Player::Music | Player::YouTubeMusic => *b"hook",
+            Player::Music | Player::YouTubeMusic | Player::Session => *b"hook",
         }
     }
 
@@ -80,7 +100,7 @@ impl Player {
     fn duration_secs(self, raw: f64) -> f64 {
         match self {
             Player::Spotify => raw / 1000.0,
-            Player::Music | Player::YouTubeMusic => raw,
+            Player::Music | Player::YouTubeMusic | Player::Session => raw,
         }
     }
 }
@@ -166,12 +186,20 @@ pub fn lookup(recent: Option<Player>) -> Lookup {
     if cfg!(test) || rune::is_headless() {
         return Lookup::Nothing;
     }
-    let mut answers: Vec<Lookup> = PLAYERS.iter().map(|&p| platform::lookup(p)).collect();
-    answers.push(youtube_music_tab());
-    choose(answers, recent)
+    #[cfg(target_os = "windows")]
+    {
+        platform::lookup_sessions(recent)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut answers: Vec<Lookup> = PLAYERS.iter().map(|&p| platform::lookup(p)).collect();
+        answers.push(youtube_music_tab());
+        choose(answers, recent)
+    }
 }
 
 /// The first YouTube Music tab in a running browser.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn youtube_music_tab() -> Lookup {
     for (bundle_id, browser) in BROWSERS {
         for pid in platform::pids(bundle_id) {
@@ -232,11 +260,10 @@ pub fn control(player: Player, control: Control) {
     }
 }
 
-/// The current track's artwork as straight RGBA, at most `max_px` on its longer side. Only
-/// Music hands artwork over locally (Spotify gives a web link, and Launch makes no network
-/// calls).
+/// The current track's artwork as straight RGBA, at most `max_px` on its longer side, for a
+/// player with [`Player::local_artwork`] (Launch makes no network calls).
 pub fn artwork(player: Player, max_px: u32) -> Option<(u32, u32, Vec<u8>)> {
-    if cfg!(test) || rune::is_headless() || player != Player::Music {
+    if cfg!(test) || rune::is_headless() || !player.local_artwork() {
         return None;
     }
     let bytes = platform::artwork_bytes(player)?;
@@ -469,7 +496,7 @@ mod platform {
             }
             let id_code = match player {
                 Player::Spotify => *b"ID  ",
-                Player::Music | Player::YouTubeMusic => *b"pPIS",
+                Player::Music | Player::YouTubeMusic | Player::Session => *b"pPIS",
             };
             Lookup::Track(Track {
                 player,
@@ -513,7 +540,124 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Separates the app id from the track in a session's [`Track::id`].
+#[cfg(any(target_os = "windows", test))]
+const ID_SEP: char = '\u{1f}';
+
+/// The player and the app name shown for a Windows media session's AppUserModelID.
+#[cfg(any(target_os = "windows", test))]
+fn source_of(app_id: &str) -> (Player, Option<&'static str>) {
+    /// Lower-case pieces of AppUserModelIDs (desktop apps often use their exe name; Firefox
+    /// uses a hash of its install path, which isn't knowable, so only its name matches).
+    const APPS: [(&str, &str); 19] = [
+        ("msedge", "Edge"),
+        ("microsoftedge", "Edge"),
+        ("chrome", "Chrome"),
+        ("firefox", "Firefox"),
+        ("brave", "Brave"),
+        ("opera", "Opera"),
+        ("vivaldi", "Vivaldi"),
+        ("zen", "Zen"),
+        ("thebrowsercompany", "Arc"),
+        ("zunemusic", "Media Player"),
+        ("zunevideo", "Films & TV"),
+        ("applemusic", "Apple Music"),
+        ("itunes", "iTunes"),
+        ("vlc", "VLC"),
+        ("foobar2000", "foobar2000"),
+        ("musicbee", "MusicBee"),
+        ("tidal", "TIDAL"),
+        ("deezer", "Deezer"),
+        ("amazonmusic", "Amazon Music"),
+    ];
+    let id = app_id.to_ascii_lowercase();
+    if id.contains("spotify") {
+        return (Player::Spotify, None);
+    }
+    let name = APPS
+        .iter()
+        .find(|(piece, _)| id.contains(piece))
+        .map(|&(_, name)| name);
+    (Player::Session, name)
+}
+
+/// A Windows media session as a track (`None` when it has nothing loaded).
+#[cfg(any(target_os = "windows", test))]
+fn session_track(s: launch_macos_ffi::MediaSession) -> Option<Track> {
+    use launch_macos_ffi::MediaStatus;
+    if s.status == MediaStatus::Stopped || s.title.trim().is_empty() {
+        return None;
+    }
+    let (player, via) = source_of(&s.app_id);
+    Some(Track {
+        player,
+        playing: s.status == MediaStatus::Playing,
+        id: format!(
+            "{}{ID_SEP}{}{ID_SEP}{}{ID_SEP}{}",
+            s.app_id, s.title, s.artist, s.album
+        ),
+        title: s.title,
+        artist: s.artist,
+        album: s.album,
+        duration: s.duration_secs,
+        position: s.position_secs,
+        via,
+        exact: true,
+    })
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::sync::Mutex;
+
+    use launch_macos_ffi::MediaCommand;
+
+    use super::{Control, ID_SEP, Lookup, Player, choose, session_track};
+
+    /// The app id of the session the last lookup chose: the buttons and the artwork are for it.
+    static CHOSEN: Mutex<String> = Mutex::new(String::new());
+
+    fn chosen() -> String {
+        CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(super) fn lookup_sessions(recent: Option<Player>) -> Lookup {
+        let answers = launch_macos_ffi::media_sessions()
+            .into_iter()
+            .filter_map(session_track)
+            .map(Lookup::Track)
+            .collect();
+        let found = choose(answers, recent);
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = match &found {
+            Lookup::Track(t) => t.id.split(ID_SEP).next().unwrap_or_default().to_owned(),
+            _ => String::new(),
+        };
+        found
+    }
+
+    pub(super) fn control(_player: Player, control: Control) {
+        let command = match control {
+            Control::Previous => MediaCommand::Previous,
+            Control::PlayPause => MediaCommand::PlayPause,
+            Control::Next => MediaCommand::Next,
+        };
+        launch_macos_ffi::media_command(&chosen(), command);
+    }
+
+    pub(super) fn media_key(control: Control) {
+        self::control(Player::Session, control);
+    }
+
+    pub(super) fn pids(_bundle_id: &str) -> Vec<i32> {
+        Vec::new()
+    }
+
+    pub(super) fn artwork_bytes(_player: Player) -> Option<Vec<u8>> {
+        launch_macos_ffi::media_thumbnail(&chosen())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
     use super::{Control, Lookup, Player};
 
@@ -637,6 +781,45 @@ mod tests {
     fn spotify_durations_are_milliseconds() {
         assert_eq!(Player::Spotify.duration_secs(215_000.0), 215.0);
         assert_eq!(Player::Music.duration_secs(215.0), 215.0);
+    }
+
+    #[test]
+    fn windows_sessions_name_their_app() {
+        assert_eq!(source_of("Spotify.exe"), (Player::Spotify, None));
+        assert_eq!(
+            source_of("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            (Player::Spotify, None)
+        );
+        assert_eq!(source_of("Chrome"), (Player::Session, Some("Chrome")));
+        assert_eq!(source_of("MSEdge"), (Player::Session, Some("Edge")));
+        assert_eq!(
+            source_of("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
+            (Player::Session, Some("Media Player"))
+        );
+        assert_eq!(source_of("308046B0AF4A39CB"), (Player::Session, None));
+    }
+
+    #[test]
+    fn windows_sessions_become_tracks() {
+        use launch_macos_ffi::{MediaSession, MediaStatus};
+        let session = |status, title: &str| MediaSession {
+            app_id: "Chrome".into(),
+            status,
+            title: title.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration_secs: 180.0,
+            position_secs: 42.0,
+        };
+        let t = session_track(session(MediaStatus::Playing, "Song")).expect("a track");
+        assert!(t.playing && t.exact);
+        assert_eq!((t.player, t.via), (Player::Session, Some("Chrome")));
+        assert_eq!(t.id.split(ID_SEP).next(), Some("Chrome"));
+        assert_eq!((t.duration, t.position), (180.0, 42.0));
+        let paused = session_track(session(MediaStatus::Paused, "Song")).expect("a track");
+        assert!(!paused.playing);
+        assert!(session_track(session(MediaStatus::Stopped, "Song")).is_none());
+        assert!(session_track(session(MediaStatus::Playing, "  ")).is_none());
     }
 
     #[test]

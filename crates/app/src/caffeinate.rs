@@ -516,7 +516,7 @@ struct Transition {
 
 // Platforms Launch can't keep awake yet have a guard with nothing to release.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
     allow(clippy::drop_non_drop)
 )]
 fn finish_transition(transition: Transition) -> CaffeinateState {
@@ -653,8 +653,9 @@ mod platform {
     }
 }
 
-/// Linux: a logind inhibitor lock held by a timer thread until stopped or the time runs out.
-#[cfg(target_os = "linux")]
+/// Linux: a logind inhibitor lock; Windows: a power request (`PowerSetRequest`). Either is
+/// held by a timer thread until stopped or the time runs out.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod platform {
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::thread::{self, JoinHandle};
@@ -727,7 +728,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     use std::time::Duration;
 

@@ -710,6 +710,12 @@ pub struct SettingsUiState {
     pub library_status: Option<(String, bool)>,
     /// Place nickname editors (nickname, place), created from prefs on first edit.
     pub place_nickname_edits: Option<Vec<(TextEdit, TextEdit)>>,
+    /// Windows: whether the `HKCU\...\Run` value starts this copy of Launch.
+    #[cfg(target_os = "windows")]
+    pub launch_at_login: bool,
+    /// Windows: why the last launch-at-login change failed.
+    #[cfg(target_os = "windows")]
+    pub launch_at_login_error: Option<String>,
 }
 
 /// A data folder change waiting for the user's answer (`None` = back to the default place).
@@ -737,6 +743,11 @@ impl Default for SettingsUiState {
             library_pending: None,
             library_status: None,
             place_nickname_edits: None,
+            #[cfg(target_os = "windows")]
+            launch_at_login: !(cfg!(test) || rune::is_headless())
+                && launch_macos_ffi::launch_at_login(),
+            #[cfg(target_os = "windows")]
+            launch_at_login_error: None,
         }
     }
 }
@@ -938,7 +949,7 @@ pub(super) fn check_shortcut_collision(
     slot: ShortcutSlot<'_>,
     next: &Shortcut,
 ) -> Result<(), String> {
-    let caps = next.keycaps().join("");
+    let caps = crate::shortcut_ui::join_keycaps(&next.keycaps());
     let app_slots = [
         (
             AppShortcutSlot::Launcher,
@@ -2036,6 +2047,7 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 true,
                 p,
             ),
+            #[cfg(not(target_os = "windows"))]
             setting_row(
                 "Launch at login",
                 Some(HINT_COMING_SOON.to_owned()),
@@ -2048,6 +2060,40 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                     |_, _| {},
                 ),
                 false,
+                p,
+            ),
+            #[cfg(target_os = "windows")]
+            setting_row(
+                "Launch at login",
+                Some(
+                    s.ui.launch_at_login_error
+                        .clone()
+                        .unwrap_or_else(|| "Start Launch when you sign in to Windows".to_owned()),
+                ),
+                toggle_switch(
+                    "toggle-launch-at-login",
+                    "Launch at login",
+                    s.ui.launch_at_login,
+                    true,
+                    p,
+                    |st, _| {
+                        let next = !st.ui.launch_at_login;
+                        // Tests and headless runs never touch the real registry.
+                        let result = if cfg!(test) || rune::is_headless() {
+                            Ok(())
+                        } else {
+                            launch_macos_ffi::set_launch_at_login(next)
+                        };
+                        match result {
+                            Ok(()) => {
+                                st.ui.launch_at_login = next;
+                                st.ui.launch_at_login_error = None;
+                            }
+                            Err(err) => st.ui.launch_at_login_error = Some(err),
+                        }
+                    },
+                ),
+                true,
                 p,
             ),
             pref_toggle_row(
@@ -5749,6 +5795,7 @@ mod tests {
         assert_eq!(saved.pop_to_root_secs, 15);
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn disabled_launch_at_login_reads_off_and_ignores_clicks() {
         let mut h = Harness::new("login");
@@ -5759,6 +5806,19 @@ mod tests {
         h.frame();
         assert_eq!(h.toggled("toggle-launch-at-login"), Some(Toggled::False));
         assert_eq!(h.rt.state.prefs, before);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn launch_at_login_toggles_without_touching_the_registry_in_tests() {
+        let mut h = Harness::new("login");
+        assert_eq!(h.toggled("toggle-launch-at-login"), Some(Toggled::False));
+        for expected in [Toggled::True, Toggled::False] {
+            let _ =
+                h.rt.accessibility_action("toggle-launch-at-login", Action::Click, None);
+            h.frame();
+            assert_eq!(h.toggled("toggle-launch-at-login"), Some(expected));
+        }
     }
 
     #[test]

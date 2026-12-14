@@ -5,6 +5,8 @@ pub mod store;
 mod wayland;
 #[cfg(target_os = "linux")]
 pub use wayland::history_supported;
+#[cfg(any(target_os = "windows", test))]
+mod windows;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +18,8 @@ pub use macos::{
     ClipboardWatcher, current_change_count, post_cmd_v_delayed, write_files_to_pasteboard,
     write_gif_to_pasteboard, write_png_to_pasteboard, write_text_to_pasteboard,
 };
+#[cfg(target_os = "windows")]
+pub use macos::{PasteFallback, paste_blocked_to, paste_into_window};
 pub use store::ClipboardStore;
 
 pub const MAX_TEXT_LENGTH: usize = 100_000;

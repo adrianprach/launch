@@ -5,7 +5,8 @@
 //! to apps and bundled agents in the user's session (what Activity Monitor calls "Applications"
 //! plus menu-bar and background helpers); bare Unix daemons are out of reach by design.
 //!
-//! On Linux the list comes from Hyprland's windows and `/proc` (see `platform` below).
+//! On Linux the list comes from Hyprland's windows and `/proc` (see `platform` below); on
+//! Windows from the processes that own an Alt-Tab window.
 //!
 //! Unit tests and headless runs get a fixed sample list and record termination requests for
 //! [`take_requests`] instead of touching the host OS.
@@ -116,9 +117,9 @@ pub(crate) struct UsageSnapshot {
 }
 
 /// Whether [`list`] (and so the Open Ports scan) may run off the main thread: Linux reads
-/// `/proc` and Hyprland's socket; macOS's `NSRunningApplication` list is kept by the main
-/// run loop, so it stays there.
-pub(crate) const LIST_OFF_MAIN_THREAD: bool = cfg!(target_os = "linux");
+/// `/proc` and Hyprland's socket, Windows enumerates windows (any thread may); macOS's
+/// `NSRunningApplication` list is kept by the main run loop, so it stays there.
+pub(crate) const LIST_OFF_MAIN_THREAD: bool = cfg!(any(target_os = "linux", target_os = "windows"));
 
 /// Remembers the previous counters so each sample can turn cumulative CPU time into a rate.
 #[derive(Default)]
@@ -502,7 +503,82 @@ pub(crate) fn desktop_app_for_class(class: &str) -> Option<(String, PathBuf)> {
     Some((app.name.clone(), app.path.clone()))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows: every process that owns an Alt-Tab window (visible, not a tool window, not the
+/// shell's desktop or taskbar) is a foreground app, named by its exe's `FileDescription`.
+/// Store apps run inside `ApplicationFrameHost.exe`, so those are named by their window
+/// title. Background-only and tray apps aren't listed. Quit posts `WM_CLOSE` to the app's
+/// windows (it may ask to save); Force Quit uses `TerminateProcess`.
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use launch_macos_ffi::SignalError;
+
+    use super::ProcessEntry;
+
+    /// Hosts the windows of Store (UWP) apps; force quitting it closes all of them.
+    const FRAME_HOST: &str = "applicationframehost.exe";
+
+    fn is_frame_host(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(FRAME_HOST))
+    }
+
+    pub(super) fn list() -> Vec<ProcessEntry> {
+        let me = std::process::id() as i32;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for window in launch_macos_ffi::app_windows() {
+            if window.pid == me || !seen.insert(window.pid) {
+                continue;
+            }
+            let path = launch_macos_ffi::process_path(window.pid);
+            let name = match path.as_deref() {
+                Some(p) if is_frame_host(p) => window.title.clone(),
+                Some(p) => launch_macos_ffi::exe_description(p)
+                    .or_else(|| launch_macos_ffi::process_name(window.pid))
+                    .unwrap_or_else(|| window.title.clone()),
+                None => window.title.clone(),
+            };
+            out.push(ProcessEntry {
+                pid: window.pid,
+                name,
+                bundle_id: None,
+                bundle_path: path,
+                background: false,
+            });
+        }
+        out
+    }
+
+    /// Whether `entry.pid` still runs the same exe and still has a window.
+    pub(super) fn still_running(entry: &ProcessEntry) -> bool {
+        launch_macos_ffi::process_path(entry.pid) == entry.bundle_path
+            && launch_macos_ffi::app_windows()
+                .iter()
+                .any(|w| w.pid == entry.pid)
+    }
+
+    pub(super) fn terminate(pid: i32, force: bool) -> Result<(), String> {
+        if force
+            && launch_macos_ffi::process_path(pid)
+                .as_deref()
+                .is_some_and(is_frame_host)
+        {
+            return Err("Force Quit would close every Store app; use Quit instead.".to_owned());
+        }
+        launch_macos_ffi::signal_process(pid, force).or_else(|err| match err {
+            // Already gone: that is what the user wanted.
+            SignalError::NoSuchProcess => Ok(()),
+            SignalError::NotPermitted => Err(format!("Not allowed to stop PID {pid}.")),
+            SignalError::Refused => Err(format!("Launch won't stop PID {pid}.")),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     use super::ProcessEntry;
 
