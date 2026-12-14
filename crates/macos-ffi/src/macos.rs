@@ -208,6 +208,21 @@ fn local_x(x: f64, w: f64, screen_x: f64, screen_w: f64) -> f64 {
     if global { x - screen_x } else { x }
 }
 
+/// The `CGDirectDisplayID` of the screen the mouse pointer is on (AppKit global points, so
+/// the frames and the location share one space). `None` off the main thread.
+pub(crate) fn pointer_display() -> Option<u32> {
+    let mtm = MainThreadMarker::new()?;
+    let p = objc2_app_kit::NSEvent::mouseLocation();
+    NSScreen::screens(mtm).iter().find_map(|screen| {
+        let f = screen.frame();
+        let inside = p.x >= f.origin.x
+            && p.x < f.origin.x + f.size.width
+            && p.y >= f.origin.y
+            && p.y < f.origin.y + f.size.height;
+        if inside { display_id(&screen) } else { None }
+    })
+}
+
 pub(crate) fn screens() -> Vec<ScreenInfo> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();

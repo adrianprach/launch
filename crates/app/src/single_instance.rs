@@ -6,6 +6,10 @@
 //! compositor starts it, Launch never spawns anything. Local socket only, owner-only (`0600`).
 //! The xdg GlobalShortcuts portal stays registered too, but on Hyprland 0.57 (xdph 1.5) its
 //! shortcuts never reach the app, so the socket is the reliable path there.
+//!
+//! The command line also carries the caller's activation token (`XDG_ACTIVATION_TOKEN`, or
+//! `DESKTOP_STARTUP_ID`) when it has one, so compositors with focus-stealing prevention
+//! (GNOME) let the launcher take focus: `toggle <token>`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -57,6 +61,14 @@ impl Command {
         Self::ALL.into_iter().find(|c| c.word() == word.trim())
     }
 
+    /// One request line: the command word, then the activation token if any.
+    fn parse_line(line: &str) -> Option<(Self, Option<String>)> {
+        let mut words = line.split_whitespace();
+        let command = Self::parse(words.next()?)?;
+        let token = words.next().filter(|t| valid_token(t)).map(str::to_owned);
+        Some((command, token))
+    }
+
     /// The first `--toggle` / `--clipboard` / `--snippets` / `--panel` among the process arguments.
     pub fn from_args<S: AsRef<str>>(args: &[S]) -> Option<Self> {
         args.iter()
@@ -86,13 +98,31 @@ fn socket_path_from(
         .join("launch.sock")
 }
 
-/// Hands `command` to a running instance. False when none is listening.
-pub fn send(path: &Path, command: Command) -> bool {
+/// Tokens are opaque compositor strings; anything with whitespace or control characters, or
+/// absurdly long, isn't one and is dropped.
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 512 && token.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// The activation token this process was started with (`XDG_ACTIVATION_TOKEN` on Wayland,
+/// `DESKTOP_STARTUP_ID` on X11), when the desktop gave one.
+pub fn own_activation_token() -> Option<String> {
+    ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|t| valid_token(t)))
+}
+
+/// Hands `command` (and the activation token, if any) to a running instance. False when none
+/// is listening.
+pub fn send(path: &Path, command: Command, token: Option<&str>) -> bool {
     let Ok(mut stream) = UnixStream::connect(path) else {
         return false;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    writeln!(stream, "{}", command.word()).is_ok()
+    match token.filter(|t| valid_token(t)) {
+        Some(token) => writeln!(stream, "{} {token}", command.word()).is_ok(),
+        None => writeln!(stream, "{}", command.word()).is_ok(),
+    }
 }
 
 /// Whether another instance answers on `path`.
@@ -100,9 +130,13 @@ pub fn is_running(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-/// Listens on `path` on a background thread, calling `on_command` for each command received.
-/// Replaces a stale socket left by a crashed instance; fails if another instance is listening.
-pub fn listen(path: &Path, on_command: impl Fn(Command) + Send + 'static) -> std::io::Result<()> {
+/// Listens on `path` on a background thread, calling `on_command` for each command received
+/// (with the caller's activation token, if it sent one). Replaces a stale socket left by a
+/// crashed instance; fails if another instance is listening.
+pub fn listen(
+    path: &Path,
+    on_command: impl Fn(Command, Option<String>) + Send + 'static,
+) -> std::io::Result<()> {
     if path.exists() {
         if is_running(path) {
             return Err(std::io::Error::new(
@@ -123,10 +157,10 @@ pub fn listen(path: &Path, on_command: impl Fn(Command) + Send + 'static) -> std
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut line = String::new();
                 if BufReader::new(stream).read_line(&mut line).is_ok()
-                    && let Some(command) = Command::parse(&line)
+                    && let Some((command, token)) = Command::parse_line(&line)
                 {
                     COMMAND_RECEIVED.store(true, Ordering::Release);
-                    on_command(command);
+                    on_command(command, token);
                 }
             }
         })?;
@@ -171,6 +205,21 @@ mod tests {
     }
 
     #[test]
+    fn request_lines_carry_an_optional_token() {
+        assert_eq!(
+            Command::parse_line("toggle\n"),
+            Some((Command::Toggle, None))
+        );
+        assert_eq!(
+            Command::parse_line("panel abc_123\n"),
+            Some((Command::Panel, Some("abc_123".to_owned())))
+        );
+        assert_eq!(Command::parse_line("nope abc"), None);
+        let long = format!("toggle {}", "x".repeat(600));
+        assert_eq!(Command::parse_line(&long), Some((Command::Toggle, None)));
+    }
+
+    #[test]
     fn socket_prefers_override_then_runtime_dir() {
         let data = Path::new("/data");
         assert_eq!(
@@ -192,17 +241,29 @@ mod tests {
         let tmp = launch_core::test_support::TempDir::new("ipc");
         let dir = tmp.path().to_path_buf();
         let path = dir.join("launch.sock");
-        assert!(!send(&path, Command::Toggle));
+        assert!(!send(&path, Command::Toggle, None));
 
         let (tx, rx) = mpsc::channel();
-        listen(&path, move |c| tx.send(c).unwrap()).unwrap();
+        listen(&path, move |c, t| tx.send((c, t)).unwrap()).unwrap();
         assert!(is_running(&path));
-        assert!(listen(&path, |_| {}).is_err());
+        assert!(listen(&path, |_, _| {}).is_err());
 
-        assert!(send(&path, Command::Clipboard));
+        assert!(send(&path, Command::Clipboard, None));
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Command::Clipboard
+            (Command::Clipboard, None)
+        );
+        assert!(send(
+            &path,
+            Command::Toggle,
+            Some("gnome-shell/Launch/1234-0-host_TIME5")
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (
+                Command::Toggle,
+                Some("gnome-shell/Launch/1234-0-host_TIME5".to_owned())
+            )
         );
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

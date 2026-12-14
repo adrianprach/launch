@@ -4,7 +4,7 @@
 //! Launch starts apps by asking Hyprland to run their `.desktop` `Exec` line
 //! (`hl.dsp.exec_cmd`, Hyprland 0.57+ Lua dispatchers), so the compositor spawns them and
 //! Launch never creates a child process. Local Unix socket only. Off Hyprland, launching apps
-//! is not available yet.
+//! goes through the session bus instead (`desktop_launch`).
 //!
 //! Pasting a clipboard item works the same way: Launch puts it on the clipboard, hides, and asks
 //! Hyprland to send the paste shortcut to the window that gets focus back (`hl.dsp.send_shortcut`).
@@ -158,26 +158,20 @@ fn terminal_command(
         "alacritty",
         "ghostty",
         "wezterm",
+        // GNOME (Ubuntu 25.10+ ships Ptyxis; older releases GNOME Terminal), then KDE.
+        "ptyxis",
+        "gnome-terminal",
+        "kgx",
+        "konsole",
     ]
     .into_iter()
     .find(|t| exists(t))
     .map(|t| match t {
         "xdg-terminal-exec" => format!("{t} sh -c {wrapped}"),
         "wezterm" => format!("{t} start -- sh -c {wrapped}"),
+        "ptyxis" | "gnome-terminal" | "kgx" => format!("{t} -- sh -c {wrapped}"),
         _ => format!("{t} -e sh -c {wrapped}"),
     })
-}
-
-/// Starts the app a `.desktop` file describes, through Hyprland, on a background thread.
-pub fn launch_desktop_entry(path: &Path) {
-    let path = path.to_path_buf();
-    let _ = std::thread::Builder::new()
-        .name("launch-app".into())
-        .spawn(move || {
-            if let Err(err) = desktop_command(&path).and_then(|command| run(&command)) {
-                eprintln!("launch: couldn't start {}: {err}", path.display());
-            }
-        });
 }
 
 /// Has Hyprland run a shell command line (`hl.dsp.exec_cmd`); Hyprland is its parent.
@@ -603,6 +597,10 @@ mod tests {
         assert_eq!(
             terminal_command("htop", None, has(&["wezterm"])).as_deref(),
             Some("wezterm start -- sh -c htop")
+        );
+        assert_eq!(
+            terminal_command("htop", None, has(&["ptyxis"])).as_deref(),
+            Some("ptyxis -- sh -c htop")
         );
         assert_eq!(terminal_command("htop", None, has(&[])), None);
         assert_eq!(

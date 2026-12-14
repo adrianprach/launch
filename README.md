@@ -1,6 +1,6 @@
 # Launch
 
-A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS, and on Arch Linux + [Hyprland](https://hypr.land/) (work in progress). Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
+A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS, and on Linux (work in progress): Arch + [Hyprland](https://hypr.land/), and Ubuntu/Debian with GNOME. Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
 
 The only network calls are two features you have to turn on yourself: currency rates from the European Central Bank, and Quick AI talking to an endpoint you configure. Both are off by default.
 
@@ -61,13 +61,29 @@ The app isn't signed or notarized (that needs a paid Apple developer account), s
 
 You only need to do this once. Launch lives in the menu bar; press `Option+Space` to bring it up.
 
-### Arch Linux (Hyprland)
+### Linux
 
-Works on x86_64 and aarch64 (Arch Linux ARM), Hyprland first. One line installs it:
+One line installs it on Arch (pacman) and Debian/Ubuntu (apt), x86_64 and aarch64:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/main/packaging/linux/install-arch.sh | bash
+curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/main/packaging/linux/install.sh | bash
 ```
+
+The old `install-arch.sh` link still works.
+
+#### Ubuntu / Debian (GNOME)
+
+Ubuntu 24.04 LTS or later (26.04 recommended), Debian 13 or later, on a Wayland session. The script:
+
+1. Installs the missing build and runtime packages with `sudo apt-get install` (it asks first), including `rustup` (Debian's own Rust is too old for the pinned toolchain; on a release without a `rustup` package, install it from [rustup.rs](https://rustup.rs) first).
+2. Builds and installs `~/.local/bin/launch`, the desktop entry and the icon, and adds Launch to `~/.config/autostart`.
+3. Sets up the hotkey. GNOME 48 and later (Ubuntu 25.04+) ask once to allow Launch's shortcuts when it starts. On older GNOME it adds custom shortcuts (Alt+Space, Alt+Shift+V, Alt+Shift+S) that run `launch --toggle` and friends. Alt+Space opens GNOME's window menu by default; the script offers to free it. `LAUNCH_NO_DESKTOP_SETUP=1` skips this step.
+
+What's different on GNOME: apps start through your session's systemd and links through the desktop portal. Clipboard history saves what's on the clipboard each time Launch opens, because GNOME doesn't share each copy with apps. Pasting copies the item and you press Ctrl+V. The notch panel and the Hyprland commands aren't available.
+
+#### Arch Linux (Hyprland)
+
+Hyprland first.
 
 What the script does:
 
@@ -100,10 +116,11 @@ Run the same line again to update. Settings for the script:
 | `LAUNCH_REF=dev` | Build another branch, tag or commit (default `main`) |
 | `LAUNCH_PREFIX=/path` | Install somewhere other than `~/.local` |
 | `LAUNCH_SRC=/path/to/clone` | Build an existing checkout instead of cloning |
-| `LAUNCH_SKIP_DEPS=1` | Don't touch pacman |
-| `LAUNCH_NO_UPGRADE=1` | Install missing packages without upgrading (only if the system is current) |
+| `LAUNCH_SKIP_DEPS=1` | Don't install packages (pacman / apt) |
+| `LAUNCH_NO_DESKTOP_SETUP=1` | GNOME: no autostart entry or shortcuts |
+| `LAUNCH_NO_UPGRADE=1` | Arch: install missing packages without upgrading (only if the system is current) |
 
-For example: `curl -fsSL …/install-arch.sh | LAUNCH_REF=dev bash`. From a clone: `./packaging/linux/install-arch.sh`.
+For example: `curl -fsSL …/install.sh | LAUNCH_REF=dev bash`. From a clone: `./packaging/linux/install.sh`.
 
 If pacman reports `404` for some packages, your package list is out of date: run `sudo pacman -Syu` (or refresh `/etc/pacman.d/mirrorlist`) and run the installer again.
 

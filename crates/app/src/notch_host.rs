@@ -809,6 +809,15 @@ thread_local! {
 
 /// Adds the notch overlays to `app` and wires hover, screen and Space notifications. Call on the
 /// main thread before the event loop runs (not in headless runs: overlays don't draw there).
+/// Whether this desktop can show the notch: everywhere but GNOME, whose compositor has no
+/// layer-shell, so Rune could only show it as an ordinary window it can't place or keep on top.
+pub fn supported() -> bool {
+    !cfg!(target_os = "linux")
+        || !launch_search::desktop_entries::current_desktops()
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case("GNOME"))
+}
+
 pub fn install<S: 'static>(
     app: &mut App<S>,
     link: &NotchLink,

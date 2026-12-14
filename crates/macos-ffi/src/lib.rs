@@ -66,6 +66,8 @@ mod linux_audio;
 #[cfg(target_os = "linux")]
 mod linux_logind;
 #[cfg(target_os = "linux")]
+pub mod linux_session;
+#[cfg(target_os = "linux")]
 pub use linux_logind::{
     PowerAction, PowerPermission, SleepInhibitor, inhibit_sleep, power, power_permission,
 };
@@ -194,6 +196,19 @@ pub fn screens() -> Vec<ScreenInfo> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Vec::new()
+    }
+}
+
+/// The `CGDirectDisplayID` of the screen under the mouse pointer (what Rune's
+/// `NativeDisplayId::MacOS` takes). `None` off the main thread or on other platforms.
+pub fn pointer_display() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pointer_display()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

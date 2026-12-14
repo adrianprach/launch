@@ -212,6 +212,10 @@ mod platform {
             SystemCommand::LockScreen => in_background(lock),
             SystemCommand::LogOut => in_background(log_out),
             SystemCommand::EmptyTrash => in_background(empty_trash),
+            // GNOME and most desktops give other apps no way to close windows cleanly.
+            SystemCommand::QuitAllApps if crate::hyprland::socket().is_none() => {
+                Err("Quit All Apps needs Hyprland for now.".to_owned())
+            }
             SystemCommand::QuitAllApps => in_background(close_all_windows),
             SystemCommand::ScreenSaver | SystemCommand::HideAllApps => {
                 Err("Not available on Linux.".to_owned())
@@ -259,24 +263,33 @@ mod platform {
             launch_macos_ffi::process_name(pid)
                 .is_some_and(|name| matches!(name.as_str(), "hypridle" | "swayidle"))
         });
-        if !idle_daemon && launch_search::desktop_entries::on_path("hyprlock") {
+        if !idle_daemon
+            && crate::hyprland::socket().is_some()
+            && launch_search::desktop_entries::on_path("hyprlock")
+        {
             return crate::hyprland::run("hyprlock");
         }
         power(PowerAction::Lock)
     }
 
     /// Hyprland's `hyprshutdown` closes apps gracefully first when it's installed; otherwise
-    /// Hyprland exits right away.
+    /// Hyprland exits right away. On GNOME the session manager logs out.
     fn log_out() -> Result<(), String> {
+        let Some(socket) = crate::hyprland::socket() else {
+            if launch_macos_ffi::linux_session::has_gnome_session() {
+                return launch_macos_ffi::linux_session::gnome_logout();
+            }
+            return Err("Log Out needs Hyprland or GNOME for now.".to_owned());
+        };
         if launch_search::desktop_entries::on_path("hyprshutdown") {
             return crate::hyprland::run("hyprshutdown");
         }
-        let socket = crate::hyprland::socket().ok_or("Log Out needs Hyprland for now.")?;
         crate::hyprland::dispatch(&socket, "/dispatch hl.dsp.exit()")
     }
 
     fn close_all_windows() -> Result<(), String> {
         use crate::hyprland::windows::{WindowAction, act, windows};
+
         for window in windows() {
             act(&window.address, &WindowAction::Close)?;
         }
