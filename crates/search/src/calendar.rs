@@ -52,7 +52,7 @@ pub fn evaluate_at_with(
     if let Some(card) = eval_unix_epoch(trimmed, &lower, now, opts) {
         return Some(card);
     }
-    if let Some(card) = eval_time_span(trimmed, &lower, opts) {
+    if let Some(card) = eval_time_span(trimmed, &lower, now, opts) {
         return Some(card);
     }
     if let Some(card) = eval_clock_arithmetic(trimmed, &lower, now, opts) {
@@ -1920,9 +1920,29 @@ fn bare_hour_candidates(hour: i16) -> Vec<i16> {
 /// How long between two clock times: `10am to 17:00`, `5 pm - 1am`, `9:30–18:00`,
 /// `from 9am until 5pm`, `hours between 9am and 5:30pm`, `9am to 5`, `10 to 5pm`. At least one
 /// end must be a real time (so `9-5` stays maths); an end earlier than the start runs past
-/// midnight.
-fn eval_time_span(echo: &str, lower: &str, opts: CalendarOptions) -> Option<AnswerCard> {
+/// midnight. Either end can be `now` (`now to 15:00`, `until 5pm`), and a trailing place reads
+/// the times on that city's clock (`now to 15:00 in pp`).
+fn eval_time_span(
+    echo: &str,
+    lower: &str,
+    now: &ZonedDateTime,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
     let mut s = lower.trim();
+    // "… in pp" / "… at london": only when the rest is a span and the place resolves.
+    let mut place: Option<ZonePick> = None;
+    if let Some((rest, name)) = s.rsplit_once(" in ").or_else(|| s.rsplit_once(" at "))
+        && let Some(pick) = timezones::resolve_one(name.trim())
+    {
+        s = rest.trim_end();
+        place = Some(pick);
+    }
+    let here = match &place {
+        Some(pick) => now.with_time_zone(pick.tz.clone()),
+        None => now.clone(),
+    };
+    let now_mins = i16::from(here.hour()) * 60 + i16::from(here.minute());
+    let mut asked = false;
     for prefix in [
         "how many hours ",
         "how many minutes ",
@@ -1935,12 +1955,28 @@ fn eval_time_span(echo: &str, lower: &str, opts: CalendarOptions) -> Option<Answ
     ] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest.trim_start();
+            asked = true;
+            break;
+        }
+    }
+    // "until 5pm", "how long until 15:00", "time to 15:00": from now. A bare "to 15:00" only
+    // after one of the question words above.
+    let mut from_now = false;
+    for prefix in ["until ", "till ", "til ", "to "] {
+        if prefix == "to " && !asked {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            from_now = true;
             break;
         }
     }
     let between = s.strip_prefix("between ");
     let s = between.unwrap_or_else(|| s.strip_prefix("from ").unwrap_or(s));
-    let (a, b) = if between.is_some() {
+    let (a, b) = if from_now {
+        ("now", s)
+    } else if between.is_some() {
         s.split_once(" and ")?
     } else {
         [
@@ -1949,7 +1985,23 @@ fn eval_time_span(echo: &str, lower: &str, opts: CalendarOptions) -> Option<Answ
         .iter()
         .find_map(|sep| s.split_once(sep))?
     };
-    let (start, end) = (parse_span_end(a)?, parse_span_end(b)?);
+    let end_of = |text: &str| {
+        if text.trim() == "now" {
+            Some(SpanEnd::At(now_mins))
+        } else {
+            parse_span_end(text)
+        }
+    };
+    let uses_now = a.trim() == "now" || b.trim() == "now";
+    if uses_now && a.trim() == b.trim() {
+        return None;
+    }
+    let (start, end) = match (end_of(a), end_of(b)) {
+        (Some(start), Some(end)) => (start, end),
+        // "now to friday 9am", "until tomorrow 15:00": the other end names a day.
+        _ if uses_now => return dated_span(echo, a, b, &here, place.as_ref(), opts),
+        _ => return None,
+    };
     let (start, end) = match (start, end) {
         (SpanEnd::At(a), SpanEnd::At(b)) => (a, b),
         (SpanEnd::BareHour(h), SpanEnd::At(b)) => (
@@ -1976,14 +2028,115 @@ fn eval_time_span(echo: &str, lower: &str, opts: CalendarOptions) -> Option<Answ
         .trim_end_matches('.')
         .to_owned();
     let clock = |m: i16| format_time((m / 60) as i8, (m % 60) as i8, opts.time_format);
+    let label = |m: i16, text: &str| {
+        if text.trim() == "now" {
+            format!("Now {}", clock(m))
+        } else {
+            clock(m)
+        }
+    };
     let mut secondary = format!(
         "{} → {} · {decimal} {}",
-        clock(start),
-        clock(end),
+        label(start, a),
+        label(end, b),
         if decimal == "1" { "hour" } else { "hours" }
     );
     if end <= start {
-        secondary.push_str(" · overnight");
+        secondary.push_str(if b.trim() == "now" {
+            " · since yesterday"
+        } else if uses_now {
+            " · tomorrow"
+        } else {
+            " · overnight"
+        });
+    }
+    if let Some(pick) = &place {
+        secondary.push_str(&format!(" · {} time", pick.label));
+    }
+    Some(AnswerCard {
+        kind: AnswerKind::Duration,
+        badge: "DURATION",
+        input_echo: echo.to_owned(),
+        primary: length.clone(),
+        secondary,
+        copy_value: length,
+        alt_copy_value: Some(decimal),
+        definition: None,
+        zones: Vec::new(),
+        calendar: None,
+    })
+}
+
+/// A span between now and a moment on another day: `now to friday 9am`, `until tomorrow
+/// 15:00`, `monday 9am to now`. Read on `here`'s clock.
+fn dated_span(
+    echo: &str,
+    a: &str,
+    b: &str,
+    here: &ZonedDateTime,
+    place: Option<&ZonePick>,
+    opts: CalendarOptions,
+) -> Option<AnswerCard> {
+    let to_then = a.trim() == "now";
+    let other = if to_then { b } else { a }.trim();
+    // "15:00 tomorrow" reads like "tomorrow 15:00".
+    let swapped = other
+        .split_once(' ')
+        .filter(|(first, _)| parse_clock_time(first).is_some())
+        .map(|(time, day)| format!("{day} {time}"));
+    let base = resolve_clock_base_in(other, here, opts, opts.week_start)
+        .or_else(|| resolve_clock_base_in(swapped.as_deref()?, here, opts, opts.week_start))?;
+    if base.label == "now" {
+        return None;
+    }
+    let mut at = base.at.clone();
+    // "now to friday 9am" on a Friday after 9am means next Friday (and "friday 9am to now" on
+    // a Friday before 9am means last Friday).
+    let names_weekday = other
+        .split_whitespace()
+        .any(|w| parse_weekday(w, true).is_some());
+    let past = at.timestamp() <= here.timestamp();
+    if names_weekday && past == to_then {
+        at = at
+            .checked_add(Span::new().days(if to_then { 7 } else { -7 }))
+            .ok()?;
+    }
+    let secs =
+        (at.timestamp().as_second() - here.timestamp().as_second()) * if to_then { 1 } else { -1 };
+    let mins = secs / 60;
+    if mins <= 0 {
+        return None;
+    }
+    let length = format_clock_delta(mins * 60)
+        .trim_end_matches(" later")
+        .to_owned();
+    let decimal = format!("{:.2}", mins as f64 / 60.0)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned();
+    let at = &at;
+    let then = format!(
+        "{} {} {} {}",
+        weekday_short_name(at.weekday()),
+        month_short_name(at.month()),
+        at.day(),
+        format_time(at.hour(), at.minute(), opts.time_format)
+    );
+    let now_label = format!(
+        "Now {}",
+        format_time(here.hour(), here.minute(), opts.time_format)
+    );
+    let (from, to) = if to_then {
+        (now_label, then)
+    } else {
+        (then, now_label)
+    };
+    let mut secondary = format!(
+        "{from} → {to} · {decimal} {}",
+        if decimal == "1" { "hour" } else { "hours" }
+    );
+    if let Some(pick) = place {
+        secondary.push_str(&format!(" · {} time", pick.label));
     }
     Some(AnswerCard {
         kind: AnswerKind::Duration,
