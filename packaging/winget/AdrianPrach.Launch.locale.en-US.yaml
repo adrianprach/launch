@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 PackageIdentifier: AdrianPrach.Launch
-PackageVersion: 0.5.3
+PackageVersion: 0.5.4
 PackageLocale: en-US
 Publisher: Launch Contributors
 PublisherUrl: https://github.com/adrianprach/launch
@@ -23,6 +23,6 @@ Tags:
   - clipboard-manager
   - snippets
   - calculator
-ReleaseNotesUrl: https://github.com/adrianprach/launch/releases/tag/v0.5.3
+ReleaseNotesUrl: https://github.com/adrianprach/launch/releases/tag/v0.5.4
 ManifestType: defaultLocale
 ManifestVersion: 1.10.0
