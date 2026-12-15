@@ -54,7 +54,8 @@ fn absolute(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-#[cfg(test)]
+// Unix paths: on Windows `/x/cfg` isn't absolute.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

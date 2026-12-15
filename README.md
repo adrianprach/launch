@@ -126,6 +126,34 @@ If pacman reports `404` for some packages, your package list is out of date: run
 
 Data lives in `~/.local/share/launch`.
 
+### Windows
+
+Windows 10 (22H2) or 11, x64. Grab the latest `.msi` from [Releases](https://github.com/adrianprach/launch/releases) and run it. It installs for your user only (no admin prompt) into `%LOCALAPPDATA%\Programs\Launch` and adds a Start Menu entry. The installer isn't code-signed yet, so SmartScreen may warn the first time: click **More info → Run anyway**.
+
+Launch lives in the tray; press `Alt+Space` to bring it up. Data lives in `%APPDATA%\Launch`.
+
+#### From source
+
+You need [Git](https://git-scm.com/download/win), [Rust](https://rustup.rs) (`winget install Rustlang.Rustup`) and the Visual Studio Build Tools with the **Desktop development with C++** workload (`winget install Microsoft.VisualStudio.2022.BuildTools`). The script builds a release `launch.exe`, quits the running Launch, installs it to `%LOCALAPPDATA%\Programs\Launch` (the MSI's folder), adds a Start Menu shortcut the first time and starts it.
+
+PowerShell:
+
+```powershell
+git clone https://github.com/adrianprach/launch.git
+cd launch
+powershell -ExecutionPolicy Bypass -File scripts\update-app.ps1
+```
+
+Command Prompt (cmd):
+
+```bat
+git clone https://github.com/adrianprach/launch.git
+cd launch
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\update-app.ps1
+```
+
+Run the last line again after `git pull` to update. Options: `-Background` (start in the tray without opening the window), `-NoLaunch`, `-SkipBuild`, `-Dest <dir>`. More in [docs/windows.md](docs/windows.md).
+
 ## Build
 
 You need the Rust toolchain pinned in `rust-toolchain.toml`.

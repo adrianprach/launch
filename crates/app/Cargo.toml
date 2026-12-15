@@ -40,6 +40,10 @@ objc2-core-graphics = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, features = ["dbus", "svg", "native-file-dialog"] }
 
+# Windows: Rune's native Win32 file/folder dialogs (`rfd`).
+[target.'cfg(target_os = "windows")'.dependencies]
+rune = { workspace = true, features = ["native-file-dialog"] }
+
 # Windows: build.rs embeds the icon and version resource in launch.exe (rc.exe from the
 # Windows SDK). Only compiled when the host is Windows; macOS and Linux builds skip it.
 [target.'cfg(windows)'.build-dependencies]

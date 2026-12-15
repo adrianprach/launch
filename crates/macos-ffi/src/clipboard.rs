@@ -14,6 +14,8 @@ pub struct ClipboardFormat {
 
 /// Predefined clipboard format numbers (`winuser.h`).
 pub mod formats {
+    pub const CF_BITMAP: u32 = 2;
+    pub const CF_TIFF: u32 = 6;
     pub const CF_DIB: u32 = 8;
     pub const CF_UNICODETEXT: u32 = 13;
     pub const CF_HDROP: u32 = 15;

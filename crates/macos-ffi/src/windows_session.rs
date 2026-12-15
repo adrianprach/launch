@@ -378,3 +378,11 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
         }
     }
 }
+
+/// Whether Windows uses the light system taskbar/tray theme (`SystemUsesLightTheme == 1`).
+pub fn taskbar_is_light() -> bool {
+    windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_u32("SystemUsesLightTheme"))
+        .is_ok_and(|value| value == 1)
+}

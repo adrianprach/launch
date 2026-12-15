@@ -2,6 +2,7 @@ pub mod ai;
 pub mod notch;
 pub mod raycast_import;
 pub mod release;
+pub mod sleep_schedule;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod theme_file;
@@ -24,6 +25,10 @@ pub use notch::{
     NotchTile, NotchWidget, NotchWithoutNotch,
 };
 pub use release::LAUNCH_RELEASES_URL;
+pub use sleep_schedule::{
+    KNOWN_BROWSERS, KnownBrowser, MAX_SLEEP_ROUTINES, RoutineAction, SleepRoutine, next_routine_id,
+    parse_routine_time, routine_targets_app, sanitized_sleep_routines,
+};
 pub mod xdg;
 
 use std::collections::{BTreeMap, HashMap};
@@ -366,6 +371,8 @@ pub enum Action {
     Define,
     /// Open My Schedule (Calendar.app events for the next week).
     MySchedule,
+    /// Open the Sleep Schedule screen (bedtime routines).
+    SleepSchedule,
     /// Open the Emoji & Symbols picker.
     SearchEmoji,
     /// Open Quick AI chat.
@@ -883,10 +890,19 @@ impl Default for CommandPref {
 }
 
 pub fn default_clipboard_blacklist() -> Vec<String> {
-    vec![
-        "com.apple.keychainaccess".to_owned(),
-        "com.apple.Passwords".to_owned(),
-    ]
+    if cfg!(target_os = "windows") {
+        vec![
+            "1Password.exe".to_owned(),
+            "Bitwarden.exe".to_owned(),
+            "KeePassXC.exe".to_owned(),
+            "KeePass.exe".to_owned(),
+        ]
+    } else {
+        vec![
+            "com.apple.keychainaccess".to_owned(),
+            "com.apple.Passwords".to_owned(),
+        ]
+    }
 }
 
 /// Where apps are discovered: `.app` bundle folders on macOS, the XDG `applications`
@@ -1082,6 +1098,8 @@ pub struct UserPrefs {
     pub caffeinate_default_duration: CaffeinateDuration,
     pub caffeinate_keep_display_awake: bool,
     pub caffeinate_shortcut: String,
+    // Sleep Schedule
+    pub sleep_routines: Vec<SleepRoutine>,
     // Virtual notch
     pub notch: NotchSettings,
     // Quick AI
@@ -1118,13 +1136,9 @@ impl Default for UserPrefs {
             clipboard_enabled: true,
             clipboard_max_items: 500,
             clipboard_retention_days: 30,
-            // Alt+Space opens the window menu on Windows (and PowerToys Run uses it).
-            launcher_shortcut: if cfg!(target_os = "windows") {
-                "ctrl+space"
-            } else {
-                "alt+space"
-            }
-            .to_owned(),
+            // On Windows the registered hotkey takes Alt+Space ahead of the window menu, and
+            // Ctrl+Space is often swallowed by input methods and apps with keyboard hooks.
+            launcher_shortcut: "alt+space".to_owned(),
             clipboard_shortcut: "alt+shift+v".to_owned(),
             snippets_shortcut: "alt+shift+s".to_owned(),
             snippets_expansion_enabled: true,
@@ -1159,6 +1173,7 @@ impl Default for UserPrefs {
             caffeinate_default_duration: CaffeinateDuration::Indefinite,
             caffeinate_keep_display_awake: true,
             caffeinate_shortcut: String::new(),
+            sleep_routines: Vec::new(),
             notch: NotchSettings::default(),
             ai: AiSettings::default(),
         }
@@ -1345,6 +1360,11 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .and_then(|v| serde_json::from_value::<Vec<PlaceNickname>>(v.clone()).ok())
         .map(sanitized_place_nicknames)
         .unwrap_or(defaults.place_nicknames);
+    let sleep_routines = obj
+        .get("sleep_routines")
+        .and_then(|v| serde_json::from_value::<Vec<SleepRoutine>>(v.clone()).ok())
+        .map(sanitized_sleep_routines)
+        .unwrap_or(defaults.sleep_routines);
     let week_start = json_str(obj, "week_start")
         .and_then(WeekStart::from_id)
         .unwrap_or(defaults.week_start);
@@ -1431,6 +1451,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         caffeinate_default_duration,
         caffeinate_keep_display_awake,
         caffeinate_shortcut,
+        sleep_routines,
         notch,
         ai,
     }
@@ -1490,6 +1511,8 @@ struct SettingsFile<'a> {
     caffeinate_default_duration: &'a str,
     caffeinate_keep_display_awake: bool,
     caffeinate_shortcut: &'a str,
+    #[serde(skip_serializing_if = "<[SleepRoutine]>::is_empty")]
+    sleep_routines: &'a [SleepRoutine],
     notch: &'a NotchSettings,
     ai: &'a AiSettings,
 }
@@ -1584,6 +1607,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         caffeinate_default_duration: prefs.caffeinate_default_duration.id(),
         caffeinate_keep_display_awake: prefs.caffeinate_keep_display_awake,
         caffeinate_shortcut: &prefs.caffeinate_shortcut,
+        sleep_routines: &prefs.sleep_routines,
         notch: &prefs.notch,
         ai: &prefs.ai,
     };
@@ -1842,8 +1866,17 @@ mod prefs_tests {
             snippets_primary: ClipboardPrimaryAction::Copy,
             commands,
             app_search_paths: vec![PathBuf::from("/Applications"), PathBuf::from("/opt/apps")],
-            library_dir: Some(PathBuf::from("/Users/me/Sync/Launch")),
-            wallpaper_dir: Some(PathBuf::from("/Users/me/Wallpapers")),
+            // Absolute on every platform (Windows wants a drive letter).
+            library_dir: Some(PathBuf::from(if cfg!(windows) {
+                "C:/Users/me/Sync/Launch"
+            } else {
+                "/Users/me/Sync/Launch"
+            })),
+            wallpaper_dir: Some(PathBuf::from(if cfg!(windows) {
+                "C:/Users/me/Wallpapers"
+            } else {
+                "/Users/me/Wallpapers"
+            })),
             search_sensitivity: SearchSensitivity::High,
             show_suggestions: false,
             answer_cards: false,
@@ -1857,6 +1890,18 @@ mod prefs_tests {
             caffeinate_default_duration: CaffeinateDuration::Hours2,
             caffeinate_keep_display_awake: false,
             caffeinate_shortcut: "ctrl+opt+c".to_owned(),
+            sleep_routines: vec![SleepRoutine {
+                id: 7,
+                name: "Weeknights".to_owned(),
+                days: sleep_schedule::WEEKNIGHTS,
+                hour: 0,
+                minute: 15,
+                quit_apps: vec!["Slack".to_owned()],
+                force_quit: true,
+                action: RoutineAction::Lock,
+                warn_minutes: 10,
+                ..SleepRoutine::default()
+            }],
             notch: NotchSettings {
                 displays: NotchDisplays::All,
                 open_on: NotchOpenOn::Click,
@@ -2529,7 +2574,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn clipboard_dir_falls_back_to_macos_logs_launch() {
         let resolved = DataDir::resolve_clipboard_from(Some("   "), Some("/Users/example"));
         assert_eq!(

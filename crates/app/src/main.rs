@@ -34,6 +34,8 @@ mod settings;
 mod shortcut_ui;
 #[cfg(target_os = "linux")]
 mod single_instance;
+mod sleep_schedule;
+mod sleep_view;
 mod snippets_view;
 mod system_cmd;
 mod theme;
@@ -244,6 +246,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: schedule_view::SCHEDULE_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:sleep-schedule",
+        title: "Sleep Schedule",
+        subtitle: "Quit browsers, pause music & sleep at bedtime",
+        glyph: icons::Glyph::Moon,
+        tile_idx: sleep_view::SLEEP_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:emoji",
         title: "Search Emoji & Symbols",
         subtitle: "Search, browse, copy & paste emojis and symbols",
@@ -281,7 +290,11 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "builtin:setup-permissions",
         title: "Set Up Permissions",
-        subtitle: "Allow Accessibility, Input Monitoring & Calendar in one go",
+        subtitle: if cfg!(target_os = "macos") {
+            "Allow Accessibility, Input Monitoring & Calendar in one go"
+        } else {
+            "Check status of hotkeys, clipboard, paste and system features"
+        },
         glyph: icons::Glyph::Shield,
         tile_idx: 4,
     },
@@ -502,6 +515,7 @@ pub(crate) enum LauncherMode {
     Ports,
     Dictionary,
     Schedule,
+    Sleep,
     Emoji,
     QuickAi,
     #[cfg(target_os = "linux")]
@@ -664,6 +678,7 @@ pub struct Launcher {
     pub(crate) ports: PortsUi,
     pub(crate) dict: DictionaryUi,
     pub(crate) schedule: ScheduleUi,
+    pub(crate) bedtime: sleep_view::BedtimeUi,
     pub(crate) emoji: EmojiUi,
     pub(crate) ai: AiUi,
     pub(crate) ai_revision: Arc<AtomicU64>,
@@ -677,6 +692,9 @@ pub struct Launcher {
     pub(crate) web_bottom: Vec<SearchItem>,
     /// True while a native OS drag-out session (e.g. clipboard image/file drag) is active.
     pub(crate) dragging_out: bool,
+    /// True while a native file dialog owned by the launcher window is open (so focus loss
+    /// doesn't close the launcher and cancel the dialog).
+    pub(crate) picking_file: bool,
     /// Deferred focus-loss hide requested while `dragging_out` was active.
     pub(crate) close_after_drag: bool,
     /// PID of the last frontmost external app observed before or while Launch opened.
@@ -698,8 +716,12 @@ pub(crate) enum CloseFocusPolicy {
 }
 
 /// Whether a built-in command can run in this session: Hyprland's commands (and Quit All Apps,
-/// which closes windows through it) are left out on other Linux desktops such as GNOME.
+/// which closes windows through it) are left out on other Linux desktops such as GNOME, and
+/// My Schedule is macOS-only in live runs.
 fn command_works_here(id: &str) -> bool {
+    if id == "builtin:my-schedule" {
+        return cfg!(target_os = "macos") || cfg!(test) || rune::is_headless();
+    }
     !(cfg!(target_os = "linux") && (id.starts_with("hypr:") || id == "system:quit-all-apps"))
         || hyprland_session()
 }
@@ -955,6 +977,21 @@ fn builtin_command_items_with(
                 ],
                 Action::MySchedule,
                 "S",
+            ),
+            "builtin:sleep-schedule" => (
+                vec![
+                    "sleep schedule".to_owned(),
+                    "bedtime".to_owned(),
+                    "sleep".to_owned(),
+                    "routine".to_owned(),
+                    "schedule".to_owned(),
+                    "wind down".to_owned(),
+                    "quit browsers".to_owned(),
+                    "close browsers".to_owned(),
+                    "night".to_owned(),
+                ],
+                Action::SleepSchedule,
+                "Z",
             ),
             "builtin:emoji" => (
                 vec![
@@ -1657,6 +1694,7 @@ impl Launcher {
             ports: PortsUi::default(),
             dict: DictionaryUi::default(),
             schedule: ScheduleUi::default(),
+            bedtime: sleep_view::BedtimeUi::default(),
             emoji: EmojiUi::default(),
             ai: AiUi::new(ai_store),
             ai_revision,
@@ -1667,6 +1705,7 @@ impl Launcher {
             web_top: Vec::new(),
             web_bottom: Vec::new(),
             dragging_out: false,
+            picking_file: false,
             close_after_drag: false,
             last_active_app_pid: None,
             close_focus_policy: CloseFocusPolicy::LeaveFocus,
@@ -2000,6 +2039,12 @@ impl Launcher {
                 self.schedule.query.focused = true;
                 if let Some(tx) = tx {
                     tx.focus_when_shown("schedule-query", false);
+                }
+            }
+            LauncherMode::Sleep => {
+                self.bedtime.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("sleep-query", false);
                 }
             }
             LauncherMode::Emoji => {
@@ -2347,6 +2392,10 @@ impl Launcher {
                 self.schedule.query.focused = true;
                 Some("schedule-query")
             }
+            LauncherMode::Sleep => {
+                self.bedtime.query.focused = true;
+                Some("sleep-query")
+            }
             LauncherMode::Emoji => {
                 self.emoji.query.focused = true;
                 Some("emoji-query")
@@ -2414,7 +2463,12 @@ impl Launcher {
             || self.prefs.place_nicknames != prefs.place_nicknames
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
+        let sleep_changed = self.prefs.sleep_routines != prefs.sleep_routines
+            || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
+        if sleep_changed {
+            self.on_sleep_routines_changed();
+        }
         #[cfg(target_os = "linux")]
         {
             if hypr_look_changed {
@@ -2781,6 +2835,7 @@ impl Launcher {
         self.procs.query.focused = false;
         self.ports.query.focused = false;
         self.dict.query.focused = false;
+        self.bedtime.query.focused = false;
         self.emoji.query.focused = false;
         self.ai.clear_focus();
         #[cfg(target_os = "linux")]
@@ -3608,15 +3663,19 @@ impl Launcher {
                     return false;
                 };
                 let target = OpenTarget::File(path);
-                url_open::open(&target, Some(MACOS_PREVIEW_BUNDLE_ID))
-                    .or_else(|_| url_open::open(&target, None))
+                let preview_app = cfg!(target_os = "macos").then_some(MACOS_PREVIEW_BUNDLE_ID);
+                if let Some(app) = preview_app {
+                    url_open::open(&target, Some(app)).or_else(|_| url_open::open(&target, None))
+                } else {
+                    url_open::open(&target, None)
+                }
             }
             ClipboardKind::File => {
                 let Some(first_path) = item.file_paths().into_iter().find(|p| p.exists()) else {
                     return false;
                 };
                 let target = OpenTarget::File(first_path.clone());
-                if is_macos_preview_extension(&first_path) {
+                if cfg!(target_os = "macos") && is_macos_preview_extension(&first_path) {
                     url_open::open(&target, Some(MACOS_PREVIEW_BUNDLE_ID))
                         .or_else(|_| url_open::open(&target, None))
                 } else {
@@ -3764,8 +3823,8 @@ impl Launcher {
         sync_place_nicknames(&self.prefs);
         // Real dictionary offline; headless scenes install a sample lookup themselves.
         if self.use_latest {
-            // macOS: Dictionary Services. Linux: installed StarDict dictionaries.
-            let lookup: launch_search::dictionary::LookupFn = if cfg!(target_os = "linux") {
+            // macOS: Dictionary Services. Linux & Windows: installed StarDict dictionaries.
+            let lookup: launch_search::dictionary::LookupFn = if cfg!(not(target_os = "macos")) {
                 launch_search::stardict::installed_lookup
             } else {
                 launch_macos_ffi::dictionary_definition
@@ -4103,12 +4162,19 @@ fn is_macos_preview_extension(path: &Path) -> bool {
 
 pub(crate) fn clipboard_preview_action_label(item: &ClipboardItem) -> &'static str {
     match item.kind {
-        ClipboardKind::Image => "Open in Preview",
+        ClipboardKind::Image => {
+            if cfg!(target_os = "macos") {
+                "Open in Preview"
+            } else {
+                "Open Image"
+            }
+        }
         ClipboardKind::File => {
-            if item
-                .file_paths()
-                .first()
-                .is_some_and(|p| is_macos_preview_extension(p))
+            if cfg!(target_os = "macos")
+                && item
+                    .file_paths()
+                    .first()
+                    .is_some_and(|p| is_macos_preview_extension(p))
             {
                 "Open in Preview"
             } else {
@@ -4403,6 +4469,8 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                 notch::NotchCommand::PasteLastCopied => {
                     paste_newest_clipboard(s, tx);
                 }
+                notch::NotchCommand::SnoozeBedtime => s.snooze_counting_down_routine(),
+                notch::NotchCommand::SkipBedtime => s.skip_counting_down_routine(),
             }
         });
     })
@@ -4517,6 +4585,7 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
             | LauncherMode::Ports
             | LauncherMode::Dictionary
             | LauncherMode::Schedule
+            | LauncherMode::Sleep
             | LauncherMode::Emoji
             | LauncherMode::QuickAi
     ) || {
@@ -4717,6 +4786,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.record_recent(&item.id.0);
             s.enter_schedule_mode(Some(tx));
         }
+        Some(Action::SleepSchedule) => {
+            s.record_recent(&item.id.0);
+            s.enter_sleep_mode(Some(tx));
+        }
         Some(Action::SearchEmoji) => {
             s.record_recent(&item.id.0);
             s.enter_emoji_mode(Some(tx));
@@ -4794,17 +4867,27 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
     }
 }
 
+pub(crate) fn has_only_cmd_mods(mods: rune::Mods, shift: bool) -> bool {
+    let extra_ctrl = cfg!(target_os = "macos") && mods.ctrl;
+    let extra_logo = !cfg!(target_os = "macos") && mods.logo;
+    mods.shift == shift && !mods.alt && !extra_ctrl && !extra_logo
+}
+
+pub(crate) fn is_cmd_key(ev: &KeyEvent, key: Key) -> bool {
+    ev.mods.cmd && has_only_cmd_mods(ev.mods, false) && ev.key == key
+}
+
 pub(crate) fn is_cmd_char(ev: &KeyEvent, ch: char) -> bool {
-    !ev.mods.shift
-        && !ev.mods.alt
-        && !ev.mods.ctrl
+    has_only_cmd_mods(ev.mods, false)
         && (ev.is_command(ch)
             || (ev.mods.cmd
                 && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(&ch.to_string()))))
 }
 
 fn digit_slot(ev: &KeyEvent) -> Option<usize> {
-    if ev.mods.alt || ev.mods.ctrl {
+    let extra_ctrl = cfg!(target_os = "macos") && ev.mods.ctrl;
+    let extra_logo = !cfg!(target_os = "macos") && ev.mods.logo;
+    if ev.mods.alt || extra_ctrl || extra_logo {
         return None;
     }
     for (idx, digit) in ('1'..='9').enumerate() {
@@ -5160,20 +5243,41 @@ fn move_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
 }
 
 fn is_ctrl_char(ev: &KeyEvent, ch: char, ctrl_byte: &str) -> bool {
-    ev.mods.ctrl
-        && !ev.mods.cmd
-        && !ev.mods.alt
-        && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(&ch.to_string()) || t == ctrl_byte)
+    #[cfg(target_os = "macos")]
+    {
+        ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(&ch.to_string()) || t == ctrl_byte)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.logo
+            && (ev.is_command(ch)
+                || matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(&ch.to_string()) || t == ctrl_byte))
+    }
 }
 
 pub(crate) fn is_cmd_shift_char(ev: &KeyEvent, ch: char) -> bool {
-    ev.mods.shift
+    has_only_cmd_mods(ev.mods, true)
         && (ev.is_command(ch)
             || (ev.mods.cmd
                 && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(&ch.to_string()))))
 }
 
 pub(crate) fn render_keycap(label: &str, scale: f32, p: &Palette) -> El {
+    #[cfg(target_os = "windows")]
+    let label = match label {
+        "⌘" => "Ctrl",
+        "⌃" => "Ctrl",
+        "⌥" => "Alt",
+        "⌫" => "Del",
+        other => other,
+    };
     let cap_h = (20.0 * scale).round();
     el().min_w(cap_h)
         .h(cap_h)
@@ -5381,6 +5485,12 @@ enum PanelActionId {
     ScheduleCopy,
     ScheduleReload,
     SchedulePrivacy,
+    SleepToggle,
+    SleepSkip,
+    SleepSnooze,
+    SleepRunNow,
+    SleepNew,
+    SleepEdit,
     EmojiPaste,
     EmojiCopy,
     EmojiCopyName,
@@ -5461,12 +5571,15 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::OpenPorts) => "Show Ports",
         Some(Action::Define) => "Define Word",
         Some(Action::MySchedule) => "My Schedule",
+        Some(Action::SleepSchedule) => "Open Schedule",
         Some(Action::SearchEmoji) => "Search Emoji",
         Some(Action::QuickAi) => "Open Quick AI",
         Some(Action::SearchAiChats) => "Browse Chats",
         Some(Action::SetUpPermissions) => "Allow All",
         Some(Action::SystemCommand(cmd)) => {
-            if cfg!(target_os = "linux") && s.pending_system_confirm == Some(*cmd) {
+            if cfg!(any(target_os = "linux", target_os = "windows"))
+                && s.pending_system_confirm == Some(*cmd)
+            {
                 "Confirm"
             } else {
                 cmd.primary_label()
@@ -5862,6 +5975,8 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                         group: 1,
                         label: if cfg!(target_os = "macos") {
                             "Reveal in Finder"
+                        } else if cfg!(target_os = "windows") {
+                            "Open File Location"
                         } else {
                             "Show in Files"
                         }
@@ -5993,6 +6108,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::Ports => ports_view::ports_panel_actions(s),
         LauncherMode::Dictionary => dictionary_view::dictionary_panel_actions(s),
         LauncherMode::Schedule => schedule_view::schedule_panel_actions(s),
+        LauncherMode::Sleep => sleep_view::sleep_panel_actions(s),
         LauncherMode::Emoji => emoji_view::emoji_panel_actions(s),
         LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
         #[cfg(target_os = "linux")]
@@ -6152,6 +6268,14 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::ScheduleReload
         | PanelActionId::SchedulePrivacy) => {
             schedule_view::execute_schedule_action(s, other, tx);
+        }
+        other @ (PanelActionId::SleepToggle
+        | PanelActionId::SleepSkip
+        | PanelActionId::SleepSnooze
+        | PanelActionId::SleepRunNow
+        | PanelActionId::SleepNew
+        | PanelActionId::SleepEdit) => {
+            sleep_view::execute_sleep_action(s, other, tx);
         }
         other @ (PanelActionId::EmojiPaste
         | PanelActionId::EmojiCopy
@@ -6545,6 +6669,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Ports => ports_view::render_ports_view(s, &p),
         LauncherMode::Dictionary => dictionary_view::render_dictionary_view(s, &p),
         LauncherMode::Schedule => schedule_view::render_schedule_view(s, &p),
+        LauncherMode::Sleep => sleep_view::render_sleep_view(s, &p),
         LauncherMode::Emoji => emoji_view::render_emoji_view(s, &p),
         LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
         #[cfg(target_os = "linux")]
@@ -6863,6 +6988,16 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.primary_schedule_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Sleep => {
+                if sleep_view::handle_sleep_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_sleep_action(tx);
                     return true;
                 }
                 false
@@ -7587,6 +7722,31 @@ fn main() {
         }
         (socket, command)
     };
+    #[cfg(target_os = "windows")]
+    let (win_startup_background, win_startup_command, win_instance_lock) = {
+        use launch_macos_ffi::single_instance::InstanceCommand;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let background = args.iter().any(|a| a == "--background");
+        let command = args.iter().find_map(|a| match a.as_str() {
+            "--toggle" => Some(InstanceCommand::Toggle),
+            "--clipboard" => Some(InstanceCommand::Clipboard),
+            "--snippets" => Some(InstanceCommand::Snippets),
+            "--panel" => Some(InstanceCommand::Panel),
+            _ => None,
+        });
+        let lock = if !headless {
+            let notify_cmd = command.unwrap_or(InstanceCommand::Show);
+            let Some(lock) =
+                launch_macos_ffi::single_instance::try_acquire_or_notify(&data_dir, notify_cmd)
+            else {
+                std::process::exit(0);
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        (background, command, lock)
+    };
     let clipboard_dir = DataDir::resolve_clipboard();
     let initial_prefs = if headless {
         UserPrefs::default()
@@ -7664,6 +7824,12 @@ fn main() {
     let discovery_ms = catalog.discovery_ms;
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let tray_holder = Arc::clone(&tray_slot);
+    #[cfg(target_os = "windows")]
+    let win_instance_slot: Arc<
+        Mutex<Option<launch_macos_ffi::single_instance::InstanceGuard>>,
+    > = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "windows")]
+    let win_instance_holder = Arc::clone(&win_instance_slot);
 
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         let root_items = catalog.items;
@@ -8122,6 +8288,7 @@ fn main() {
                     dictionary_view::load_dictionary_typo_scene,
                 ),
                 ("schedule", schedule_view::load_schedule_scene),
+                ("sleep", sleep_view::load_sleep_scene),
                 ("emoji", emoji_view::load_emoji_scene),
                 ("emoji-search", emoji_view::load_emoji_search_scene),
                 ("root-ai-hint", |s| {
@@ -8318,6 +8485,8 @@ fn main() {
                     }
                 } else if s.dragging_out {
                     s.close_after_drag = true;
+                } else if s.picking_file {
+                    // Keep the launcher open while a modal file dialog owns focus.
                 } else {
                     s.last_hidden_at = Some(Instant::now());
                     tx.close_window();
@@ -8375,6 +8544,40 @@ fn main() {
             launcher_handle.update(|s, _| {
                 s.register_startup_shortcuts();
             });
+            #[cfg(target_os = "windows")]
+            {
+                use launch_macos_ffi::single_instance::InstanceCommand;
+                let run_win_cmd = move |handle: &AppHandle<Launcher>, command: InstanceCommand| {
+                    handle.update(move |s, tx| match command {
+                        InstanceCommand::Show => {
+                            if !s.me.is_visible() {
+                                s.capture_active_app();
+                                s.prepare_reopen_at(Instant::now(), Some(tx));
+                                s.place_launcher();
+                            }
+                            s.open_me(tx);
+                        }
+                        InstanceCommand::Toggle => toggle_launcher(s, tx),
+                        InstanceCommand::Clipboard => open_clipboard_launcher(s, tx),
+                        InstanceCommand::Snippets => open_snippets_launcher(s, tx),
+                        InstanceCommand::Panel => s.notch.toggle_panel(),
+                    });
+                };
+                if let Some(lock) = win_instance_lock {
+                    let ipc_handle = launcher_handle.clone();
+                    let guard = lock.listen(move |command| {
+                        run_win_cmd(&ipc_handle, command);
+                    });
+                    if let Ok(mut slot) = win_instance_holder.lock() {
+                        *slot = guard;
+                    }
+                }
+                if let Some(command) = win_startup_command {
+                    run_win_cmd(&launcher_handle, command);
+                } else if !win_startup_background {
+                    run_win_cmd(&launcher_handle, InstanceCommand::Show);
+                }
+            }
             #[cfg(target_os = "linux")]
             {
                 let ipc_handle = launcher_handle.clone();
@@ -8474,6 +8677,9 @@ fn main() {
             notch_link.set_last_copied(newest_clip_preview(&clipboard_store_for_notch));
             notch_link.set_tile_hotkeys(notch_tile_hotkeys(&initial_prefs, &notes_link));
             notch_link.set_theme_prefs(&initial_prefs);
+            // Sleep Schedule: one timer thread wakes the launcher to warn and run routines.
+            let bedtime_handle = launcher_handle.clone();
+            launcher_handle.update(move |s, _| s.install_bedtime_timer(bedtime_handle));
         }
 
         let windows: Vec<AnyWindowSpec> = vec![
@@ -8506,6 +8712,10 @@ fn main() {
         windows
     });
 
+    #[cfg(target_os = "windows")]
+    if let Ok(mut guard) = win_instance_slot.lock() {
+        drop(guard.take());
+    }
     if let Ok(mut guard) = tray_slot.lock() {
         drop(guard.take());
     }
@@ -10854,7 +11064,9 @@ mod tests {
             },
         };
 
-        // 1. Image item -> Preview button & Cmd+Y both target Apple Preview.
+        // 1. Image item -> Preview button & Cmd+Y both target Apple Preview on macOS, default viewer elsewhere.
+        let expected_preview_app =
+            cfg!(target_os = "macos").then(|| MACOS_PREVIEW_BUNDLE_ID.to_owned());
         select_clip(&mut rt, "clip-003", &mut t);
         let _ = url_open::take_requests();
         assert!(
@@ -10867,7 +11079,7 @@ mod tests {
             url_open::take_requests(),
             vec![url_open::OpenRequest {
                 target: launch_quicklinks::OpenTarget::File(img_path.clone()),
-                app: Some(MACOS_PREVIEW_BUNDLE_ID.to_owned()),
+                app: expected_preview_app.clone(),
             }]
         );
 
@@ -10879,11 +11091,11 @@ mod tests {
             url_open::take_requests(),
             vec![url_open::OpenRequest {
                 target: launch_quicklinks::OpenTarget::File(img_path),
-                app: Some(MACOS_PREVIEW_BUNDLE_ID.to_owned()),
+                app: expected_preview_app.clone(),
             }]
         );
 
-        // 2. PDF file -> Apple Preview.
+        // 2. PDF file -> Apple Preview on macOS, default handler elsewhere.
         select_clip(&mut rt, &pdf_id, &mut t);
         let _ = url_open::take_requests();
         rt.key(cmd_y.clone());
@@ -10893,7 +11105,7 @@ mod tests {
             url_open::take_requests(),
             vec![url_open::OpenRequest {
                 target: launch_quicklinks::OpenTarget::File(pdf_path),
-                app: Some(MACOS_PREVIEW_BUNDLE_ID.to_owned()),
+                app: expected_preview_app,
             }]
         );
 
@@ -11403,9 +11615,9 @@ mod tests {
             );
         }
 
-        // On Linux the Restart hotkey asks first too: it opens on the command with the confirm
-        // line instead of running it.
-        if cfg!(target_os = "linux") {
+        // On Linux and Windows the Restart hotkey asks first too: it opens on the command with
+        // the confirm line instead of running it.
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             rt.update(|s, tx| s.trigger_command_by_shortcut("system:restart", tx));
             t += 0.016;
             rt.frame(t);
@@ -11425,14 +11637,15 @@ mod tests {
         }
 
         // Enter executes non-immediate Restart without recording it in recents
-        // (on Linux, session-ending commands ask for a second Enter unless cancelled by Esc).
+        // (on Linux and Windows, session-ending commands ask for a second Enter unless
+        // cancelled by Esc).
         rt.update(|s, _| {
             s.query = TextEdit::new("restart");
             s.recompute_filter_sync();
         });
         t += 0.016;
         rt.frame(t);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             rt.key(KeyEvent {
                 key: Key::Enter,
                 mods: Mods::default(),
@@ -12350,5 +12563,91 @@ mod tests {
         rt.frame(1.0);
         let ([qx, qy, qw, qh], _) = rt.presented("query").expect("query field");
         assert_eq!(press(&mut rt, qx + qw * 0.6, qy + qh / 2.0), None);
+    }
+
+    #[test]
+    fn windows_shaped_ctrl_shortcuts_match_cmd_helpers() {
+        let win_ctrl = Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+        let win_ctrl_shift = Mods {
+            shift: true,
+            ..win_ctrl
+        };
+        let win_logo = Mods {
+            logo: true,
+            ..win_ctrl
+        };
+
+        for ev in [
+            KeyEvent {
+                key: Key::Command('k'),
+                mods: win_ctrl,
+            },
+            KeyEvent {
+                key: Key::Text("k".into()),
+                mods: win_ctrl,
+            },
+        ] {
+            if cfg!(target_os = "macos") {
+                assert!(!is_cmd_char(&ev, 'k'));
+            } else {
+                assert!(is_cmd_char(&ev, 'k'));
+            }
+        }
+
+        let shift_ev = KeyEvent {
+            key: Key::Command('c'),
+            mods: win_ctrl_shift,
+        };
+        if cfg!(target_os = "macos") {
+            assert!(!is_cmd_shift_char(&shift_ev, 'c'));
+        } else {
+            assert!(is_cmd_shift_char(&shift_ev, 'c'));
+        }
+
+        let enter_ev = KeyEvent {
+            key: Key::Enter,
+            mods: win_ctrl,
+        };
+        if cfg!(target_os = "macos") {
+            assert!(!is_cmd_key(&enter_ev, Key::Enter));
+        } else {
+            assert!(is_cmd_key(&enter_ev, Key::Enter));
+        }
+
+        let slot_ev = KeyEvent {
+            key: Key::Command('3'),
+            mods: win_ctrl,
+        };
+        if cfg!(target_os = "macos") {
+            assert_eq!(digit_slot(&slot_ev), None);
+        } else {
+            assert_eq!(digit_slot(&slot_ev), Some(2));
+        }
+
+        let logo_ev = KeyEvent {
+            key: Key::Command('k'),
+            mods: win_logo,
+        };
+        if !cfg!(target_os = "macos") {
+            assert!(!is_cmd_char(&logo_ev, 'k'));
+            assert!(!is_cmd_key(
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: win_logo,
+                },
+                Key::Enter,
+            ));
+            assert_eq!(
+                digit_slot(&KeyEvent {
+                    key: Key::Command('1'),
+                    mods: win_logo,
+                }),
+                None
+            );
+        }
     }
 }

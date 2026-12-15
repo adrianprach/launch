@@ -34,6 +34,8 @@ use crate::theme::{
 /// Whose Dark and Light mode "Match system appearance" follows.
 const APPEARANCE_SOURCE: &str = if cfg!(target_os = "macos") {
     "macOS"
+} else if cfg!(target_os = "windows") {
+    "Windows"
 } else {
     "the desktop's"
 };
@@ -99,6 +101,7 @@ pub enum SettingsSection {
     Ai,
     Notch,
     Caffeinate,
+    SleepSchedule,
     Commands,
     Permissions,
     Advanced,
@@ -106,7 +109,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 14] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
@@ -116,6 +119,7 @@ impl SettingsSection {
         SettingsSection::Ai,
         SettingsSection::Notch,
         SettingsSection::Caffeinate,
+        SettingsSection::SleepSchedule,
         SettingsSection::Commands,
         SettingsSection::Permissions,
         SettingsSection::Advanced,
@@ -133,6 +137,7 @@ impl SettingsSection {
             SettingsSection::Ai => "settings-nav-ai",
             SettingsSection::Notch => "settings-nav-notch",
             SettingsSection::Caffeinate => "settings-nav-caffeinate",
+            SettingsSection::SleepSchedule => "settings-nav-sleep",
             SettingsSection::Commands => "settings-nav-commands",
             SettingsSection::Permissions => "settings-nav-permissions",
             SettingsSection::Advanced => "settings-nav-advanced",
@@ -151,6 +156,7 @@ impl SettingsSection {
             SettingsSection::Ai => "Quick AI",
             SettingsSection::Notch => "Notch",
             SettingsSection::Caffeinate => "Caffeinate",
+            SettingsSection::SleepSchedule => "Sleep Schedule",
             SettingsSection::Commands => "Commands",
             SettingsSection::Permissions => "Permissions",
             SettingsSection::Advanced => "Advanced",
@@ -181,11 +187,17 @@ impl SettingsSection {
                     "Keep your computer awake without a background helper. State resets when Launch quits."
                 }
             }
+            SettingsSection::SleepSchedule => {
+                "Bedtime routines: quit browsers and apps, pause music, then sleep."
+            }
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
             }
             SettingsSection::Permissions if cfg!(target_os = "linux") => {
                 "What Launch can do in this session. Linux has no permission prompts to answer."
+            }
+            SettingsSection::Permissions if cfg!(target_os = "windows") => {
+                "What Launch can do in this session. Windows has no permission prompts to answer."
             }
             SettingsSection::Permissions => {
                 "Accessibility, Input Monitoring and Calendar access, allowed in one pass."
@@ -206,6 +218,7 @@ impl SettingsSection {
             SettingsSection::Ai => crate::ai_view::AI_TILE,
             SettingsSection::Notch => 3,
             SettingsSection::Caffeinate => crate::caffeinate_view::CAFFEINATE_TILE,
+            SettingsSection::SleepSchedule => crate::sleep_view::SLEEP_TILE,
             SettingsSection::Commands => 3,
             SettingsSection::Permissions => 4,
             SettingsSection::Advanced => 5,
@@ -224,6 +237,7 @@ impl SettingsSection {
             SettingsSection::Ai => Glyph::Sparkle,
             SettingsSection::Notch => Glyph::Notch,
             SettingsSection::Caffeinate => Glyph::Cup,
+            SettingsSection::SleepSchedule => Glyph::Moon,
             SettingsSection::Commands => Glyph::Terminal,
             SettingsSection::Permissions => Glyph::Shield,
             SettingsSection::Advanced => Glyph::Sliders,
@@ -331,6 +345,7 @@ impl SettingsSection {
                 "duration",
                 "power",
             ],
+            SettingsSection::SleepSchedule => sleep_section::KEYWORDS,
             SettingsSection::Commands => &[
                 "commands",
                 "command",
@@ -433,6 +448,7 @@ impl SettingsSection {
                 "Stop when battery below 20%",
                 "Status",
             ],
+            SettingsSection::SleepSchedule => sleep_section::ROW_LABELS,
             SettingsSection::Commands => &["Built-in commands", "Application search scope"],
             SettingsSection::Permissions => permissions_section::ROW_LABELS,
             SettingsSection::Advanced => &[
@@ -577,6 +593,10 @@ const KNOWN_APP_NAMES: &[(&str, &str)] = &[
     ("com.apple.Passwords", "Passwords"),
     ("com.1password.1password", "1Password"),
     ("com.bitwarden.desktop", "Bitwarden"),
+    ("1Password.exe", "1Password"),
+    ("Bitwarden.exe", "Bitwarden"),
+    ("KeePassXC.exe", "KeePassXC"),
+    ("KeePass.exe", "KeePass"),
 ];
 
 fn resolve_app_info(bundle_id: &str) -> AppInfo {
@@ -586,12 +606,27 @@ fn resolve_app_info(bundle_id: &str) -> AppInfo {
         .and_then(|p| p.file_stem())
         .map(|stem| stem.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty());
+    let is_windows_app = bundle_id.contains('\\')
+        || bundle_id.contains('/')
+        || bundle_id
+            .get(bundle_id.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"));
     let name = from_path
         .or_else(|| {
             KNOWN_APP_NAMES
                 .iter()
                 .find(|(id, _)| id.eq_ignore_ascii_case(bundle_id))
                 .map(|(_, name)| (*name).to_owned())
+        })
+        .or_else(|| {
+            is_windows_app
+                .then(|| {
+                    std::path::Path::new(bundle_id)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| {
             let tail = bundle_id.rsplit('.').next().unwrap_or(bundle_id);
@@ -606,14 +641,19 @@ fn resolve_app_info(bundle_id: &str) -> AppInfo {
 /// Replaces the user's home directory prefix with `~` for display.
 pub(super) fn abbreviate_home(path: &std::path::Path) -> String {
     let shown = path.display().to_string();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    };
+    if let Some(home) = home.map(PathBuf::from)
         && !home.as_os_str().is_empty()
         && let Ok(rest) = path.strip_prefix(&home)
     {
         return if rest.as_os_str().is_empty() {
             "~".to_owned()
         } else {
-            format!("~/{}", rest.display())
+            format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
         };
     }
     shown
@@ -710,6 +750,8 @@ pub struct SettingsUiState {
     pub library_status: Option<(String, bool)>,
     /// Place nickname editors (nickname, place), created from prefs on first edit.
     pub place_nickname_edits: Option<Vec<(TextEdit, TextEdit)>>,
+    /// Sleep Schedule routine editors, created from prefs on first edit.
+    pub sleep_edits: Option<Vec<sleep_section::RoutineEdits>>,
     /// Windows: whether the `HKCU\...\Run` value starts this copy of Launch.
     #[cfg(target_os = "windows")]
     pub launch_at_login: bool,
@@ -743,6 +785,7 @@ impl Default for SettingsUiState {
             library_pending: None,
             library_status: None,
             place_nickname_edits: None,
+            sleep_edits: None,
             #[cfg(target_os = "windows")]
             launch_at_login: !(cfg!(test) || rune::is_headless())
                 && launch_macos_ffi::launch_at_login(),
@@ -760,6 +803,8 @@ mod notch_section;
 mod permissions_section;
 #[path = "settings/places_section.rs"]
 mod places_section;
+#[path = "settings/sleep_section.rs"]
+mod sleep_section;
 
 pub use ai_section::AiSettingsUi;
 
@@ -2315,7 +2360,7 @@ fn hyprland_theme_rows(s: &SettingsState, p: &Palette) -> Vec<El> {
 }
 
 fn choose_wallpaper_folder(st: &mut SettingsState, tx: &mut Tx) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         if cfg!(test) || rune::is_headless() {
             return;
@@ -2332,7 +2377,7 @@ fn choose_wallpaper_folder(st: &mut SettingsState, tx: &mut Tx) {
             }
         });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (st, tx);
     }
@@ -2602,11 +2647,31 @@ fn render_themes_section(
             true,
             p,
             |st, tx| {
-                let Some(src_path) = crate::platform_dialogs::pick_file("Import Ghostty Theme")
-                else {
-                    return;
-                };
-                import_theme_into_settings(st, &src_path, tx);
+                #[cfg(target_os = "windows")]
+                let _ = st;
+                #[cfg(target_os = "windows")]
+                {
+                    if cfg!(test) || rune::is_headless() {
+                        return;
+                    }
+                    let options = rune::FileDialogOptions {
+                        title: "Import Ghostty Theme".to_owned(),
+                        ..rune::FileDialogOptions::default()
+                    };
+                    tx.open_file(options, |st: &mut SettingsState, result, tx| {
+                        if let Ok(Some(src_path)) = result {
+                            import_theme_into_settings(st, &src_path, tx);
+                        }
+                    });
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let Some(src_path) = crate::platform_dialogs::pick_file("Import Ghostty Theme")
+                    else {
+                        return;
+                    };
+                    import_theme_into_settings(st, &src_path, tx);
+                }
             },
         ))
         .child(secondary_button(
@@ -2639,7 +2704,14 @@ fn render_themes_section(
         group("Appearance", source_card, p),
         group_with(
             "Theme library",
-            Some("⌘⇧T cycles themes from anywhere".to_owned()),
+            Some(
+                if cfg!(target_os = "macos") {
+                    "⌘⇧T cycles themes from anywhere"
+                } else {
+                    "Ctrl+Shift+T cycles themes from anywhere"
+                }
+                .to_owned(),
+            ),
             None,
             library_card,
             p,
@@ -2842,6 +2914,78 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     }
     let blacklist_card = settings_card("clipboard-blacklist-card", blacklist_rows, p);
     let add_app_button = small_button("clip-bl-choose", "+ Add Application…", p, |st, tx| {
+        #[cfg(target_os = "windows")]
+        let _ = st;
+        #[cfg(target_os = "windows")]
+        {
+            if cfg!(test) || rune::is_headless() {
+                return;
+            }
+            let options = rune::FileDialogOptions {
+                title: "Choose Disabled Application".to_owned(),
+                ..rune::FileDialogOptions::default()
+            }
+            .filter("Applications", &["exe", "lnk"]);
+            tx.open_file(options, |st: &mut SettingsState, result, tx| {
+                let Ok(Some(picked)) = result else {
+                    return;
+                };
+                let resolved = if picked
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                {
+                    std::fs::read(&picked)
+                        .ok()
+                        .and_then(|bytes| {
+                            launch_search::windows_apps::parse_lnk(&bytes, &|k| {
+                                std::env::var(k).ok()
+                            })
+                        })
+                        .and_then(|lnk| lnk.target)
+                } else {
+                    None
+                };
+                let target_path = resolved.as_deref().unwrap_or(&picked);
+                let bundle_id = if target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                {
+                    let Some(stem) = target_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return;
+                    };
+                    format!("{stem}.exe")
+                } else {
+                    let Some(name) = target_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                    else {
+                        return;
+                    };
+                    name
+                };
+                let mut info = resolve_app_info(&bundle_id);
+                if resolved.is_some()
+                    || target_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                {
+                    info.path = Some(target_path.to_path_buf());
+                }
+                if add_blacklist_entry(&mut st.prefs, &bundle_id) {
+                    st.ui.app_info.borrow_mut().insert(bundle_id, info);
+                    update_clipboard_store_config(st, tx);
+                }
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
         if let Some((bundle_id, name)) =
             crate::platform_dialogs::pick_application("Choose Disabled Application")
             && add_blacklist_entry(&mut st.prefs, &bundle_id)
@@ -3174,6 +3318,8 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 Some(
                     if expansion_supported {
                         "Expand typed snippet keywords in any app"
+                    } else if cfg!(target_os = "windows") {
+                        "Not available on Windows yet. Run snippets from the Snippets view instead"
                     } else {
                         "Not available on Wayland: apps can't see what you type in other apps. \
                          Run snippets from the Snippets view instead"
@@ -3261,6 +3407,8 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 "Restore clipboard after expanding",
                 if cfg!(target_os = "linux") {
                     "macOS only: on Linux the pasted text stays on the clipboard"
+                } else if cfg!(target_os = "windows") {
+                    "macOS only: on Windows the pasted text stays on the clipboard"
                 } else {
                     "Put back what you had copied after pasting"
                 },
@@ -3487,6 +3635,25 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             "Add Folder…",
             p,
             |st, tx| {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = st;
+                    if cfg!(test) || rune::is_headless() {
+                        return;
+                    }
+                    let options = rune::FileDialogOptions {
+                        title: "Add Application Search Folder".to_owned(),
+                        ..rune::FileDialogOptions::default()
+                    };
+                    tx.open_folder(options, |st: &mut SettingsState, result, tx| {
+                        if let Ok(Some(dir)) = result
+                            && add_search_path(&mut st.prefs, dir)
+                        {
+                            sync_prefs_and_rescan(st, tx);
+                        }
+                    });
+                }
+                #[cfg(not(target_os = "windows"))]
                 if let Some(dir) =
                     crate::platform_dialogs::pick_folder("Add Application Search Folder")
                     && add_search_path(&mut st.prefs, dir)
@@ -3518,6 +3685,8 @@ fn render_commands_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         Some(
             if cfg!(target_os = "linux") {
                 "Lock, log out, restart, shut down, sleep & session utilities"
+            } else if cfg!(target_os = "windows") {
+                "Lock, sign out, restart, shut down, sleep & Windows utilities"
             } else {
                 "Log out, restart, shut down, sleep & macOS utilities"
             }
@@ -3855,7 +4024,7 @@ fn library_rows(s: &SettingsState, p: &Palette) -> Vec<El> {
 /// Opens the folder picker (AppKit on macOS, the FileChooser portal on Linux).
 fn choose_library_folder(st: &mut SettingsState, tx: &mut Tx) {
     st.ui.library_status = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         if cfg!(test) || rune::is_headless() {
             return;
@@ -3877,7 +4046,7 @@ fn choose_library_folder(st: &mut SettingsState, tx: &mut Tx) {
             },
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = tx;
         if let Some(dir) = crate::platform_dialogs::pick_folder("Choose a data folder") {
@@ -3962,11 +4131,33 @@ fn render_raycast_import_rows(
         "Import from Raycast",
         Some(hint.to_owned()),
         secondary_button(choose_key, "Choose files…", false, true, p, |st, tx| {
-            let paths = crate::platform_dialogs::pick_files("Import from Raycast");
-            if paths.is_empty() {
-                return;
+            #[cfg(target_os = "windows")]
+            {
+                let _ = st;
+                if cfg!(test) || rune::is_headless() {
+                    return;
+                }
+                let options = rune::FileDialogOptions {
+                    title: "Import from Raycast".to_owned(),
+                    ..rune::FileDialogOptions::default()
+                }
+                .filter("JSON", &["json"]);
+                tx.open_files(options, |st: &mut SettingsState, result, tx| {
+                    if let Ok(Some(paths)) = result
+                        && !paths.is_empty()
+                    {
+                        start_raycast_import_from_paths(st, paths, tx);
+                    }
+                });
             }
-            start_raycast_import_from_paths(st, paths, tx);
+            #[cfg(not(target_os = "windows"))]
+            {
+                let paths = crate::platform_dialogs::pick_files("Import from Raycast");
+                if paths.is_empty() {
+                    return;
+                }
+                start_raycast_import_from_paths(st, paths, tx);
+            }
         }),
         true,
         p,
@@ -4579,6 +4770,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Ai => ai_section::render_ai_section(s, &p),
         SettingsSection::Notch => notch_section::render_notch_section(s, &p),
         SettingsSection::Caffeinate => render_caffeinate_section(s, &p),
+        SettingsSection::SleepSchedule => sleep_section::render_sleep_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
         SettingsSection::Permissions => permissions_section::render_permissions_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
@@ -4811,12 +5003,40 @@ fn render_quicklink_editor_card(ed: &SettingsQuicklinkEditor, p: &Palette) -> El
             .fill(p.bg)
             .border(1.0, p.border)
             .hover(p.hover)
-            .on_press(|st: &mut SettingsState| {
-                if let Some((bundle_id, name)) =
-                    crate::platform_dialogs::pick_application("Open Quicklink With")
-                    && let Some(ed) = st.ql_ui.editing.as_mut()
+            .on_press_tx(|st: &mut SettingsState, tx| {
+                #[cfg(target_os = "windows")]
                 {
-                    ed.open_with = Some((bundle_id, name));
+                    let _ = st;
+                    if cfg!(test) || rune::is_headless() {
+                        return;
+                    }
+                    let options = rune::FileDialogOptions {
+                        title: "Open Quicklink With".to_owned(),
+                        ..rune::FileDialogOptions::default()
+                    }
+                    .filter("Applications", &["exe"]);
+                    tx.open_file(options, |st: &mut SettingsState, result, _| {
+                        if let Ok(Some(path)) = result
+                            && let Some(ed) = st.ql_ui.editing.as_mut()
+                        {
+                            let name = path
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| path.display().to_string());
+                            ed.open_with = Some((path.display().to_string(), name));
+                        }
+                    });
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = tx;
+                    if let Some((bundle_id, name)) =
+                        crate::platform_dialogs::pick_application("Open Quicklink With")
+                        && let Some(ed) = st.ql_ui.editing.as_mut()
+                    {
+                        ed.open_with = Some((bundle_id, name));
+                    }
                 }
             })
             .child(
@@ -5729,6 +5949,7 @@ mod tests {
                 Glyph::Sparkle,
                 Glyph::Notch,
                 Glyph::Cup,
+                Glyph::Moon,
                 Glyph::Terminal,
                 Glyph::Shield,
                 Glyph::Sliders,
@@ -5871,7 +6092,12 @@ mod tests {
                 .values()
                 .map(|info| info.name.clone())
                 .collect();
-        assert!(names.contains(&"Keychain Access".to_owned()), "{names:?}");
+        let expected_default = if cfg!(target_os = "windows") {
+            "1Password"
+        } else {
+            "Keychain Access"
+        };
+        assert!(names.contains(&expected_default.to_owned()), "{names:?}");
         assert!(names.contains(&"Test".to_owned()), "{names:?}");
 
         let idx =
@@ -6172,7 +6398,7 @@ mod tests {
             SettingsSection::Notch,
             SettingsSection::Commands,
         ];
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             // The status page's "Clipboard history" row.
             expected.push(SettingsSection::Permissions);
         }
@@ -6217,7 +6443,7 @@ mod tests {
     fn sidebar_search_filters_sections_and_selects_a_result() {
         let mut h = Harness::new("search");
         // Sidebar order: General, Themes, Clipboard History, Snippets, Quicklinks, Notes,
-        // Quick AI, Notch, Caffeinate, Commands, Permissions, Advanced, About.
+        // Quick AI, Notch, Caffeinate, Sleep Schedule, Commands, Permissions, Advanced, About.
         assert_eq!(
             SettingsSection::ALL.map(SettingsSection::title),
             [
@@ -6230,6 +6456,7 @@ mod tests {
                 "Quick AI",
                 "Notch",
                 "Caffeinate",
+                "Sleep Schedule",
                 "Commands",
                 "Permissions",
                 "Advanced",
@@ -6793,13 +7020,19 @@ mod tests {
 
         h.click("notch-position-1");
         h.click("notch-alignment-0");
-        h.click("notch-without-0");
+        if !cfg!(target_os = "windows") {
+            h.click("notch-without-0");
+        } else {
+            assert!(!h.has_key("notch-without-0"));
+        }
 
         let saved = h.saved().notch;
         assert_eq!(h.rt.state.prefs.notch.position, NotchPosition::Left);
         assert_eq!(saved.position, NotchPosition::Left);
         assert_eq!(saved.alignment, NotchAlignment::Start);
-        assert_eq!(saved.without_notch, NotchWithoutNotch::EdgeBar);
+        if !cfg!(target_os = "windows") {
+            assert_eq!(saved.without_notch, NotchWithoutNotch::EdgeBar);
+        }
     }
 
     #[test]
@@ -7037,6 +7270,7 @@ mod tests {
         assert!(check_shortcut_collision(&h.rt.state, ShortcutSlot::Notes, &launcher_sc).is_err());
 
         // Recording a colliding shortcut in the Notes recorder rejects it and preserves disk state.
+        h.rt.state.prefs.launcher_shortcut = "alt+space".to_owned();
         let (x, y) = h.rt.find("shortcut-notes").expect("shortcut-notes bounds");
         h.rt.pointer_down(x, y);
         h.rt.pointer_up(x, y);
@@ -7221,7 +7455,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn snippets_section_shows_accessibility_status_and_grant_button() {
         let mut h = Harness::new("snip-access");
         h.open_section(SettingsSection::Snippets);
@@ -7242,7 +7476,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn permissions_section_lists_each_permission_and_offers_allow_all() {
         let mut h = Harness::new("permissions");
         h.open_section(SettingsSection::Permissions);
@@ -7311,7 +7545,28 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "windows")]
+    fn windows_permissions_section_is_a_status_page_without_prompts() {
+        let mut h = Harness::new("windows-status");
+        h.open_section(SettingsSection::Permissions);
+        for key in [
+            "status-clipboard",
+            "status-paste",
+            "status-snippet-keywords",
+            "status-calendar",
+        ] {
+            assert!(h.has_key(key), "missing {key}");
+        }
+        assert!(!h.has_key("permissions-allow-all"));
+        assert!(
+            search_settings("windows")
+                .iter()
+                .any(|hit| hit.section == SettingsSection::Permissions)
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn linux_snippets_and_clipboard_never_ask_for_access() {
         let mut h = Harness::new("linux-no-grant");
         h.rt.state.post_access_granted = false;

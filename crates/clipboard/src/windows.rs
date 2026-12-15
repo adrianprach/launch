@@ -9,8 +9,13 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ImageEncoder, ImageReader};
+
 use crate::{CapturedImage, ClipboardCapture, ImageFormat, MAX_IMAGE_BYTES, MAX_TEXT_LENGTH};
 
+const CF_BITMAP: u32 = 2;
+const CF_TIFF: u32 = 6;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -18,14 +23,18 @@ const CF_DIBV5: u32 = 17;
 
 /// Registered PNG formats (Chromium, Office, Rune: `PNG`; some apps: `image/png`).
 const PNG_NAMES: &[&str] = &["PNG", "image/png"];
+const GIF_NAMES: &[&str] = &["GIF", "image/gif"];
+const JPEG_NAMES: &[&str] = &["JFIF", "image/jpeg", "image/jpg"];
+const WEBP_NAMES: &[&str] = &["image/webp"];
 /// Present (any value): don't record this copy. The first is Windows' documented marker
 /// (password managers set it); the second is the older clipboard-viewer convention.
 const EXCLUDE_NAMES: &[&str] = &[
     "ExcludeClipboardContentFromMonitorProcessing",
     "Clipboard Viewer Ignore",
 ];
-/// A DWORD that, when 0, says the copy must stay out of clipboard history / cloud sync.
-const ZERO_MEANS_EXCLUDE: &[&str] = &["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
+/// A DWORD that, when 0, says the copy must stay out of local clipboard history.
+/// `CanUploadToCloudClipboard` is deliberately ignored because Launch never syncs to the cloud.
+const ZERO_MEANS_EXCLUDE: &[&str] = &["CanIncludeInClipboardHistory"];
 /// Formats that mark a copy as text with a picture of it on the side (Word, Excel).
 const TEXT_FIRST_NAMES: &[&str] = &[
     "Rich Text Format",
@@ -48,12 +57,25 @@ pub(crate) struct Format<'a> {
     pub name: &'a str,
 }
 
-/// What was copied, read while the clipboard was open; images are converted afterwards.
+/// One image payload captured from the clipboard in preference order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ImageCandidate {
+    Png(Vec<u8>),
+    Gif(Vec<u8>),
+    Jpeg(Vec<u8>),
+    Webp(Vec<u8>),
+    Tiff(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+/// What was copied, read while the clipboard was open; images are validated/converted afterwards.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Raw {
     Files(Vec<PathBuf>),
-    Png(Vec<u8>),
-    Dib(Vec<u8>),
+    Image {
+        candidates: Vec<ImageCandidate>,
+        text_fallback: Option<String>,
+    },
     Text(String),
 }
 
@@ -119,20 +141,170 @@ pub(crate) fn read_raw(
     if let Some(id) = named(PNG_NAMES)
         && let Some(bytes) = read(id, MAX_IMAGE_BYTES + 4096)
         && let Some(png) = trim_png(&bytes)
+        && png.len() <= MAX_IMAGE_BYTES
+        && probe_image_dims(png, image::ImageFormat::Png)
     {
-        return Some(Raw::Png(png.to_vec()));
+        return Some(Raw::Image {
+            candidates: vec![ImageCandidate::Png(png.to_vec())],
+            text_fallback: text(read).and_then(|r| match r {
+                Raw::Text(t) => Some(t),
+                _ => None,
+            }),
+        });
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(id) = named(GIF_NAMES)
+        && let Some(bytes) = read(id, MAX_IMAGE_BYTES + 4096)
+        && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+    {
+        candidates.push(ImageCandidate::Gif(bytes));
+    }
+    if let Some(id) = named(JPEG_NAMES)
+        && let Some(bytes) = read(id, MAX_IMAGE_BYTES + 4096)
+        && bytes.starts_with(b"\xff\xd8")
+    {
+        candidates.push(ImageCandidate::Jpeg(bytes));
+    }
+    if let Some(id) = named(WEBP_NAMES)
+        && let Some(bytes) = read(id, MAX_IMAGE_BYTES + 4096)
+        && let Some(webp) = trim_webp(&bytes)
+    {
+        candidates.push(ImageCandidate::Webp(webp.to_vec()));
     }
     for id in [CF_DIBV5, CF_DIB] {
         if has(id)
             && let Some(bytes) = read(id, MAX_DIB_BYTES)
         {
-            return Some(Raw::Dib(bytes));
+            candidates.push(ImageCandidate::Dib(bytes));
         }
+    }
+    if has(CF_BITMAP)
+        && let Some(bytes) = read(CF_BITMAP, MAX_DIB_BYTES)
+    {
+        candidates.push(ImageCandidate::Dib(bytes));
+    }
+    if has(CF_TIFF)
+        && let Some(bytes) = read(CF_TIFF, MAX_IMAGE_BYTES * 4)
+    {
+        candidates.push(ImageCandidate::Tiff(bytes));
+    }
+    if !candidates.is_empty() {
+        let text_fallback = text(read).and_then(|r| match r {
+            Raw::Text(t) => Some(t),
+            _ => None,
+        });
+        return Some(Raw::Image {
+            candidates,
+            text_fallback,
+        });
     }
     text(read)
 }
 
-/// Finishes a capture outside the clipboard lock: a DIB becomes a PNG.
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if rgba.len() != (w as usize).checked_mul(h as usize)?.checked_mul(4)? {
+        return None;
+    }
+    for compression in [CompressionType::Default, CompressionType::Best] {
+        let mut png = Vec::new();
+        if PngEncoder::new_with_quality(&mut png, compression, FilterType::Adaptive)
+            .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+            .is_ok()
+            && !png.is_empty()
+            && png.len() <= MAX_IMAGE_BYTES
+        {
+            return Some(png);
+        }
+    }
+    None
+}
+
+fn valid_dims(w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_DIB_DIM
+        && h <= MAX_DIB_DIM
+        && u64::from(w) * u64::from(h) <= MAX_DIB_PIXELS
+}
+
+fn probe_image_dims(bytes: &[u8], format: image::ImageFormat) -> bool {
+    let mut reader = ImageReader::new(Cursor::new(bytes));
+    reader.set_format(format);
+    reader
+        .into_dimensions()
+        .is_ok_and(|(w, h)| valid_dims(w, h))
+}
+
+fn transcode_to_png(bytes: &[u8], format: image::ImageFormat) -> Option<Vec<u8>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes));
+    reader.set_format(format);
+    let (w, h) = reader.into_dimensions().ok()?;
+    if !valid_dims(w, h) {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes));
+    reader.set_format(format);
+    let decoded = reader.decode().ok()?.into_rgba8();
+    encode_png(decoded.width(), decoded.height(), decoded.as_raw())
+}
+
+fn candidate_to_image(candidate: ImageCandidate) -> Option<CapturedImage> {
+    match candidate {
+        ImageCandidate::Png(bytes) => {
+            if bytes.len() <= MAX_IMAGE_BYTES && probe_image_dims(&bytes, image::ImageFormat::Png) {
+                Some(CapturedImage {
+                    bytes,
+                    format: ImageFormat::Png,
+                })
+            } else {
+                None
+            }
+        }
+        ImageCandidate::Gif(bytes) => {
+            if bytes.len() <= MAX_IMAGE_BYTES && probe_image_dims(&bytes, image::ImageFormat::Gif) {
+                Some(CapturedImage {
+                    bytes,
+                    format: ImageFormat::Gif,
+                })
+            } else {
+                None
+            }
+        }
+        ImageCandidate::Jpeg(bytes) => {
+            transcode_to_png(&bytes, image::ImageFormat::Jpeg).map(|png| CapturedImage {
+                bytes: png,
+                format: ImageFormat::Png,
+            })
+        }
+        ImageCandidate::Webp(bytes) => {
+            transcode_to_png(&bytes, image::ImageFormat::WebP).map(|png| CapturedImage {
+                bytes: png,
+                format: ImageFormat::Png,
+            })
+        }
+        ImageCandidate::Tiff(bytes) => {
+            transcode_to_png(&bytes, image::ImageFormat::Tiff).map(|png| CapturedImage {
+                bytes: png,
+                format: ImageFormat::Png,
+            })
+        }
+        ImageCandidate::Dib(dib) => {
+            if let Some(embedded) = dib_embedded_image(&dib) {
+                return candidate_to_image(embedded);
+            }
+            let (w, h, rgba) = dib_to_rgba(&dib)?;
+            let png = encode_png(w, h, &rgba)?;
+            Some(CapturedImage {
+                bytes: png,
+                format: ImageFormat::Png,
+            })
+        }
+    }
+}
+
+/// Finishes a capture outside the clipboard lock: tries every image candidate in preference
+/// order before falling back to text if every image candidate is unreadable.
 pub(crate) fn capture_from_raw(
     raw: Raw,
     types: Vec<String>,
@@ -150,25 +322,21 @@ pub(crate) fn capture_from_raw(
             text: Some(text),
             ..base
         },
-        Raw::Png(bytes) => ClipboardCapture {
-            image: Some(CapturedImage {
-                bytes,
-                format: ImageFormat::Png,
-            }),
-            ..base
-        },
-        Raw::Dib(dib) => {
-            let (w, h, rgba) = dib_to_rgba(&dib)?;
-            let img = image::RgbaImage::from_raw(w, h, rgba)?;
-            let mut png = Vec::new();
-            img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-                .ok()?;
-            ClipboardCapture {
-                image: Some(CapturedImage {
-                    bytes: png,
-                    format: ImageFormat::Png,
-                }),
-                ..base
+        Raw::Image {
+            candidates,
+            text_fallback,
+        } => {
+            if let Some(image) = candidates.into_iter().find_map(candidate_to_image) {
+                ClipboardCapture {
+                    image: Some(image),
+                    ..base
+                }
+            } else {
+                let text = text_fallback?;
+                ClipboardCapture {
+                    text: Some(text),
+                    ..base
+                }
             }
         }
     })
@@ -239,6 +407,15 @@ pub(crate) fn trim_png(bytes: &[u8]) -> Option<&[u8]> {
     }
 }
 
+fn trim_webp(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return None;
+    }
+    let len = usize::try_from(le_u32(bytes, 4)?).ok()?;
+    let end = len.checked_add(8)?;
+    bytes.get(..end)
+}
+
 fn le_u16(b: &[u8], at: usize) -> Option<u16> {
     b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
@@ -259,7 +436,31 @@ fn le_i32(b: &[u8], at: usize) -> Option<i32> {
 
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
+const BI_JPEG: u32 = 4;
+const BI_PNG: u32 = 5;
 const BI_ALPHABITFIELDS: u32 = 6;
+
+fn dib_embedded_image(dib: &[u8]) -> Option<ImageCandidate> {
+    let header = usize::try_from(le_u32(dib, 0)?).ok()?;
+    if header < 40 || header > dib.len() {
+        return None;
+    }
+    let compression = le_u32(dib, 16)?;
+    let size_image = usize::try_from(le_u32(dib, 20)?).ok()?;
+    let payload = if size_image > 0 {
+        let end = header.checked_add(size_image)?.min(dib.len());
+        dib.get(header..end)?
+    } else {
+        dib.get(header..)?
+    };
+    match compression {
+        BI_PNG => trim_png(payload).map(|p| ImageCandidate::Png(p.to_vec())),
+        BI_JPEG => payload
+            .starts_with(b"\xff\xd8")
+            .then(|| ImageCandidate::Jpeg(payload.to_vec())),
+        _ => None,
+    }
+}
 
 /// One channel of a packed pixel, scaled to 8 bits.
 fn channel(value: u32, mask: u32) -> u8 {
@@ -350,13 +551,27 @@ pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let stride = (usize::try_from(w).ok()? * usize::from(bits)).div_ceil(32) * 4;
     let rows = usize::try_from(h).ok()?;
     let pixel_bytes = stride.checked_mul(rows)?;
-    // Some writers put masks after a V5 header too; the image size tells where pixels start.
-    if size_image == pixel_bytes
-        && dib.len() >= pixel_bytes
-        && dib.len() - pixel_bytes == offset + 12
+    // GDI's CF_DIBV5 synthesis often copies 12-byte BI_BITFIELDS masks after the V5 header
+    // even though the header already holds them; accept both exact and GlobalSize-padded blocks.
+    if header >= 56
         && compression == BI_BITFIELDS
+        && dib.len() >= offset.saturating_add(12).saturating_add(pixel_bytes)
+        && (dib.get(offset..offset + 12) == dib.get(40..52)
+            || ((size_image == 0 || size_image == pixel_bytes)
+                && dib.len() - pixel_bytes == offset + 12))
     {
         offset += 12;
+    }
+    // Embedded ICC profile in BITMAPV5HEADER placed before the pixel array.
+    if header >= 124
+        && let (Some(profile_data), Some(profile_size)) = (le_u32(dib, 112), le_u32(dib, 116))
+        && profile_data > 0
+        && profile_size > 0
+        && let Some(profile_end) = (profile_data as usize).checked_add(profile_size as usize)
+        && profile_data as usize >= offset
+        && dib.len() >= profile_end.saturating_add(pixel_bytes)
+    {
+        offset = profile_end;
     }
     let pixels = dib.get(offset..offset.checked_add(pixel_bytes)?)?;
 
@@ -555,12 +770,124 @@ mod tests {
 
     #[test]
     fn dib_capture_becomes_png() {
-        let cap = capture_from_raw(Raw::Dib(dibv5_2x2(255)), vec![], (None, None)).unwrap();
+        let cap = capture_from_raw(
+            Raw::Image {
+                candidates: vec![ImageCandidate::Dib(dibv5_2x2(255))],
+                text_fallback: None,
+            },
+            vec![],
+            (None, None),
+        )
+        .unwrap();
         let img = cap.image.unwrap();
         assert_eq!(img.format, ImageFormat::Png);
         let decoded = image::load_from_memory(&img.bytes).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn dibv5_duplicate_masks_with_padding_and_zero_size_image() {
+        let mut dib = vec![0u8; 124];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        dib[20..24].copy_from_slice(&0u32.to_le_bytes()); // biSizeImage == 0
+        dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        // GDI duplicate 12-byte bitmasks before pixel rows, plus GlobalSize heap padding after.
+        dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib.extend_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255]);
+        dib.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
+        dib.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let (w, h, rgba) = dib_to_rgba(&dib).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&rgba[..8], &[255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn bad_dibv5_falls_back_to_dib_and_text_when_all_images_fail() {
+        let cap = capture_from_raw(
+            Raw::Image {
+                candidates: vec![
+                    ImageCandidate::Dib(vec![1, 2, 3]),
+                    ImageCandidate::Dib(dibv5_2x2(255)),
+                ],
+                text_fallback: Some("fallback".to_owned()),
+            },
+            vec![],
+            (None, None),
+        )
+        .unwrap();
+        assert!(cap.image.is_some());
+        assert!(cap.text.is_none());
+
+        let cap = capture_from_raw(
+            Raw::Image {
+                candidates: vec![ImageCandidate::Dib(vec![1, 2, 3])],
+                text_fallback: Some("fallback".to_owned()),
+            },
+            vec![],
+            (None, None),
+        )
+        .unwrap();
+        assert!(cap.image.is_none());
+        assert_eq!(cap.text.as_deref(), Some("fallback"));
+    }
+
+    #[test]
+    fn registered_jpeg_webp_and_gif_capture() {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 140, 220, 255]));
+        let encode = |fmt: image::ImageFormat| {
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgba8(img.clone())
+                .write_to(&mut Cursor::new(&mut buf), fmt)
+                .unwrap();
+            buf
+        };
+        let jpg = encode(image::ImageFormat::Jpeg);
+        let webp = encode(image::ImageFormat::WebP);
+        let gif = encode(image::ImageFormat::Gif);
+
+        let jpg_cap = capture_from_raw(
+            Raw::Image {
+                candidates: vec![ImageCandidate::Jpeg(jpg)],
+                text_fallback: None,
+            },
+            vec![],
+            (None, None),
+        )
+        .unwrap();
+        assert_eq!(jpg_cap.image.unwrap().format, ImageFormat::Png);
+
+        let webp_cap = capture_from_raw(
+            Raw::Image {
+                candidates: vec![ImageCandidate::Webp(webp)],
+                text_fallback: None,
+            },
+            vec![],
+            (None, None),
+        )
+        .unwrap();
+        assert_eq!(webp_cap.image.unwrap().format, ImageFormat::Png);
+
+        let gif_cap = capture_from_raw(
+            Raw::Image {
+                candidates: vec![ImageCandidate::Gif(gif)],
+                text_fallback: None,
+            },
+            vec![],
+            (None, None),
+        )
+        .unwrap();
+        assert_eq!(gif_cap.image.unwrap().format, ImageFormat::Gif);
     }
 
     fn hdrop_wide(paths: &[&str]) -> Vec<u8> {
@@ -641,7 +968,7 @@ mod tests {
             &[text, fmt(100, "CanIncludeInClipboardHistory")],
             &mut read
         ));
-        assert!(is_concealed(
+        assert!(!is_concealed(
             &[text, fmt(100, "CanUploadToCloudClipboard")],
             &mut read
         ));
@@ -687,11 +1014,17 @@ mod tests {
         );
         assert_eq!(
             read_raw(&all[..2], &mut read, true),
-            Some(Raw::Png(png.clone()))
+            Some(Raw::Image {
+                candidates: vec![ImageCandidate::Png(png.clone())],
+                text_fallback: Some("hello".to_owned()),
+            })
         );
         assert_eq!(
             read_raw(&[text, fmt(CF_DIB, "CF_DIB")], &mut read, true),
-            Some(Raw::Dib(vec![1, 2, 3]))
+            Some(Raw::Image {
+                candidates: vec![ImageCandidate::Dib(vec![1, 2, 3])],
+                text_fallback: Some("hello".to_owned()),
+            })
         );
         assert_eq!(
             read_raw(&[text], &mut read, true),

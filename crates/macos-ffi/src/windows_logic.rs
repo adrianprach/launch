@@ -86,9 +86,22 @@ pub(crate) fn run_value_matches(value: &str, exe: &Path) -> bool {
         .is_some_and(|exe| !program.is_empty() && program.eq_ignore_ascii_case(exe))
 }
 
-/// The `Run` value for `exe`: the quoted path.
+/// The `Run` value for `exe`: the quoted path with `--background` so login stays quiet.
 pub(crate) fn run_value_for(exe: &Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" --background", exe.display())
+}
+
+/// Deterministic single-instance suffix derived from the data directory path so instances with
+/// different `LAUNCH_DATA_DIR` values (dev runs, tests) never collide.
+pub(crate) fn instance_key(data_dir: &Path) -> String {
+    let raw = data_dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in trimmed.as_bytes() {
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 // ----- port tables ---------------------------------------------------------------------------
@@ -313,8 +326,15 @@ mod tests {
     fn run_values() {
         let exe = PathBuf::from(r"C:\Users\me\AppData\Local\Launch\launch.exe");
         let value = run_value_for(&exe);
-        assert_eq!(value, r#""C:\Users\me\AppData\Local\Launch\launch.exe""#);
+        assert_eq!(
+            value,
+            r#""C:\Users\me\AppData\Local\Launch\launch.exe" --background"#
+        );
         assert!(run_value_matches(&value, &exe));
+        assert!(run_value_matches(
+            r#""C:\Users\me\AppData\Local\Launch\launch.exe""#,
+            &exe
+        ));
         assert!(run_value_matches(
             r#""c:\users\me\appdata\local\launch\LAUNCH.EXE" --hidden"#,
             &exe
@@ -325,6 +345,16 @@ mod tests {
         ));
         assert!(!run_value_matches(r#""C:\Old\launch.exe""#, &exe));
         assert!(!run_value_matches("", &exe));
+    }
+
+    #[test]
+    fn instance_keys_match_case_and_trailing_slashes() {
+        let a = instance_key(Path::new(r"C:\Users\Me\AppData\Roaming\Launch"));
+        let b = instance_key(Path::new(r"c:\users\me\appdata\roaming\launch\"));
+        let c = instance_key(Path::new(r"C:\Users\Me\AppData\Local\Temp\launch-dev"));
+        assert_eq!(a.len(), 16);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 
     fn table(rows: &[Vec<u8>]) -> Vec<u8> {

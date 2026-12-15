@@ -206,9 +206,22 @@ pub fn dictionary_dirs() -> Vec<PathBuf> {
     if let Some(d) = std::env::var_os("STARDICT_DATA_DIR").filter(|d| !d.is_empty()) {
         dirs.push(PathBuf::from(d).join("dic"));
     }
-    dirs.extend(launch_core::xdg::home().map(|h| h.join(".stardict/dic")));
-    dirs.extend(launch_core::xdg::data_home().map(|d| d.join("stardict/dic")));
-    dirs.push(PathBuf::from("/usr/share/stardict/dic"));
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|d| !d.is_empty()) {
+            dirs.push(PathBuf::from(home).join(".stardict").join("dic"));
+        }
+        dirs.push(launch_core::DataDir::resolve().join("stardict").join("dic"));
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("stardict").join("dic"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs.extend(launch_core::xdg::home().map(|h| h.join(".stardict/dic")));
+        dirs.extend(launch_core::xdg::data_home().map(|d| d.join("stardict/dic")));
+        dirs.push(PathBuf::from("/usr/share/stardict/dic"));
+    }
     dirs
 }
 

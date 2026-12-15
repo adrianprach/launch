@@ -67,6 +67,7 @@ mod linux_audio;
 mod linux_logind;
 #[cfg(target_os = "linux")]
 pub mod linux_session;
+pub mod single_instance;
 #[cfg(target_os = "linux")]
 pub use linux_logind::{
     PowerAction, PowerPermission, SleepInhibitor, inhibit_sleep, power, power_permission,
@@ -108,9 +109,23 @@ mod windows_media;
 #[cfg(target_os = "windows")]
 mod windows_shell;
 #[cfg(target_os = "windows")]
+mod windows_single_instance;
+#[cfg(target_os = "windows")]
 mod windows_sockets;
 #[cfg(target_os = "windows")]
 mod windows_usage;
+
+/// Whether the Windows taskbar uses a light theme (`SystemUsesLightTheme == 1`). False elsewhere.
+pub fn windows_taskbar_is_light() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_session::taskbar_is_light()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
@@ -1011,6 +1026,21 @@ mod tests {
         assert!(!activate_app(
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
         ));
+    }
+
+    #[test]
+    fn instance_command_values_round_trip() {
+        for (raw, expected) in [
+            (1, Some(single_instance::InstanceCommand::Show)),
+            (2, Some(single_instance::InstanceCommand::Toggle)),
+            (3, Some(single_instance::InstanceCommand::Clipboard)),
+            (4, Some(single_instance::InstanceCommand::Snippets)),
+            (5, Some(single_instance::InstanceCommand::Panel)),
+            (0, None),
+            (6, None),
+        ] {
+            assert_eq!(single_instance::InstanceCommand::from_usize(raw), expected);
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -619,19 +619,49 @@ impl Launcher {
         let Some(q) = self.quicklink(id) else {
             return;
         };
-        let Some((bundle_id, _name)) =
-            crate::platform_dialogs::pick_application("Open Quicklink With")
-        else {
-            return;
-        };
-        let args = self
-            .ql
-            .prompt
-            .as_ref()
-            .filter(|p| p.id == q.id)
-            .map(ArgPrompt::values)
-            .unwrap_or_default();
-        self.open_quicklink_now(&q, &args, Some(bundle_id), tx);
+        #[cfg(target_os = "windows")]
+        {
+            if cfg!(test) || rune::is_headless() {
+                return;
+            }
+            self.picking_file = true;
+            let options = rune::FileDialogOptions {
+                title: "Open Quicklink With".to_owned(),
+                ..rune::FileDialogOptions::default()
+            }
+            .filter("Applications", &["exe"]);
+            tx.open_file(options, move |s: &mut Launcher, result, tx| {
+                s.picking_file = false;
+                if let Ok(Some(path)) = result {
+                    let args =
+                        s.ql.prompt
+                            .as_ref()
+                            .filter(|p| p.id == q.id)
+                            .map(ArgPrompt::values)
+                            .unwrap_or_default();
+                    s.open_quicklink_now(&q, &args, Some(path.display().to_string()), tx);
+                    return;
+                }
+                s.open_me(tx);
+                s.refocus_active_input(Some(tx));
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let Some((bundle_id, _name)) =
+                crate::platform_dialogs::pick_application("Open Quicklink With")
+            else {
+                return;
+            };
+            let args = self
+                .ql
+                .prompt
+                .as_ref()
+                .filter(|p| p.id == q.id)
+                .map(ArgPrompt::values)
+                .unwrap_or_default();
+            self.open_quicklink_now(&q, &args, Some(bundle_id), tx);
+        }
     }
 
     pub(crate) fn copy_quicklink_url(&mut self, id: &str, tx: &mut Tx) {
@@ -816,14 +846,46 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn pick_editor_app(&mut self) {
-        let Some((bundle_id, name)) =
-            crate::platform_dialogs::pick_application("Open Quicklink With")
-        else {
-            return;
-        };
-        if let Some(ed) = self.ql.editor.as_mut() {
-            ed.open_with = Some((bundle_id, name));
+    pub(crate) fn pick_editor_app(&mut self, tx: &mut Tx) {
+        #[cfg(not(target_os = "windows"))]
+        let _ = tx;
+        #[cfg(target_os = "windows")]
+        {
+            if cfg!(test) || rune::is_headless() {
+                return;
+            }
+            self.picking_file = true;
+            let options = rune::FileDialogOptions {
+                title: "Open Quicklink With".to_owned(),
+                ..rune::FileDialogOptions::default()
+            }
+            .filter("Applications", &["exe"]);
+            tx.open_file(options, |s: &mut Launcher, result, tx| {
+                s.picking_file = false;
+                if let Ok(Some(path)) = result
+                    && let Some(ed) = s.ql.editor.as_deref_mut()
+                {
+                    let name = path
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| path.display().to_string());
+                    ed.open_with = Some((path.display().to_string(), name));
+                }
+                s.open_me(tx);
+                s.refocus_active_input(Some(tx));
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let Some((bundle_id, name)) =
+                crate::platform_dialogs::pick_application("Open Quicklink With")
+            else {
+                return;
+            };
+            if let Some(ed) = self.ql.editor.as_mut() {
+                ed.open_with = Some((bundle_id, name));
+            }
         }
     }
 }
@@ -1895,7 +1957,7 @@ fn render_editor(s: &Launcher, ed: &QuicklinkEditor, scale: f32, p: &Palette) ->
             .fill(p.surface)
             .border(1.0, p.border)
             .hover(p.hover)
-            .on_press(|s: &mut Launcher| s.pick_editor_app())
+            .on_press_tx(|s: &mut Launcher, tx| s.pick_editor_app(tx))
             .child(
                 text(app_label)
                     .font(sans)

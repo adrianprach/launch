@@ -352,10 +352,15 @@ impl Launcher {
     }
 
     fn open_calendar_privacy_settings(&mut self, tx: &mut Tx) {
-        let url =
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars".to_owned();
-        let _ = url_open::open(&OpenTarget::Url(url), None);
-        self.schedule.flash = Some("Opened Calendar privacy settings".to_owned());
+        if cfg!(target_os = "macos") {
+            let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+                .to_owned();
+            let _ = url_open::open(&OpenTarget::Url(url), None);
+            self.schedule.flash = Some("Opened Calendar privacy settings".to_owned());
+        } else {
+            self.schedule.flash =
+                Some("Calendar access isn't supported on this platform yet.".to_owned());
+        }
         tx.instant();
     }
 
@@ -537,7 +542,11 @@ pub(crate) fn render_schedule_view(s: &Launcher, p: &Palette) -> El {
             p,
         ),
         AccessUi::Denied => empty_state(
-            "Calendar access is off. Press ↵ to open Privacy settings.",
+            if cfg!(target_os = "macos") {
+                "Calendar access is off. Press ↵ to open Privacy settings."
+            } else {
+                "Calendar access isn't available on this platform yet."
+            },
             scale,
             p,
         ),

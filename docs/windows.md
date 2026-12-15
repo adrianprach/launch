@@ -48,6 +48,14 @@ $env:LAUNCH_DATA_DIR = Join-Path $env:TEMP "launch-dev"
 cargo run --release -p launch-app
 ```
 
+To keep an installed copy up to date with this checkout, run the update script. It builds,
+quits the running Launch, copies `launch.exe` to `%LOCALAPPDATA%\Programs\Launch` (the MSI's
+folder), adds a Start Menu shortcut the first time and starts the new build:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\update-app.ps1   # -NoLaunch, -SkipBuild, -Background, -Dest <dir>
+```
+
 ## Where data lives
 
 - Normally `%APPDATA%\Launch` (`C:\Users\<you>\AppData\Roaming\Launch`): settings, recents,
@@ -131,8 +139,8 @@ work through the list. Note anything that fails along with the Windows version, 
 it's x64 or Arm64.
 
 **Launcher**
-- [ ] **Ctrl+Space** shows the launcher, and it takes keyboard focus straight away (typing
-      goes into the search field). Ctrl+Space again, Esc, or clicking another window hides
+- [ ] **Alt+Space** shows the launcher, and it takes keyboard focus straight away (typing
+      goes into the search field). Alt+Space again, Esc, or clicking another window hides
       it. There's no taskbar button and no Alt+Tab entry.
 - [ ] **Search**: typing filters apps, commands, snippets and quicklinks as you type. Arrow
       keys move the selection and Enter runs the selected item.
@@ -179,8 +187,13 @@ it's x64 or Arm64.
 - [ ] The same with **YouTube Music** in Edge or Chrome.
 
 **App lifecycle**
-- [ ] The **tray icon** shows Launch's icon, and its menu opens Launch, opens Settings and
-      quits.
+- [ ] The **tray icon** shows Launch's icon (adapting to light/dark taskbar themes), and its
+      menu opens Launch, opens Settings and quits.
+- [ ] **Single instance**: launching `launch.exe` manually opens Launch cleanly; running it
+      a second time activates the already-running instance rather than starting a duplicate
+      tray icon.
+- [ ] **Native pickers**: choosing folders or files in Settings / Quicklinks opens a Windows
+      picker without closing the app underneath it.
 - [ ] **Launch at login**: turn it on in Settings, sign out and back in, and Launch is
       running. Turn it off and it no longer starts. It's listed in Task Manager → Startup
       apps.
