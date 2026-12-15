@@ -683,6 +683,7 @@ Exec=/usr/lib/firefox/firefox --new-window %u
     }
 
     #[test]
+    #[cfg(unix)] // XDG paths and desktop-file IDs are Unix-shaped.
     fn application_dirs_order_and_defaults() {
         assert_eq!(
             launch_core::xdg_application_dirs_from(Some("/home/u/.local/share".into()), None),
@@ -703,6 +704,7 @@ Exec=/usr/lib/firefox/firefox --new-window %u
     }
 
     #[test]
+    #[cfg(unix)] // XDG paths and desktop-file IDs are Unix-shaped.
     fn discover_prefers_first_dir_and_skips_hidden() {
         let tmp = launch_core::test_support::TempDir::new("desktop");
         let root = tmp.path().to_path_buf();
