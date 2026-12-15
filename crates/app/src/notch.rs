@@ -146,6 +146,32 @@ impl CafSnapshot {
     }
 }
 
+/// A Sleep Schedule routine about to run: the notch counts down and offers Snooze and Skip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BedtimeSnap {
+    pub name: String,
+    /// What it will do ("Quit browsers · pause music · sleep").
+    pub summary: String,
+    /// When it runs (unix seconds).
+    pub run_at: i64,
+    /// When the warning started (unix seconds), for the progress ring.
+    pub warn_from: i64,
+}
+
+impl BedtimeSnap {
+    pub fn remaining_secs(&self, now: i64) -> i64 {
+        (self.run_at - now).max(0)
+    }
+
+    pub fn fraction_left(&self, now: i64) -> f32 {
+        if self.run_at > self.warn_from {
+            ((self.run_at - now) as f32 / (self.run_at - self.warn_from) as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     Copied,
@@ -286,6 +312,10 @@ pub enum NotchCommand {
     OpenScheduleEvent(u8),
     /// Prompt for Calendar access when the Schedule widget still needs it.
     RequestCalendarAccess,
+    /// Push the Sleep Schedule routine that's counting down back by 15 minutes.
+    SnoozeBedtime,
+    /// Skip the Sleep Schedule routine that's counting down, this time only.
+    SkipBedtime,
 }
 
 /// This display's brightness as far as the panel knows (it comes from BetterDisplay).
@@ -417,6 +447,11 @@ pub enum Face {
         remaining: Option<i64>,
         fraction: f32,
         ending: bool,
+    },
+    /// A Sleep Schedule routine is about to run.
+    Bedtime {
+        remaining: i64,
+        fraction: f32,
     },
     Toast(Toast),
 }
@@ -754,6 +789,8 @@ pub struct NotchState {
     /// Hidden while the menu bar is hidden (fullscreen Space).
     pub menu_bar_hidden: bool,
     pub caf: CafSnapshot,
+    /// The Sleep Schedule routine counting down, if any.
+    pub bedtime: Option<BedtimeSnap>,
     pub now_secs: i64,
     /// Pins `now_secs` (headless scenes).
     pub fixed_now: Option<i64>,
@@ -821,6 +858,7 @@ impl NotchState {
             enabled_here: true,
             menu_bar_hidden: false,
             caf: CafSnapshot::default(),
+            bedtime: None,
             now_secs: 0,
             fixed_now: None,
             toast: None,
@@ -936,13 +974,29 @@ impl NotchState {
         if self.keyboard_layout.is_some() {
             heights.push(MEDIA_H);
         }
+        if self.shows_bedtime_card() {
+            heights.insert(0, CARD_H);
+        }
         PILL_PANEL_TOP + stacked(&heights, SIDE_GAP) + PANEL_BOTTOM
+    }
+
+    /// Whether the expanded panel starts with the Sleep Schedule card.
+    fn shows_bedtime_card(&self) -> bool {
+        self.bedtime
+            .as_ref()
+            .is_some_and(|b| b.run_at > self.now_secs)
     }
 
     /// What the collapsed shape shows now.
     pub fn face(&self) -> Face {
         if let Some((toast, _)) = &self.toast {
             return Face::Toast(toast.clone());
+        }
+        if let Some(b) = self.bedtime.as_ref().filter(|b| b.run_at > self.now_secs) {
+            return Face::Bedtime {
+                remaining: b.remaining_secs(self.now_secs),
+                fraction: b.fraction_left(self.now_secs),
+            };
         }
         if self.settings.show_caffeinate && self.caf.is_active_at(self.now_secs) {
             let remaining = self.caf.remaining_secs(self.now_secs);
@@ -986,6 +1040,9 @@ impl NotchState {
             .collect();
         if self.keyboard_layout.is_some() {
             heights.push(MEDIA_H);
+        }
+        if self.shows_bedtime_card() {
+            heights.insert(0, CARD_H);
         }
         top + stacked(&heights, SECTION_GAP) + PANEL_BOTTOM
     }
@@ -1265,7 +1322,7 @@ impl NotchState {
             } else {
                 let w = match face {
                     Face::Idle => width,
-                    Face::Caffeinate { .. } => width + 2.0 * WING,
+                    Face::Caffeinate { .. } | Face::Bedtime { .. } => width + 2.0 * WING,
                     Face::Toast(_) => width + 2.0 * TOAST_WING,
                 };
                 ShapeBox {
@@ -1289,7 +1346,7 @@ impl NotchState {
                 } else {
                     match face {
                         Face::Idle => None,
-                        Face::Caffeinate { .. } => Some(ShapeBox {
+                        Face::Caffeinate { .. } | Face::Bedtime { .. } => Some(ShapeBox {
                             w: PILL.0,
                             h: PILL.1,
                             r: PILL.1 / 2.0,
@@ -1317,7 +1374,7 @@ impl NotchState {
                             h: EDGE_TAB_LEN_V,
                             r: EDGE_TAB_RADIUS,
                         },
-                        Face::Caffeinate { .. } => ShapeBox {
+                        Face::Caffeinate { .. } | Face::Bedtime { .. } => ShapeBox {
                             w: SIDE_CAF_SIZE.0,
                             h: SIDE_CAF_SIZE.1,
                             r: RADIUS,
@@ -1335,7 +1392,7 @@ impl NotchState {
                             h: EDGE_TAB_THICK,
                             r: EDGE_TAB_RADIUS,
                         },
-                        Face::Caffeinate { .. } => ShapeBox {
+                        Face::Caffeinate { .. } | Face::Bedtime { .. } => ShapeBox {
                             w: BOTTOM_CAF_SIZE.0,
                             h: BOTTOM_CAF_SIZE.1,
                             r: RADIUS,
@@ -1537,10 +1594,14 @@ impl NotchState {
         if self.fixed_now.is_some() {
             return;
         }
-        if let Face::Caffeinate {
-            remaining: Some(r), ..
-        } = self.face()
-        {
+        let remaining = match self.face() {
+            Face::Caffeinate {
+                remaining: Some(r), ..
+            }
+            | Face::Bedtime { remaining: r, .. } => Some(r),
+            _ => None,
+        };
+        if let Some(r) = remaining {
             let r = r.max(0);
             let next = if r > 60 {
                 // The label shows ceil(r/60) minutes; it changes when r crosses a multiple of 60.
@@ -1660,6 +1721,10 @@ impl NotchState {
         self.refresh_now();
         if before / 60 != self.now_secs / 60
             || self.caf.deadline.is_some_and(|d| d <= self.now_secs)
+            || self
+                .bedtime
+                .as_ref()
+                .is_some_and(|b| b.run_at <= self.now_secs)
         {
             resync = true;
         }
@@ -1673,6 +1738,14 @@ impl NotchState {
 
     pub fn set_caffeinate(&mut self, caf: CafSnapshot, tx: &mut Tx) {
         self.caf = caf;
+        self.sync(tx);
+    }
+
+    pub fn set_bedtime(&mut self, bedtime: Option<BedtimeSnap>, tx: &mut Tx) {
+        if self.bedtime == bedtime {
+            return;
+        }
+        self.bedtime = bedtime;
         self.sync(tx);
     }
 
@@ -2059,6 +2132,30 @@ fn collapsed_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
                 }
             };
             (cup, right)
+        }
+        Face::Bedtime {
+            remaining,
+            fraction,
+        } => {
+            let moon = render_glyph(Glyph::Moon, if vertical { 15.0 } else { 16.0 }, nc.text);
+            let color = if remaining <= 60 { nc.danger } else { nc.text };
+            let ring = progress_ring(fraction, if vertical { 14.0 } else { 13.0 }, nc.danger);
+            if vertical {
+                let stack = col().gap(6.0).center().child(moon).child(ring).child(label(
+                    remaining_label(remaining),
+                    11.0,
+                    600.0,
+                    color,
+                ));
+                return el().w(b.w).h(b.h).center().child(stack);
+            }
+            let right = row().gap(5.0).center_y().child(ring).child(label(
+                remaining_label(remaining),
+                12.5,
+                600.0,
+                color,
+            ));
+            (moon, right)
         }
         Face::Toast(t) => {
             let glyph = match t.kind {
@@ -2633,6 +2730,9 @@ fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
             .px(PANEL_SIDE)
             .pb(PANEL_BOTTOM)
             .gap(SIDE_GAP);
+        if s.shows_bedtime_card() {
+            drawer = drawer.child(bedtime_card(s, nc));
+        }
         let mut caffeinate = Some(
             col()
                 .gap(SIDE_GAP)
@@ -2723,6 +2823,9 @@ fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
         .px(PANEL_SIDE)
         .pb(PANEL_BOTTOM)
         .gap(SECTION_GAP);
+    if s.shows_bedtime_card() {
+        panel = panel.child(bedtime_card(s, nc));
+    }
     let mut caffeinate = Some(col().gap(SECTION_GAP).child(card).child(chips));
     let mut tiles_row = (!tiles.is_empty()).then_some(tiles_row);
     let mut last_row = Some(last_row);
@@ -2747,6 +2850,88 @@ fn expanded_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
         panel = panel.child(empty_note(nc));
     }
     panel
+}
+
+/// "Sleeping at 23:30 · 4 min" with Snooze and Skip (pointer only; the routine also shows in
+/// the launcher's Sleep Schedule screen for the keyboard).
+fn bedtime_card(s: &NotchState, nc: &NotchColors) -> El {
+    let Some(b) = s.bedtime.as_ref() else {
+        return el();
+    };
+    let remaining = b.remaining_secs(s.now_secs);
+    let title = format!(
+        "{} at {} · {}",
+        b.name,
+        clock_label(b.run_at, s.time_24h),
+        remaining_label(remaining).replace('m', " min")
+    );
+    let button = |key: &'static str, text_label: &'static str, cmd: NotchCommand, danger: bool| {
+        el().key(key)
+            .role("button")
+            .label(text_label)
+            .h(28.0)
+            .px(12.0)
+            .radius(8.0)
+            .center()
+            .fill(nc.chip_bg)
+            .hover(nc.card_hover)
+            .child(label(
+                text_label,
+                12.0,
+                600.0,
+                if danger { nc.danger } else { nc.text },
+            ))
+            .on_press_tx(move |s: &mut NotchState, tx| s.run(cmd, tx))
+    };
+    row()
+        .key("notch-bedtime")
+        .h(CARD_H)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(14.0)
+        .fill(nc.card)
+        .child(render_tile_glyph(
+            Glyph::Moon,
+            34.0,
+            9.0,
+            nc.chip_active_bg,
+            nc.chip_active_fg,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(TextStyle::new(13.5, 600.0).features("'tnum' 1"))
+                        .color(nc.text)
+                        .truncate()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(b.summary.clone())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(nc.text_muted)
+                        .truncate()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        )
+        .child(button(
+            "notch-bedtime-snooze",
+            "+15 min",
+            NotchCommand::SnoozeBedtime,
+            false,
+        ))
+        .child(button(
+            "notch-bedtime-skip",
+            "Skip",
+            NotchCommand::SkipBedtime,
+            true,
+        ))
 }
 
 fn schedule_color(rgba: [f32; 4]) -> Color {

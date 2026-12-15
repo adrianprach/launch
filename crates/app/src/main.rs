@@ -34,6 +34,8 @@ mod settings;
 mod shortcut_ui;
 #[cfg(target_os = "linux")]
 mod single_instance;
+mod sleep_schedule;
+mod sleep_view;
 mod snippets_view;
 mod system_cmd;
 mod theme;
@@ -242,6 +244,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         subtitle: "Upcoming events from Calendar",
         glyph: icons::Glyph::Calendar,
         tile_idx: schedule_view::SCHEDULE_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:sleep-schedule",
+        title: "Sleep Schedule",
+        subtitle: "Quit browsers, pause music & sleep at bedtime",
+        glyph: icons::Glyph::Moon,
+        tile_idx: sleep_view::SLEEP_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:emoji",
@@ -506,6 +515,7 @@ pub(crate) enum LauncherMode {
     Ports,
     Dictionary,
     Schedule,
+    Sleep,
     Emoji,
     QuickAi,
     #[cfg(target_os = "linux")]
@@ -668,6 +678,7 @@ pub struct Launcher {
     pub(crate) ports: PortsUi,
     pub(crate) dict: DictionaryUi,
     pub(crate) schedule: ScheduleUi,
+    pub(crate) bedtime: sleep_view::BedtimeUi,
     pub(crate) emoji: EmojiUi,
     pub(crate) ai: AiUi,
     pub(crate) ai_revision: Arc<AtomicU64>,
@@ -966,6 +977,21 @@ fn builtin_command_items_with(
                 ],
                 Action::MySchedule,
                 "S",
+            ),
+            "builtin:sleep-schedule" => (
+                vec![
+                    "sleep schedule".to_owned(),
+                    "bedtime".to_owned(),
+                    "sleep".to_owned(),
+                    "routine".to_owned(),
+                    "schedule".to_owned(),
+                    "wind down".to_owned(),
+                    "quit browsers".to_owned(),
+                    "close browsers".to_owned(),
+                    "night".to_owned(),
+                ],
+                Action::SleepSchedule,
+                "Z",
             ),
             "builtin:emoji" => (
                 vec![
@@ -1668,6 +1694,7 @@ impl Launcher {
             ports: PortsUi::default(),
             dict: DictionaryUi::default(),
             schedule: ScheduleUi::default(),
+            bedtime: sleep_view::BedtimeUi::default(),
             emoji: EmojiUi::default(),
             ai: AiUi::new(ai_store),
             ai_revision,
@@ -2012,6 +2039,12 @@ impl Launcher {
                 self.schedule.query.focused = true;
                 if let Some(tx) = tx {
                     tx.focus_when_shown("schedule-query", false);
+                }
+            }
+            LauncherMode::Sleep => {
+                self.bedtime.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("sleep-query", false);
                 }
             }
             LauncherMode::Emoji => {
@@ -2359,6 +2392,10 @@ impl Launcher {
                 self.schedule.query.focused = true;
                 Some("schedule-query")
             }
+            LauncherMode::Sleep => {
+                self.bedtime.query.focused = true;
+                Some("sleep-query")
+            }
             LauncherMode::Emoji => {
                 self.emoji.query.focused = true;
                 Some("emoji-query")
@@ -2426,7 +2463,12 @@ impl Launcher {
             || self.prefs.place_nicknames != prefs.place_nicknames
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
+        let sleep_changed = self.prefs.sleep_routines != prefs.sleep_routines
+            || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
+        if sleep_changed {
+            self.on_sleep_routines_changed();
+        }
         #[cfg(target_os = "linux")]
         {
             if hypr_look_changed {
@@ -2793,6 +2835,7 @@ impl Launcher {
         self.procs.query.focused = false;
         self.ports.query.focused = false;
         self.dict.query.focused = false;
+        self.bedtime.query.focused = false;
         self.emoji.query.focused = false;
         self.ai.clear_focus();
         #[cfg(target_os = "linux")]
@@ -4426,6 +4469,8 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                 notch::NotchCommand::PasteLastCopied => {
                     paste_newest_clipboard(s, tx);
                 }
+                notch::NotchCommand::SnoozeBedtime => s.snooze_counting_down_routine(),
+                notch::NotchCommand::SkipBedtime => s.skip_counting_down_routine(),
             }
         });
     })
@@ -4540,6 +4585,7 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
             | LauncherMode::Ports
             | LauncherMode::Dictionary
             | LauncherMode::Schedule
+            | LauncherMode::Sleep
             | LauncherMode::Emoji
             | LauncherMode::QuickAi
     ) || {
@@ -4739,6 +4785,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::MySchedule) => {
             s.record_recent(&item.id.0);
             s.enter_schedule_mode(Some(tx));
+        }
+        Some(Action::SleepSchedule) => {
+            s.record_recent(&item.id.0);
+            s.enter_sleep_mode(Some(tx));
         }
         Some(Action::SearchEmoji) => {
             s.record_recent(&item.id.0);
@@ -5435,6 +5485,12 @@ enum PanelActionId {
     ScheduleCopy,
     ScheduleReload,
     SchedulePrivacy,
+    SleepToggle,
+    SleepSkip,
+    SleepSnooze,
+    SleepRunNow,
+    SleepNew,
+    SleepEdit,
     EmojiPaste,
     EmojiCopy,
     EmojiCopyName,
@@ -5515,6 +5571,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::OpenPorts) => "Show Ports",
         Some(Action::Define) => "Define Word",
         Some(Action::MySchedule) => "My Schedule",
+        Some(Action::SleepSchedule) => "Open Schedule",
         Some(Action::SearchEmoji) => "Search Emoji",
         Some(Action::QuickAi) => "Open Quick AI",
         Some(Action::SearchAiChats) => "Browse Chats",
@@ -6051,6 +6108,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::Ports => ports_view::ports_panel_actions(s),
         LauncherMode::Dictionary => dictionary_view::dictionary_panel_actions(s),
         LauncherMode::Schedule => schedule_view::schedule_panel_actions(s),
+        LauncherMode::Sleep => sleep_view::sleep_panel_actions(s),
         LauncherMode::Emoji => emoji_view::emoji_panel_actions(s),
         LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
         #[cfg(target_os = "linux")]
@@ -6210,6 +6268,14 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::ScheduleReload
         | PanelActionId::SchedulePrivacy) => {
             schedule_view::execute_schedule_action(s, other, tx);
+        }
+        other @ (PanelActionId::SleepToggle
+        | PanelActionId::SleepSkip
+        | PanelActionId::SleepSnooze
+        | PanelActionId::SleepRunNow
+        | PanelActionId::SleepNew
+        | PanelActionId::SleepEdit) => {
+            sleep_view::execute_sleep_action(s, other, tx);
         }
         other @ (PanelActionId::EmojiPaste
         | PanelActionId::EmojiCopy
@@ -6603,6 +6669,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Ports => ports_view::render_ports_view(s, &p),
         LauncherMode::Dictionary => dictionary_view::render_dictionary_view(s, &p),
         LauncherMode::Schedule => schedule_view::render_schedule_view(s, &p),
+        LauncherMode::Sleep => sleep_view::render_sleep_view(s, &p),
         LauncherMode::Emoji => emoji_view::render_emoji_view(s, &p),
         LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
         #[cfg(target_os = "linux")]
@@ -6921,6 +6988,16 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.primary_schedule_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Sleep => {
+                if sleep_view::handle_sleep_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_sleep_action(tx);
                     return true;
                 }
                 false
@@ -8211,6 +8288,7 @@ fn main() {
                     dictionary_view::load_dictionary_typo_scene,
                 ),
                 ("schedule", schedule_view::load_schedule_scene),
+                ("sleep", sleep_view::load_sleep_scene),
                 ("emoji", emoji_view::load_emoji_scene),
                 ("emoji-search", emoji_view::load_emoji_search_scene),
                 ("root-ai-hint", |s| {
@@ -8599,6 +8677,9 @@ fn main() {
             notch_link.set_last_copied(newest_clip_preview(&clipboard_store_for_notch));
             notch_link.set_tile_hotkeys(notch_tile_hotkeys(&initial_prefs, &notes_link));
             notch_link.set_theme_prefs(&initial_prefs);
+            // Sleep Schedule: one timer thread wakes the launcher to warn and run routines.
+            let bedtime_handle = launcher_handle.clone();
+            launcher_handle.update(move |s, _| s.install_bedtime_timer(bedtime_handle));
         }
 
         let windows: Vec<AnyWindowSpec> = vec![

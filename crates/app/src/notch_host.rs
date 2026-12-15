@@ -22,8 +22,8 @@ use rune::{
 };
 
 use crate::notch::{
-    Anchor, CafSnapshot, CommandSink, NotchCommand, NotchState, ScheduleAccess, ScheduleSnap,
-    SlotPlacement, Toast, ToastKind, notch_view,
+    Anchor, BedtimeSnap, CafSnapshot, CommandSink, NotchCommand, NotchState, ScheduleAccess,
+    ScheduleSnap, SlotPlacement, Toast, ToastKind, notch_view,
 };
 use crate::schedule_view;
 use crate::url_open;
@@ -553,6 +553,11 @@ impl NotchLink {
 
     pub fn set_caffeinate(&self, caf: CafSnapshot) {
         self.broadcast(move |s, tx| s.set_caffeinate(caf, tx));
+    }
+
+    /// Shows (or clears) the Sleep Schedule countdown on every slot.
+    pub fn set_bedtime(&self, bedtime: Option<BedtimeSnap>) {
+        self.broadcast(move |s, tx| s.set_bedtime(bedtime.clone(), tx));
     }
 
     /// Shows a toast if the user enabled that kind (Settings → Notch → What it shows).

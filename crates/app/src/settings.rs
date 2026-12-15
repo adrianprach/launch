@@ -101,6 +101,7 @@ pub enum SettingsSection {
     Ai,
     Notch,
     Caffeinate,
+    SleepSchedule,
     Commands,
     Permissions,
     Advanced,
@@ -108,7 +109,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 14] = [
         SettingsSection::General,
         SettingsSection::Themes,
         SettingsSection::Clipboard,
@@ -118,6 +119,7 @@ impl SettingsSection {
         SettingsSection::Ai,
         SettingsSection::Notch,
         SettingsSection::Caffeinate,
+        SettingsSection::SleepSchedule,
         SettingsSection::Commands,
         SettingsSection::Permissions,
         SettingsSection::Advanced,
@@ -135,6 +137,7 @@ impl SettingsSection {
             SettingsSection::Ai => "settings-nav-ai",
             SettingsSection::Notch => "settings-nav-notch",
             SettingsSection::Caffeinate => "settings-nav-caffeinate",
+            SettingsSection::SleepSchedule => "settings-nav-sleep",
             SettingsSection::Commands => "settings-nav-commands",
             SettingsSection::Permissions => "settings-nav-permissions",
             SettingsSection::Advanced => "settings-nav-advanced",
@@ -153,6 +156,7 @@ impl SettingsSection {
             SettingsSection::Ai => "Quick AI",
             SettingsSection::Notch => "Notch",
             SettingsSection::Caffeinate => "Caffeinate",
+            SettingsSection::SleepSchedule => "Sleep Schedule",
             SettingsSection::Commands => "Commands",
             SettingsSection::Permissions => "Permissions",
             SettingsSection::Advanced => "Advanced",
@@ -183,6 +187,9 @@ impl SettingsSection {
                     "Keep your computer awake without a background helper. State resets when Launch quits."
                 }
             }
+            SettingsSection::SleepSchedule => {
+                "Bedtime routines: quit browsers and apps, pause music, then sleep."
+            }
             SettingsSection::Commands => {
                 "Built-in commands, aliases, hotkeys and app search scope."
             }
@@ -211,6 +218,7 @@ impl SettingsSection {
             SettingsSection::Ai => crate::ai_view::AI_TILE,
             SettingsSection::Notch => 3,
             SettingsSection::Caffeinate => crate::caffeinate_view::CAFFEINATE_TILE,
+            SettingsSection::SleepSchedule => crate::sleep_view::SLEEP_TILE,
             SettingsSection::Commands => 3,
             SettingsSection::Permissions => 4,
             SettingsSection::Advanced => 5,
@@ -229,6 +237,7 @@ impl SettingsSection {
             SettingsSection::Ai => Glyph::Sparkle,
             SettingsSection::Notch => Glyph::Notch,
             SettingsSection::Caffeinate => Glyph::Cup,
+            SettingsSection::SleepSchedule => Glyph::Moon,
             SettingsSection::Commands => Glyph::Terminal,
             SettingsSection::Permissions => Glyph::Shield,
             SettingsSection::Advanced => Glyph::Sliders,
@@ -336,6 +345,7 @@ impl SettingsSection {
                 "duration",
                 "power",
             ],
+            SettingsSection::SleepSchedule => sleep_section::KEYWORDS,
             SettingsSection::Commands => &[
                 "commands",
                 "command",
@@ -438,6 +448,7 @@ impl SettingsSection {
                 "Stop when battery below 20%",
                 "Status",
             ],
+            SettingsSection::SleepSchedule => sleep_section::ROW_LABELS,
             SettingsSection::Commands => &["Built-in commands", "Application search scope"],
             SettingsSection::Permissions => permissions_section::ROW_LABELS,
             SettingsSection::Advanced => &[
@@ -739,6 +750,8 @@ pub struct SettingsUiState {
     pub library_status: Option<(String, bool)>,
     /// Place nickname editors (nickname, place), created from prefs on first edit.
     pub place_nickname_edits: Option<Vec<(TextEdit, TextEdit)>>,
+    /// Sleep Schedule routine editors, created from prefs on first edit.
+    pub sleep_edits: Option<Vec<sleep_section::RoutineEdits>>,
     /// Windows: whether the `HKCU\...\Run` value starts this copy of Launch.
     #[cfg(target_os = "windows")]
     pub launch_at_login: bool,
@@ -772,6 +785,7 @@ impl Default for SettingsUiState {
             library_pending: None,
             library_status: None,
             place_nickname_edits: None,
+            sleep_edits: None,
             #[cfg(target_os = "windows")]
             launch_at_login: !(cfg!(test) || rune::is_headless())
                 && launch_macos_ffi::launch_at_login(),
@@ -789,6 +803,8 @@ mod notch_section;
 mod permissions_section;
 #[path = "settings/places_section.rs"]
 mod places_section;
+#[path = "settings/sleep_section.rs"]
+mod sleep_section;
 
 pub use ai_section::AiSettingsUi;
 
@@ -4754,6 +4770,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Ai => ai_section::render_ai_section(s, &p),
         SettingsSection::Notch => notch_section::render_notch_section(s, &p),
         SettingsSection::Caffeinate => render_caffeinate_section(s, &p),
+        SettingsSection::SleepSchedule => sleep_section::render_sleep_section(s, &p),
         SettingsSection::Commands => render_commands_section(s, &p),
         SettingsSection::Permissions => permissions_section::render_permissions_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
@@ -5932,6 +5949,7 @@ mod tests {
                 Glyph::Sparkle,
                 Glyph::Notch,
                 Glyph::Cup,
+                Glyph::Moon,
                 Glyph::Terminal,
                 Glyph::Shield,
                 Glyph::Sliders,
@@ -6425,7 +6443,7 @@ mod tests {
     fn sidebar_search_filters_sections_and_selects_a_result() {
         let mut h = Harness::new("search");
         // Sidebar order: General, Themes, Clipboard History, Snippets, Quicklinks, Notes,
-        // Quick AI, Notch, Caffeinate, Commands, Permissions, Advanced, About.
+        // Quick AI, Notch, Caffeinate, Sleep Schedule, Commands, Permissions, Advanced, About.
         assert_eq!(
             SettingsSection::ALL.map(SettingsSection::title),
             [
@@ -6438,6 +6456,7 @@ mod tests {
                 "Quick AI",
                 "Notch",
                 "Caffeinate",
+                "Sleep Schedule",
                 "Commands",
                 "Permissions",
                 "Advanced",
