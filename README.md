@@ -2,7 +2,7 @@
 
 A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS, and on Linux (work in progress): Arch + [Hyprland](https://hypr.land/), and Ubuntu/Debian with GNOME. Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
 
-The only network calls are two features you have to turn on yourself: currency rates from the European Central Bank, and Quick AI talking to an endpoint you configure. Both are off by default.
+The only network calls are two features you have to turn on yourself: currency rates (from the European Central Bank, plus ExchangeRate-API for the currencies ECB doesn't publish), and Quick AI talking to an endpoint you configure. Both are off by default.
 
 MIT licensed.
 
@@ -13,7 +13,7 @@ MIT licensed.
 Hit `Option+Space` and start typing.
 
 - **Apps**: fuzzy search, opens on Enter.
-- **Calculator**: `20% of 150`, `10 km in miles`, `0xff to bin`, `sqrt(144)`. With currency conversion turned on, `100 usd to eur` too.
+- **Calculator**: `20% of 150`, `10 km in miles`, `0xff to bin`, `sqrt(144)`. With currency conversion turned on, `100 usd to eur`, `2m vnd to usd`, `100k dong in usd`, `₹500 to thb` too.
 - **Dates and time**: `next friday`, `days until dec 25`, `in 2h 30m`, `time in tokyo`, `now in london + 14h`, `10am to 5:30pm` (how long between two times). Type `calendar` for a month view.
 - **Dictionary** (Define Word): look a word up in the dictionaries you've enabled in Dictionary.app, offline.
 - **My Schedule**: today's and upcoming Calendar events (read-only).
@@ -202,6 +202,7 @@ Launch stands on a lot of other people's work. Thank you.
 **Data and integrations**
 
 - [European Central Bank](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) euro reference rates, for currency conversion.
+- [Rates By Exchange Rate API](https://www.exchangerate-api.com), for the currencies ECB doesn't publish.
 - [BetterDisplay](https://github.com/waydabber/BetterDisplay) by waydabber: its integration API powers the notch brightness slider.
 - Apple Music and Spotify, through their standard Apple Events, for the now-playing card.
 

@@ -7935,6 +7935,24 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "100 usd to eur", false);
                 }),
+                ("currency-vnd", |s| {
+                    // Fixed sample rates (ECB plus ExchangeRate-API); never the network.
+                    let ecb = "<Cube time='2026-12-04'><Cube currency='USD' rate='1.0800'/></Cube>";
+                    let er = r#"{"result":"success","base_code":"EUR",
+                        "time_last_update_unix":1796342521,"time_next_update_unix":1796428921,
+                        "rates":{"EUR":1,"USD":1.07,"VND":27000}}"#;
+                    if let (Some(rates), Some(extra)) = (
+                        launch_search::currency::RateTable::parse_ecb(ecb),
+                        launch_search::currency::ExtraRates::parse_er_api(er),
+                    ) {
+                        launch_search::currency::set_enabled(true);
+                        launch_search::currency::set_rates(rates);
+                        launch_search::currency::set_extra_rates(extra);
+                    }
+                    s.prefs.currency_conversion = true;
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "2m vnd to usd", false);
+                }),
                 ("calendar", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "next week", true);

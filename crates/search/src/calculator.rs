@@ -41,17 +41,21 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
     let mut ctx = fend_core::Context::new();
     ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
     let used_currency = Arc::new(AtomicBool::new(false));
+    let used_extra = Arc::new(AtomicBool::new(false));
     let fx_off = fx.is_none();
-    let (fx_date, fx_offline) = match fx {
+    let (ecb_date, extra_date, fx_offline) = match fx {
         Some(fx) => {
-            let date = fx.rates.as_ref().map(|r| r.date());
+            let ecb_date = fx.rates.as_ref().map(|r| r.date());
+            let extra_date = fx.extra.as_ref().map(|r| r.date());
             ctx.set_exchange_rate_handler_v2(currency::Handler {
                 rates: fx.rates,
+                extra: fx.extra,
                 used: Arc::clone(&used_currency),
+                used_extra: Arc::clone(&used_extra),
             });
-            (date, fx.offline)
+            (ecb_date, extra_date, fx.offline)
         }
-        None => (None, false),
+        None => (None, None, false),
     };
     let interrupt = DeadlineInterrupt {
         deadline: Instant::now() + EVAL_BUDGET,
@@ -78,7 +82,12 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
     }
 
     if used_currency.load(Ordering::Relaxed) {
-        return currency_card(trimmed, raw, fx_date?, fx_offline);
+        let source = if used_extra.load(Ordering::Relaxed) {
+            RateSource::ExchangeRateApi(extra_date?)
+        } else {
+            RateSource::Ecb(ecb_date?)
+        };
+        return currency_card(trimmed, raw, source, fx_offline);
     }
 
     let kind = classify_kind(&normalized);
@@ -146,22 +155,28 @@ fn currency_off_card(input: &str, normalized: &str) -> Option<AnswerCard> {
     })
 }
 
-fn currency_card(
-    input: &str,
-    raw: &str,
-    date: jiff::civil::Date,
-    offline: bool,
-) -> Option<AnswerCard> {
+/// Where a conversion's rates came from, and the day they were published.
+enum RateSource {
+    Ecb(jiff::civil::Date),
+    /// At least one currency ECB doesn't publish; ExchangeRate-API's terms ask for credit.
+    ExchangeRateApi(jiff::civil::Date),
+}
+
+fn currency_card(input: &str, raw: &str, source: RateSource, offline: bool) -> Option<AnswerCard> {
     let primary = currency::tidy_amount(raw).unwrap_or_else(|| raw.to_owned());
     let copy_value = primary
         .split_once(' ')
         .map_or(primary.as_str(), |(n, _)| n)
         .to_owned();
+    let (name, date) = match source {
+        RateSource::Ecb(date) => ("ECB rates", date),
+        RateSource::ExchangeRateApi(date) => ("Rates by ExchangeRate-API", date),
+    };
     let day = date.strftime("%-d %b %Y");
     let source = if offline {
-        format!("ECB rates · {day} (last saved, offline)")
+        format!("{name} · {day} (last saved, offline)")
     } else {
-        format!("ECB rates · {day}")
+        format!("{name} · {day}")
     };
     Some(AnswerCard {
         kind: AnswerKind::Unit,
@@ -169,7 +184,12 @@ fn currency_card(
         input_echo: input.to_owned(),
         alt_copy_value: Some(primary.clone()),
         primary,
-        secondary: format!("{source} · Enter copies value"),
+        // The ExchangeRate-API credit is long; the footer already says Enter copies.
+        secondary: if name == "ECB rates" {
+            format!("{source} · Enter copies value")
+        } else {
+            source
+        },
         copy_value,
         definition: None,
         zones: Vec::new(),
@@ -188,6 +208,7 @@ fn normalize_expression(input: &str) -> String {
         })
         .collect();
     let replaced = replaced.replace('π', "pi").replace('τ', "tau");
+    let replaced = currency::rewrite_amounts(&replaced);
 
     let lower = replaced.to_ascii_lowercase();
     if let Some(idx) = lower.find("% off ") {

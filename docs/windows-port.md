@@ -40,7 +40,7 @@ Follow the Linux port's shape, so the app keeps calling one cross-platform API:
   `explorer.exe`, `taskkill`, `shutdown.exe`. Asking the shell to open something
   (`ShellExecuteExW`, `IApplicationActivationManager`) is fine, the same as NSWorkspace on
   macOS.
-- **No new network calls.** The only network use is the existing opt-in ECB rates and Quick AI.
+- **No new network calls.** The only network use is the existing opt-in currency rates (ECB, ExchangeRate-API) and Quick AI.
 - **Data isolation:** tests and dev runs set `LAUNCH_DATA_DIR` to a temp dir and never touch
   the real data dir. On Windows the real one is `%APPDATA%\Launch`.
 - **macOS and Linux behaviour must not change.**

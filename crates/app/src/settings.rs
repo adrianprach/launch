@@ -3607,9 +3607,10 @@ fn render_advanced_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             setting_row(
                 "Currency conversion",
                 Some(
-                    "Convert currencies in the calculator (100 usd to eur). Downloads ECB's \
-                     daily rates when you convert, at most once per working day; offline it \
-                     uses the last saved rates."
+                    "Convert currencies in the calculator (100 usd to eur, 2m vnd to usd). \
+                     Downloads ECB's daily rates when you convert, at most once per working \
+                     day, and ExchangeRate-API's for currencies ECB doesn't publish, at most \
+                     once a day; offline it uses the last saved rates."
                         .to_owned(),
                 ),
                 toggle_switch(
