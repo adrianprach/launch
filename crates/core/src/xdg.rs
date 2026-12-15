@@ -54,12 +54,12 @@ fn absolute(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-#[cfg(test)]
+// Unix paths: on Windows `/x/cfg` isn't absolute.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn relative_or_empty_values_fall_back_to_home() {
         let home = Some(PathBuf::from("/home/u"));
         let get = |v: &str| resolve(Some(v.into()), home.clone(), ".config");
