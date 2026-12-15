@@ -354,6 +354,7 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("₼", "AZN"),
     ("₾", "GEL"),
     ("₺", "TRY"),
+    ("៛", "KHR"),
 ];
 
 /// Currency names fend doesn't know. Only read as currencies next to an amount or as the
@@ -387,6 +388,7 @@ const NAMES: &[(&str, &str)] = &[
     ("riyals", "SAR"),
     ("kip", "LAK"),
     ("riel", "KHR"),
+    ("riels", "KHR"),
     ("kyat", "MMK"),
     ("taka", "BDT"),
     ("zloty", "PLN"),
@@ -397,6 +399,17 @@ const NAMES: &[(&str, &str)] = &[
     ("euro", "EUR"),
     ("euros", "EUR"),
 ];
+
+/// The codes fend only reads as currencies in upper case (`khr` isn't, `KHR` is). The
+/// rest work either way, and `cup` stays the cooking measure.
+const LOWER_CASE_MISSES: &[&str] = &["khr", "mwk", "php"];
+
+/// A currency code fend doesn't read in lower case (`khr`), as the upper-case code.
+fn code_to_raise(word: &str) -> Option<String> {
+    LOWER_CASE_MISSES
+        .contains(&word)
+        .then(|| word.to_ascii_uppercase())
+}
 
 /// Powers of ten for amount suffixes: `100k`, `2m`, `1.5bn`, `2 million`.
 fn multiplier(word: &str) -> Option<usize> {
@@ -496,6 +509,19 @@ pub(crate) fn rewrite_amounts(input: &str) -> String {
             .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
             .unwrap_or(core.len());
         let (number, glued) = core.split_at(digits_end);
+        // A code glued on (`10000khr`): the amount, then the code as its own word.
+        if symbol.is_none()
+            && !glued.is_empty()
+            && is_currency_code(glued)
+            && !glued.eq_ignore_ascii_case("cup")
+            && let Some((int, frac, _)) = plain_number(number)
+        {
+            out.push(scaled(&int, &frac, 0));
+            out.push(glued.to_ascii_uppercase());
+            changed = true;
+            i += 1;
+            continue;
+        }
         let parsed = plain_number(number).and_then(|(int, frac, commas)| {
             if glued.is_empty() {
                 match tokens.get(i + 1).and_then(|w| multiplier(w)) {
@@ -517,7 +543,8 @@ pub(crate) fn rewrite_amounts(input: &str) -> String {
             }
             if let Some(code) = after.and_then(currency_word) {
                 let name = after.is_some_and(|w| !is_currency_code(w));
-                if rewritten || name {
+                let raise = after.and_then(code_to_raise).is_some();
+                if rewritten || name || raise {
                     out.push(amount);
                     out.push(code);
                     changed = true;
@@ -530,7 +557,7 @@ pub(crate) fn rewrite_amounts(input: &str) -> String {
         if matches!(token.to_ascii_lowercase().as_str(), "to" | "in")
             && i + 2 == tokens.len()
             && let Some(code) = currency_word(tokens[i + 1])
-            && !is_currency_code(tokens[i + 1])
+            && (!is_currency_code(tokens[i + 1]) || code_to_raise(tokens[i + 1]).is_some())
         {
             out.push(token.to_owned());
             out.push(code);
@@ -861,6 +888,13 @@ mod tests {
             ("rm50 to sgd", "50 MYR to sgd"),
             ("100 usd to dong", "100 usd to VND"),
             ("100 baht in usd", "100 THB in usd"),
+            ("10000 khr to usd", "10000 KHR to usd"),
+            ("10000khr to usd", "10000 KHR to usd"),
+            ("10000KHR to USD", "10000 KHR to USD"),
+            ("10k riels to usd", "10000 KHR to usd"),
+            ("៛10000 to usd", "10000 KHR to usd"),
+            ("100 usd to khr", "100 usd to KHR"),
+            ("100 php in usd", "100 PHP in usd"),
         ] {
             assert_eq!(rewrite_amounts(input), want, "{input}");
         }
@@ -873,6 +907,9 @@ mod tests {
             "max(1,2)",
             "2  +  2",
             "I won 2 games",
+            "2 cups to ml",
+            "1 cup in ml",
+            "2cup to ml",
         ] {
             assert_eq!(rewrite_amounts(input), input, "{input}");
         }
@@ -905,6 +942,26 @@ mod tests {
         assert_eq!(
             convert("100k vnd to usd").expect("100k").primary,
             "4.00 USD"
+        );
+        // Riel: lower case, glued, by name and by sign (4300 KHR per EUR here).
+        let er_khr = ExtraRates::parse_er_api(
+            &ER_SAMPLE.replace(r#""THB":37.8"#, r#""THB":37.8,"KHR":4300"#),
+        );
+        let convert_khr = |q: &str| {
+            crate::calculator::evaluate_with(q, fx_with(ecb.clone(), er_khr.clone(), false))
+        };
+        for q in [
+            "10000KHR to USD",
+            "10000 khr to usd",
+            "10000khr to usd",
+            "10k riels to usd",
+            "៛10000 to usd",
+        ] {
+            assert_eq!(convert_khr(q).expect(q).primary, "2.51 USD", "{q}");
+        }
+        assert_eq!(
+            convert_khr("100 usd to khr").expect("to khr").primary,
+            "398148.15 KHR"
         );
         assert_eq!(
             convert("100 usd to dong").expect("to dong").primary,
