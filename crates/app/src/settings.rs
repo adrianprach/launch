@@ -6172,7 +6172,7 @@ mod tests {
             SettingsSection::Notch,
             SettingsSection::Commands,
         ];
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             // The status page's "Clipboard history" row.
             expected.push(SettingsSection::Permissions);
         }
@@ -7037,6 +7037,8 @@ mod tests {
         assert!(check_shortcut_collision(&h.rt.state, ShortcutSlot::Notes, &launcher_sc).is_err());
 
         // Recording a colliding shortcut in the Notes recorder rejects it and preserves disk state.
+        // The launcher's default differs per platform (Ctrl+Space on Windows), so pin it.
+        h.rt.state.prefs.launcher_shortcut = "alt+space".to_owned();
         let (x, y) = h.rt.find("shortcut-notes").expect("shortcut-notes bounds");
         h.rt.pointer_down(x, y);
         h.rt.pointer_up(x, y);
@@ -7221,7 +7223,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn snippets_section_shows_accessibility_status_and_grant_button() {
         let mut h = Harness::new("snip-access");
         h.open_section(SettingsSection::Snippets);
@@ -7242,7 +7244,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn permissions_section_lists_each_permission_and_offers_allow_all() {
         let mut h = Harness::new("permissions");
         h.open_section(SettingsSection::Permissions);

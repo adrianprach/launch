@@ -11425,14 +11425,15 @@ mod tests {
         }
 
         // Enter executes non-immediate Restart without recording it in recents
-        // (on Linux, session-ending commands ask for a second Enter unless cancelled by Esc).
+        // (on Linux and Windows, session-ending commands ask for a second Enter unless
+        // cancelled by Esc).
         rt.update(|s, _| {
             s.query = TextEdit::new("restart");
             s.recompute_filter_sync();
         });
         t += 0.016;
         rt.frame(t);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             rt.key(KeyEvent {
                 key: Key::Enter,
                 mods: Mods::default(),
