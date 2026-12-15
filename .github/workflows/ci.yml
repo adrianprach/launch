@@ -52,7 +52,7 @@ jobs:
           $dataDir = Join-Path $env:RUNNER_TEMP "launch-test-data"
           New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
           $env:LAUNCH_DATA_DIR = $dataDir
-          cargo test --workspace --release
+          cargo test --workspace --release --no-fail-fast
           exit $LASTEXITCODE
       - name: Build launch.exe
         run: cargo build --release -p launch-app

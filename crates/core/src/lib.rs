@@ -1842,8 +1842,17 @@ mod prefs_tests {
             snippets_primary: ClipboardPrimaryAction::Copy,
             commands,
             app_search_paths: vec![PathBuf::from("/Applications"), PathBuf::from("/opt/apps")],
-            library_dir: Some(PathBuf::from("/Users/me/Sync/Launch")),
-            wallpaper_dir: Some(PathBuf::from("/Users/me/Wallpapers")),
+            // Absolute on every platform (Windows wants a drive letter).
+            library_dir: Some(PathBuf::from(if cfg!(windows) {
+                "C:/Users/me/Sync/Launch"
+            } else {
+                "/Users/me/Sync/Launch"
+            })),
+            wallpaper_dir: Some(PathBuf::from(if cfg!(windows) {
+                "C:/Users/me/Wallpapers"
+            } else {
+                "/Users/me/Wallpapers"
+            })),
             search_sensitivity: SearchSensitivity::High,
             show_suggestions: false,
             answer_cards: false,
@@ -2529,7 +2538,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn clipboard_dir_falls_back_to_macos_logs_launch() {
         let resolved = DataDir::resolve_clipboard_from(Some("   "), Some("/Users/example"));
         assert_eq!(

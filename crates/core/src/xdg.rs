@@ -59,6 +59,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn relative_or_empty_values_fall_back_to_home() {
         let home = Some(PathBuf::from("/home/u"));
         let get = |v: &str| resolve(Some(v.into()), home.clone(), ".config");
