@@ -4,6 +4,8 @@ const VIEW_BOX: f32 = 24.0;
 const BASE_STROKE_24: f32 = 1.7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Some glyphs are only used by macOS- or Linux-only commands.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub enum Glyph {
     Gear,        // Settings General & Launch Settings
     Palette,     // Themes & Cycle Theme

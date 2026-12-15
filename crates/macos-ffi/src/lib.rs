@@ -27,16 +27,37 @@
 //! - [`tab_titles`]: Accessibility (`AXUIElementCopyAttributeValue`) reads of another app's
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
+//! - [`clipboard`] / [`foreground`] (Windows): the clipboard history listener
+//!   (`AddClipboardFormatListener` on a message-only window) and raw clipboard reads, and paste
+//!   into the previous app (`GetForegroundWindow` / `SetForegroundWindow`, token elevation,
+//!   `SendInput` Ctrl+V).
+//!
+//! On Windows the same API is backed by Win32 (`windows_usage`, `windows_sockets`,
+//! `windows_power`, `windows_session`): CPU/memory counters, the TCP/UDP owner tables,
+//! `WM_CLOSE` / `TerminateProcess`, a power request for Caffeinate, lock / sleep / restart /
+//! shut down / sign out, the Recycle Bin and the `Run` key for launch at login. Their pure
+//! parts (`windows_logic`) build everywhere so their unit tests run on every platform.
+//!
+//! - Windows ([`output_volume`], [`backlight_level`], [`screens`], [`media_sessions`] and
+//!   [`on_media_change`]): Core Audio's default endpoint, DDC/CI and WMI brightness for the
+//!   primary display, its size, and WinRT's system media sessions (`windows_*.rs`).
+//!
+//! - [`apps_folder_entries`] / [`request_shell_icon`] / [`shell_open`] / [`activate_app`]
+//!   (Windows): the `shell:AppsFolder` app list, shell icons (`IShellItemImageFactory`),
+//!   `ShellExecuteExW` and `IApplicationActivationManager`, on STA worker threads of their own.
+//!   The shell starts what is opened, as NSWorkspace does on macOS.
 //!
 //! The rest (screen geometry, collection behaviour) is safe AppKit code that lives here so the
 //! app sees plain Rust values. Everything is a no-op off the main thread (unit tests, headless
 //! runs) and on other platforms: constructors return `None` and queries return empty lists.
 //! No child processes, no network, no polling.
 
+pub mod clipboard;
 #[cfg(target_os = "macos")]
 mod dictionary;
 #[cfg(target_os = "macos")]
 mod events;
+pub mod foreground;
 mod geometry;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -44,6 +65,8 @@ mod linux;
 mod linux_audio;
 #[cfg(target_os = "linux")]
 mod linux_logind;
+#[cfg(target_os = "linux")]
+pub mod linux_session;
 #[cfg(target_os = "linux")]
 pub use linux_logind::{
     PowerAction, PowerPermission, SleepInhibitor, inhibit_sleep, power, power_permission,
@@ -56,6 +79,38 @@ mod sockets;
 mod tabs;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
+#[cfg(target_os = "windows")]
+mod windows_foreground;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod windows_logic;
+#[cfg(target_os = "windows")]
+mod windows_power;
+#[cfg(target_os = "windows")]
+pub use windows_power::{SleepInhibitor, inhibit_sleep};
+#[cfg(target_os = "windows")]
+mod windows_session;
+#[cfg(target_os = "windows")]
+pub use windows_session::{
+    AppWindow, PowerAction, app_windows, close_all_app_windows, close_app_windows,
+    empty_recycle_bin, launch_at_login, power, set_launch_at_login,
+};
+#[cfg(any(target_os = "windows", test))]
+mod windows_audio;
+#[cfg(target_os = "windows")]
+mod windows_com;
+#[cfg(any(target_os = "windows", test))]
+mod windows_display;
+#[cfg(any(target_os = "windows", test))]
+mod windows_media;
+#[cfg(target_os = "windows")]
+mod windows_shell;
+#[cfg(target_os = "windows")]
+mod windows_sockets;
+#[cfg(target_os = "windows")]
+mod windows_usage;
 
 pub use geometry::{NotchRect, ScreenInfo, notch_from_areas};
 
@@ -69,6 +124,8 @@ pub struct HoverTracker {
 pub struct Observer {
     #[cfg(target_os = "macos")]
     _inner: macos::ObserverInner,
+    #[cfg(target_os = "windows")]
+    _inner: windows_media::ObserverInner,
 }
 
 /// Calls `on_change(true)` when the pointer enters the window with this window number
@@ -125,15 +182,33 @@ pub fn on_active_space_change(f: impl Fn() + 'static) -> Option<Observer> {
 }
 
 /// The connected screens with their menu-bar height and hardware notch, in AppKit order (the
-/// first holds the menu bar). Empty off the main thread or on other platforms.
+/// first holds the menu bar). On Windows only the primary display, in points, with no menu bar
+/// or notch (any thread). Empty off the main thread on macOS, or on other platforms.
 pub fn screens() -> Vec<ScreenInfo> {
     #[cfg(target_os = "macos")]
     {
         macos::screens()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_display::primary_screen().into_iter().collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Vec::new()
+    }
+}
+
+/// The `CGDirectDisplayID` of the screen under the mouse pointer (what Rune's
+/// `NativeDisplayId::MacOS` takes). `None` off the main thread or on other platforms.
+pub fn pointer_display() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pointer_display()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -174,7 +249,12 @@ pub fn output_volume() -> Option<OutputVolume> {
         let (level, muted) = linux_audio::volume()?;
         Some(OutputVolume { level, muted })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let (level, muted) = windows_audio::volume()?;
+        Some(OutputVolume { level, muted })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -191,7 +271,11 @@ pub fn set_output_volume(level: f32) -> bool {
     {
         linux_audio::set_volume(level)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_audio::set_volume(level)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         false
     }
@@ -215,36 +299,140 @@ pub fn set_output_muted(muted: bool) -> bool {
     {
         linux_audio::set_muted(muted)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_audio::set_muted(muted)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         false
     }
 }
 
-/// The built-in panel's backlight level (0..=1) on Linux (`/sys/class/backlight`). `None` with
-/// no backlight device, and always on macOS (brightness goes through BetterDisplay there).
+/// The display brightness (0..=1): on Linux the built-in panel's backlight
+/// (`/sys/class/backlight`); on Windows the primary display's, over DDC/CI for an external
+/// monitor or WMI for a laptop panel (slow-ish: call it off the UI thread). `None` with
+/// neither, and always on macOS (brightness goes through BetterDisplay there).
 pub fn backlight_level() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
         linux_logind::brightness()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_display::brightness()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// Sets the backlight level on Linux through logind. Returns whether it took; always `false`
-/// elsewhere.
+/// Sets the brightness [`backlight_level`] reads: through logind on Linux, DDC/CI or WMI on
+/// Windows. Returns whether it took; always `false` on macOS.
 #[allow(unused_variables)]
 pub fn set_backlight_level(level: f32) -> bool {
     #[cfg(target_os = "linux")]
     {
         linux_logind::set_brightness(level)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_display::set_brightness(level)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         false
+    }
+}
+
+/// Playback state of a system media session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaStatus {
+    Playing,
+    Paused,
+    /// Opened or switching tracks.
+    Changing,
+    /// Stopped or closed: nothing to show.
+    Stopped,
+}
+
+/// A transport button for a media session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCommand {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// One app's system media session (Windows' media flyout).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaSession {
+    /// The app's AppUserModelID (`Spotify.exe`, `Chrome`, `Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`).
+    pub app_id: String,
+    pub status: MediaStatus,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 0 when the app reports no length.
+    pub duration_secs: f64,
+    /// Seconds in, counted on to now while it plays.
+    pub position_secs: f64,
+}
+
+/// The system media sessions, the system's current one first. Blocks briefly on WinRT, so
+/// call it off the UI thread. Empty off Windows (macOS asks players itself: `now_playing`).
+pub fn media_sessions() -> Vec<MediaSession> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::list()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The encoded thumbnail (PNG/JPEG bytes) of the session of `app_id` (else the current one).
+/// `None` without one, or off Windows. Blocks; call it off the UI thread.
+#[allow(unused_variables)]
+pub fn media_thumbnail(app_id: &str) -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::thumbnail(app_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Sends `command` to the session of `app_id` (else the current one). Returns whether the app
+/// took it. Blocks; call it off the UI thread. `false` off Windows.
+#[allow(unused_variables)]
+pub fn media_command(app_id: &str, command: MediaCommand) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::command(app_id, command)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Calls `f` (on a WinRT thread-pool thread) whenever a media session appears or goes, or one
+/// changes track or play state; once more right after subscribing. `None` off Windows or if the
+/// subscriber thread can't start. Don't call it in headless runs or tests.
+#[allow(unused_variables)]
+pub fn on_media_change(f: impl Fn() + Send + Sync + 'static) -> Option<Observer> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_media::observe(std::sync::Arc::new(f)).map(|inner| Observer { _inner: inner })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -324,7 +512,11 @@ pub fn cpu_ticks() -> Option<CpuTicks> {
     {
         linux::cpu_ticks()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -340,7 +532,11 @@ pub fn memory_usage() -> Option<MemoryUsage> {
     {
         linux::memory()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::memory()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -358,7 +554,11 @@ pub fn process_usage(pid: i32) -> Option<ProcessUsage> {
     {
         linux::process(pid)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::process(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -428,7 +628,7 @@ pub enum SignalError {
     NoSuchProcess,
     /// Another user's (or a protected) process.
     NotPermitted,
-    /// PID 0/1, a negative PID, Launch itself, or another platform.
+    /// PID 0/1 (and 4 on Windows), a negative PID, Launch itself, or another platform.
     Refused,
 }
 
@@ -443,7 +643,11 @@ pub fn open_sockets() -> Vec<SocketInfo> {
     {
         linux::open_sockets()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_sockets::open_sockets()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -460,25 +664,54 @@ pub fn process_name(pid: i32) -> Option<String> {
     {
         linux::process_name(pid)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::process_name(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// This user's process IDs (Linux, from `/proc`).
-#[cfg(target_os = "linux")]
+/// This user's process IDs (Linux: from `/proc`; Windows: the processes in Launch's own
+/// session, from a Toolhelp snapshot).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn own_process_ids() -> Vec<i32> {
-    linux::own_pids()
+    #[cfg(target_os = "linux")]
+    {
+        linux::own_pids()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_usage::own_pids()
+    }
+}
+
+/// Full path of process `pid`'s executable (Windows, `QueryFullProcessImageNameW`).
+#[cfg(target_os = "windows")]
+pub fn process_path(pid: i32) -> Option<std::path::PathBuf> {
+    windows_usage::image_path(pid)
+}
+
+/// The `FileDescription` from an exe's version resource ("Google Chrome"), Windows only.
+#[cfg(target_os = "windows")]
+pub fn exe_description(exe: &std::path::Path) -> Option<String> {
+    windows_usage::file_description(exe)
 }
 
 /// Sends `SIGTERM` (or `SIGKILL` when `force`) to exactly one process. Refuses PID <= 1 and
-/// Launch itself; the kernel refuses other users' processes.
+/// Launch itself; the kernel refuses other users' processes. On Windows, without `force` an
+/// app with windows gets `WM_CLOSE`, anything else `TerminateProcess`; PID 4 (System) is
+/// refused too.
 #[allow(unused_variables)]
 pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
     // Never 0 / negative (process groups) or init; never Launch itself. Checked here, before
     // any platform backend.
-    if pid <= 1 || u32::try_from(pid).is_ok_and(|p| p == std::process::id()) {
+    if pid <= 1
+        || (cfg!(target_os = "windows") && pid == 4)
+        || u32::try_from(pid).is_ok_and(|p| p == std::process::id())
+    {
         return Err(SignalError::Refused);
     }
     #[cfg(target_os = "macos")]
@@ -489,7 +722,11 @@ pub fn signal_process(pid: i32, force: bool) -> Result<(), SignalError> {
     {
         linux::signal(pid, force)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_session::signal(pid, force)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Err(SignalError::Refused)
     }
@@ -576,6 +813,142 @@ pub fn calendar_events(start_unix: i64, end_unix: i64) -> Vec<CalendarEvent> {
     }
 }
 
+/// An app in the Windows Start menu's "All apps" list (`shell:AppsFolder`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppsFolderEntry {
+    /// The name the Start menu shows.
+    pub name: String,
+    /// The AppUserModelID of a Store/UWP app (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`),
+    /// or a desktop app's parsing name (an AUMID, or a known-folder path to its `.exe`).
+    pub parsing_name: String,
+}
+
+/// Every app in `shell:AppsFolder` (Windows). Blocks for up to a few seconds while the shell
+/// lists them; empty on other platforms or when the shell can't list them.
+pub fn apps_folder_entries() -> Vec<AppsFolderEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::apps_folder_entries()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// A rasterised icon: straight-alpha sRGB RGBA8, rows top first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Asks the Windows shell for the icon of `item` (a file, `.lnk` shortcut, `.exe`, or a parsing
+/// name such as `shell:AppsFolder\<AUMID>`) at about `px` pixels square. `on_done` runs on a
+/// worker thread with the icon, or `None` when there is none. Returns `false` (and never calls
+/// `on_done`) when the request couldn't be queued, and always off Windows.
+#[allow(unused_variables)]
+pub fn request_shell_icon(
+    item: &std::path::Path,
+    px: u32,
+    on_done: impl FnOnce(Option<ShellIcon>) + Send + 'static,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::request_shell_icon(item.to_path_buf(), px, on_done)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Opens `target` (a file, folder, shortcut, or URL of any scheme) with its default handler,
+/// or with `program` (an `.exe` path, or a name registered under App Paths such as
+/// `chrome.exe`) given `target` as its one argument, via `ShellExecuteExW` (Windows). Waits at
+/// most a second for the shell. An error off Windows.
+#[allow(unused_variables)]
+pub fn shell_open(
+    target: &std::ffi::OsStr,
+    program: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::shell_open(target, program)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Opening through the Windows shell is only supported on Windows.".to_owned())
+    }
+}
+
+/// Starts the app with this AppUserModelID or AppsFolder parsing name (Windows): packaged apps
+/// through `IApplicationActivationManager`, others as `shell:AppsFolder\<id>`. Returns once the
+/// request is queued, without waiting for the app; `false` off Windows.
+#[allow(unused_variables)]
+pub fn activate_app(app_id: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        !app_id.trim().is_empty() && windows_shell::activate_app(app_id.trim())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Quotes one command-line argument so `CommandLineToArgvW` (and the MSVC runtime) reads it
+/// back unchanged: wrapped in quotes when it has spaces, tabs or quotes, with `"` escaped and
+/// the backslashes before a quote doubled.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Premultiplied BGRA8 in place to straight-alpha RGBA8. A bitmap whose alpha is zero
+/// everywhere has no alpha channel and becomes opaque.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn unpremultiply_bgra(pixels: &mut [u8]) {
+    let no_alpha = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        if no_alpha {
+            p[3] = 255;
+            continue;
+        }
+        let a = u32::from(p[3]);
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,11 +960,57 @@ mod tests {
             assert!(track_hover(1, |_| {}).is_none());
             assert!(on_screen_parameters_change(|| {}).is_none());
             assert!(on_active_space_change(|| {}).is_none());
-            assert!(screens().is_empty());
+            // Windows reads the primary display from any thread.
+            assert!(cfg!(target_os = "windows") || screens().is_empty());
             assert!(!set_shows_in_fullscreen(1, false));
             assert!(on_distributed_notification("launch.test", |_| {}).is_none());
         });
         handle.join().expect("no panic off the main thread");
+    }
+
+    #[test]
+    fn windows_args_are_quoted_for_command_line_to_argv() {
+        assert_eq!(
+            quote_windows_arg("https://example.com/?q=1"),
+            "https://example.com/?q=1"
+        );
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\Users\Me\My Notes.txt"),
+            r#""C:\Users\Me\My Notes.txt""#
+        );
+        assert_eq!(quote_windows_arg(r"C:\My Dir\"), r#""C:\My Dir\\""#);
+        assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn shell_bitmaps_become_straight_rgba() {
+        // Premultiplied half-transparent blue (BGRA) and an opaque red pixel.
+        let mut px = vec![64, 0, 0, 128, 0, 0, 255, 255];
+        unpremultiply_bgra(&mut px);
+        assert_eq!(px, vec![0, 0, 128, 128, 255, 0, 0, 255]);
+        // No alpha channel at all: opaque.
+        let mut px = vec![10, 20, 30, 0];
+        unpremultiply_bgra(&mut px);
+        assert_eq!(px, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn windows_shell_calls_are_no_ops_elsewhere() {
+        if cfg!(target_os = "windows") {
+            return;
+        }
+        assert!(apps_folder_entries().is_empty());
+        assert!(!request_shell_icon(
+            std::path::Path::new("x.lnk"),
+            32,
+            |_| {}
+        ));
+        assert!(shell_open(std::ffi::OsStr::new("https://example.com"), None).is_err());
+        assert!(!activate_app(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        ));
     }
 
     #[cfg(target_os = "macos")]

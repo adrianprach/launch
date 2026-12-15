@@ -9,6 +9,12 @@
 //! calls it only when the user has turned currency conversion on, has just typed a currency
 //! conversion, and the saved rates are older than ECB's latest working-day publication.
 //! When the download fails (offline, ECB down), the last saved rates keep working.
+//!
+//! ECB publishes about 30 currencies. The rest (VND, THB's neighbours, most of Africa and
+//! Latin America) come from ExchangeRate-API's open endpoint, [`ER_API_URL`], through
+//! [`fetch_er_api`]: one HTTPS GET of a small JSON file, only after the user typed a
+//! currency ECB doesn't publish, and at most once per ExchangeRate-API update (daily). ECB's
+//! rate wins for every currency it covers.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -17,17 +23,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use jiff::ZonedDateTime;
 use jiff::civil::{Date, Time, Weekday};
 use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 
 /// ECB's euro foreign exchange reference rates for the latest working day.
 pub const ECB_DAILY_URL: &str = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
 
+/// ExchangeRate-API's open (no key) latest rates, euro based. Its terms ask apps to credit it.
+pub const ER_API_URL: &str = "https://open.er-api.com/v6/latest/EUR";
+
 const CACHE_DIR: &str = "currency";
 const CACHE_FILE: &str = "ecb-eurofxref-daily.xml";
+const ER_CACHE_FILE: &str = "er-api-latest-eur.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// The real file is about 1.5 KB; anything far larger is not the rates file.
+/// The real files are about 1.5 KB (ECB) and 6 KB (ExchangeRate-API); anything far larger is
+/// not a rates file.
 const MAX_BODY_BYTES: u64 = 64 * 1024;
 /// ECB publishes "around 16:00 CET"; allow some slack before expecting the new file.
 const PUBLISH_CUTOFF: Time = Time::constant(16, 30, 0, 0);
@@ -164,6 +175,103 @@ pub fn save_cache(data_dir: &Path, xml: &str) -> io::Result<()> {
 /// timeout. Blocking, so call it off the UI thread. Returns the raw XML, already checked to
 /// parse, so it can be passed to [`save_cache`] as is.
 pub fn fetch_ecb() -> Result<(String, RateTable), String> {
+    let xml = get_limited(ECB_DAILY_URL)?;
+    let table = RateTable::parse_ecb(&xml).ok_or_else(|| "unexpected rates file".to_owned())?;
+    Ok((xml, table))
+}
+
+/// Rates for the currencies ECB doesn't publish, from ExchangeRate-API (about 160 currencies,
+/// updated once a day).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraRates {
+    updated: Timestamp,
+    next_update: Timestamp,
+    per_eur: BTreeMap<String, f64>,
+}
+
+impl ExtraRates {
+    /// Parses `open.er-api.com/v6/latest/EUR`. Returns `None` unless it is a successful,
+    /// euro-based reply with update times and at least one positive, finite rate.
+    pub fn parse_er_api(json: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            result: String,
+            base_code: String,
+            time_last_update_unix: i64,
+            time_next_update_unix: i64,
+            rates: BTreeMap<String, f64>,
+        }
+        let reply: Reply = serde_json::from_str(json).ok()?;
+        if reply.result != "success" || reply.base_code != "EUR" {
+            return None;
+        }
+        let per_eur: BTreeMap<String, f64> = reply
+            .rates
+            .into_iter()
+            .filter(|(code, rate)| {
+                code.len() == 3
+                    && code.bytes().all(|b| b.is_ascii_uppercase())
+                    && rate.is_finite()
+                    && *rate > 0.0
+            })
+            .collect();
+        if per_eur.is_empty() {
+            return None;
+        }
+        Some(Self {
+            updated: Timestamp::from_second(reply.time_last_update_unix).ok()?,
+            next_update: Timestamp::from_second(reply.time_next_update_unix).ok()?,
+            per_eur,
+        })
+    }
+
+    /// The day (UTC) these rates were published.
+    pub fn date(&self) -> Date {
+        self.updated.to_zoned_datetime(TimeZone::UTC).date()
+    }
+
+    /// Units of `code` one euro buys.
+    pub fn per_eur(&self, code: &str) -> Option<f64> {
+        if code.eq_ignore_ascii_case("EUR") {
+            return Some(1.0);
+        }
+        self.per_eur.get(&code.to_ascii_uppercase()).copied()
+    }
+
+    /// True once ExchangeRate-API's next update time has passed.
+    pub fn is_stale(&self, now: Timestamp) -> bool {
+        now >= self.next_update
+    }
+}
+
+/// Where the last downloaded ExchangeRate-API file is kept.
+pub fn extra_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CACHE_DIR).join(ER_CACHE_FILE)
+}
+
+/// Loads the saved ExchangeRate-API rates, if any were downloaded before and still parse.
+pub fn load_cached_extra(data_dir: &Path) -> Option<ExtraRates> {
+    let json = std::fs::read_to_string(extra_cache_path(data_dir)).ok()?;
+    ExtraRates::parse_er_api(&json)
+}
+
+/// Saves a downloaded ExchangeRate-API file (temporary file, then renamed into place).
+pub fn save_extra_cache(data_dir: &Path, json: &str) -> io::Result<()> {
+    launch_core::write_atomic(&extra_cache_path(data_dir), json.as_bytes())
+}
+
+/// Downloads ExchangeRate-API's euro rates: one HTTPS GET of [`ER_API_URL`] with a short
+/// timeout. Blocking, so call it off the UI thread. Returns the raw JSON, already checked to
+/// parse, so it can be passed to [`save_extra_cache`] as is.
+pub fn fetch_er_api() -> Result<(String, ExtraRates), String> {
+    let json = get_limited(ER_API_URL)?;
+    let rates =
+        ExtraRates::parse_er_api(&json).ok_or_else(|| "unexpected rates file".to_owned())?;
+    Ok((json, rates))
+}
+
+/// One HTTPS GET with the shared timeout, native TLS and body size cap.
+fn get_limited(url: &str) -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(FETCH_TIMEOUT))
         .tls_config(
@@ -175,18 +283,278 @@ pub fn fetch_ecb() -> Result<(String, RateTable), String> {
         .user_agent("Launch")
         .build()
         .into();
-    let xml = agent
-        .get(ECB_DAILY_URL)
+    agent
+        .get(url)
         .call()
         .map_err(|e| e.to_string())?
         .body_mut()
         .with_config()
         .limit(MAX_BODY_BYTES)
         .read_to_string()
-        .map_err(|e| e.to_string())?;
-    let table = RateTable::parse_ecb(&xml).ok_or_else(|| "unexpected rates file".to_owned())?;
-    Ok((xml, table))
+        .map_err(|e| e.to_string())
 }
+
+/// The ISO 4217 codes fend understands as currencies.
+pub(crate) const CURRENCY_CODES: &[&str] = &[
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD", "BDT",
+    "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOV", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD",
+    "CAD", "CDF", "CHE", "CHF", "CHW", "CLF", "CLP", "CNY", "COP", "COU", "CRC", "CUC", "CUP",
+    "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP",
+    "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR",
+    "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW",
+    "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA",
+    "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV", "MYR", "MZN", "NAD",
+    "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG",
+    "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE",
+    "SLL", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP",
+    "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "USN", "UYI", "UYU", "UYW", "UZS", "VED",
+    "VES", "VND", "VUV", "WST", "XAF", "XAG", "XAU", "XBA", "XBB", "XBC", "XBD", "XCD", "XDR",
+    "XOF", "XPD", "XPF", "XPT", "XSU", "XTS", "XUA", "XXX", "YER", "ZAR", "ZMW", "ZWL",
+];
+
+/// True for an ISO currency code fend knows, in any case (`vnd`, `USD`).
+pub(crate) fn is_currency_code(word: &str) -> bool {
+    word.len() == 3
+        && CURRENCY_CODES
+            .iter()
+            .any(|code| code.eq_ignore_ascii_case(word))
+}
+
+/// Currency symbols and prefixes fend doesn't know, longest first so `HK$` wins over `$`.
+const SYMBOLS: &[(&str, &str)] = &[
+    ("us$", "USD"),
+    ("au$", "AUD"),
+    ("hk$", "HKD"),
+    ("nz$", "NZD"),
+    ("s$", "SGD"),
+    ("c$", "CAD"),
+    ("a$", "AUD"),
+    ("r$", "BRL"),
+    ("rm", "MYR"),
+    ("rp", "IDR"),
+    ("$", "USD"),
+    ("€", "EUR"),
+    ("£", "GBP"),
+    ("¥", "JPY"),
+    ("₫", "VND"),
+    ("₹", "INR"),
+    ("₩", "KRW"),
+    ("฿", "THB"),
+    ("₱", "PHP"),
+    ("₽", "RUB"),
+    ("₪", "ILS"),
+    ("₦", "NGN"),
+    ("₴", "UAH"),
+    ("₭", "LAK"),
+    ("₮", "MNT"),
+    ("₸", "KZT"),
+    ("₡", "CRC"),
+    ("₲", "PYG"),
+    ("₵", "GHS"),
+    ("₼", "AZN"),
+    ("₾", "GEL"),
+    ("₺", "TRY"),
+];
+
+/// Currency names fend doesn't know. Only read as currencies next to an amount or as the
+/// target after `to` / `in`. `pound`, `peso`, `franc` and `dollar`-like words are left out
+/// (a weight, or more than one currency); fend reads `dollar` and `euro` itself.
+const NAMES: &[(&str, &str)] = &[
+    ("dong", "VND"),
+    ("baht", "THB"),
+    ("yen", "JPY"),
+    ("yuan", "CNY"),
+    ("rmb", "CNY"),
+    ("renminbi", "CNY"),
+    ("won", "KRW"),
+    ("rupee", "INR"),
+    ("rupees", "INR"),
+    ("rupiah", "IDR"),
+    ("ringgit", "MYR"),
+    ("ruble", "RUB"),
+    ("rubles", "RUB"),
+    ("rouble", "RUB"),
+    ("roubles", "RUB"),
+    ("lira", "TRY"),
+    ("hryvnia", "UAH"),
+    ("naira", "NGN"),
+    ("rand", "ZAR"),
+    ("shekel", "ILS"),
+    ("shekels", "ILS"),
+    ("dirham", "AED"),
+    ("dirhams", "AED"),
+    ("riyal", "SAR"),
+    ("riyals", "SAR"),
+    ("kip", "LAK"),
+    ("riel", "KHR"),
+    ("kyat", "MMK"),
+    ("taka", "BDT"),
+    ("zloty", "PLN"),
+    ("forint", "HUF"),
+    ("koruna", "CZK"),
+    ("dollar", "USD"),
+    ("dollars", "USD"),
+    ("euro", "EUR"),
+    ("euros", "EUR"),
+];
+
+/// Powers of ten for amount suffixes: `100k`, `2m`, `1.5bn`, `2 million`.
+fn multiplier(word: &str) -> Option<usize> {
+    match word.to_ascii_lowercase().as_str() {
+        "k" | "thousand" => Some(3),
+        "m" | "mn" | "mil" | "mio" | "million" | "millions" => Some(6),
+        "b" | "bn" | "billion" | "billions" => Some(9),
+        "t" | "tn" | "trillion" | "trillions" => Some(12),
+        _ => None,
+    }
+}
+
+/// A currency code (`vnd`), a name (`dong`), or a symbol on its own (`₫`), as an ISO code.
+fn currency_word(word: &str) -> Option<String> {
+    let lower = word.to_lowercase();
+    if is_currency_code(&lower) {
+        return Some(lower.to_ascii_uppercase());
+    }
+    NAMES
+        .iter()
+        .chain(SYMBOLS)
+        .find(|(name, _)| *name == lower)
+        .map(|(_, code)| (*code).to_owned())
+}
+
+/// Splits a currency symbol off the front or back of `token` (`₫100k`, `$2m`, `100k₫`).
+fn split_symbol(token: &str) -> (Option<&'static str>, &str) {
+    let lower = token.to_lowercase();
+    for (symbol, code) in SYMBOLS {
+        if lower.starts_with(symbol)
+            && token.is_char_boundary(symbol.len())
+            && token[symbol.len()..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            return (Some(code), &token[symbol.len()..]);
+        }
+        if !symbol.chars().all(|c| c.is_ascii_alphabetic())
+            && lower.ends_with(symbol)
+            && token.len() > symbol.len()
+            && token.is_char_boundary(token.len() - symbol.len())
+        {
+            return (Some(code), &token[..token.len() - symbol.len()]);
+        }
+    }
+    (None, token)
+}
+
+/// `2`, `2.5`, `2,000,000`: the integer and fraction digits, and whether commas were taken
+/// out.
+fn plain_number(text: &str) -> Option<(String, String, bool)> {
+    let (int, frac) = text.split_once('.').unwrap_or((text, ""));
+    if int.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if int.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((int.to_owned(), frac.to_owned(), false));
+    }
+    let groups: Vec<&str> = int.split(',').collect();
+    let grouped = groups.len() > 1
+        && (1..=3).contains(&groups[0].len())
+        && groups[1..].iter().all(|g| g.len() == 3)
+        && groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_digit()));
+    grouped.then(|| (groups.concat(), frac.to_owned(), true))
+}
+
+/// `2.5` times 10^`zeros` written out exactly (`2500000`), with no float rounding.
+fn scaled(int: &str, frac: &str, zeros: usize) -> String {
+    let mut digits = format!("{int}{frac}");
+    let point = int.len() + zeros;
+    while digits.len() < point {
+        digits.push('0');
+    }
+    let (whole, rest) = digits.split_at(point);
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let rest = rest.trim_end_matches('0');
+    if rest.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{rest}")
+    }
+}
+
+/// Rewrites everyday money amounts into what fend reads, and leaves everything else alone:
+/// `2m vnd` → `2000000 VND`, `100k dong` → `100000 VND`, `₫100k` → `100000 VND`,
+/// `2,000,000 vnd`, `2 million vnd`, `100 usd to baht` → `100 usd to THB`. A suffix or name
+/// is only read as money next to a currency, so `2m to ft` stays metres.
+pub(crate) fn rewrite_amounts(input: &str) -> String {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        let (symbol, core) = split_symbol(token);
+        // The number, then an optional suffix glued on (`2m`) or as the next word (`2 million`).
+        let digits_end = core
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
+            .unwrap_or(core.len());
+        let (number, glued) = core.split_at(digits_end);
+        let parsed = plain_number(number).and_then(|(int, frac, commas)| {
+            if glued.is_empty() {
+                match tokens.get(i + 1).and_then(|w| multiplier(w)) {
+                    Some(zeros) => Some((scaled(&int, &frac, zeros), true, 2)),
+                    None => Some((scaled(&int, &frac, 0), commas, 1)),
+                }
+            } else {
+                multiplier(glued).map(|zeros| (scaled(&int, &frac, zeros), true, 1))
+            }
+        });
+        if let Some((amount, rewritten, used)) = parsed {
+            let after = tokens.get(i + used).copied();
+            if let Some(code) = symbol {
+                out.push(amount);
+                out.push(code.to_owned());
+                changed = true;
+                i += used;
+                continue;
+            }
+            if let Some(code) = after.and_then(currency_word) {
+                let name = after.is_some_and(|w| !is_currency_code(w));
+                if rewritten || name {
+                    out.push(amount);
+                    out.push(code);
+                    changed = true;
+                    i += used + 1;
+                    continue;
+                }
+            }
+        }
+        // A currency name as the target: `100 usd to baht`.
+        if matches!(token.to_ascii_lowercase().as_str(), "to" | "in")
+            && i + 2 == tokens.len()
+            && let Some(code) = currency_word(tokens[i + 1])
+            && !is_currency_code(tokens[i + 1])
+        {
+            out.push(token.to_owned());
+            out.push(code);
+            changed = true;
+            i += 2;
+            continue;
+        }
+        out.push(token.to_owned());
+        i += 1;
+    }
+    if changed {
+        out.join(" ")
+    } else {
+        input.to_owned()
+    }
+}
+
+/// What ECB publishes, for telling before any ECB file is saved whether a currency needs
+/// ExchangeRate-API.
+const ECB_CODES: &[&str] = &[
+    "EUR", "USD", "JPY", "BGN", "CZK", "DKK", "GBP", "HUF", "PLN", "RON", "SEK", "CHF", "ISK",
+    "NOK", "TRY", "AUD", "BRL", "CAD", "CNY", "HKD", "IDR", "ILS", "INR", "KRW", "MXN", "MYR",
+    "NZD", "PHP", "SGD", "THB", "ZAR",
+];
 
 // --- What the calculator sees ----------------------------------------------------------
 
@@ -194,6 +562,7 @@ pub fn fetch_ecb() -> Result<(String, RateTable), String> {
 struct Shared {
     enabled: bool,
     rates: Option<Arc<RateTable>>,
+    extra: Option<Arc<ExtraRates>>,
     /// The last refresh attempt failed, so the rates shown may be out of date.
     offline: bool,
 }
@@ -201,9 +570,11 @@ struct Shared {
 static SHARED: RwLock<Shared> = RwLock::new(Shared {
     enabled: false,
     rates: None,
+    extra: None,
     offline: false,
 });
 static WANTED: AtomicBool = AtomicBool::new(false);
+static WANTED_EXTRA: AtomicBool = AtomicBool::new(false);
 
 /// Turns currency conversion in the calculator on or off. While off, currency expressions
 /// get no answer card and nothing asks for rates.
@@ -220,6 +591,13 @@ pub fn set_rates(rates: RateTable) {
     }
 }
 
+/// Hands the calculator ExchangeRate-API's rates for the currencies ECB doesn't publish.
+pub fn set_extra_rates(rates: ExtraRates) {
+    if let Ok(mut shared) = SHARED.write() {
+        shared.extra = Some(Arc::new(rates));
+    }
+}
+
 /// Records whether the last refresh attempt failed, shown on the card as "last saved".
 pub fn set_offline(offline: bool) {
     if let Ok(mut shared) = SHARED.write() {
@@ -233,9 +611,16 @@ pub fn take_wanted() -> bool {
     WANTED.swap(false, Ordering::Relaxed)
 }
 
+/// True once since the last call if the calculator met a currency ECB doesn't publish: the
+/// app's cue to check whether the saved ExchangeRate-API rates need refreshing.
+pub fn take_wanted_extra() -> bool {
+    WANTED_EXTRA.swap(false, Ordering::Relaxed)
+}
+
 /// What the calculator uses for one evaluation: `None` while conversion is off.
 pub(crate) struct Snapshot {
     pub(crate) rates: Option<Arc<RateTable>>,
+    pub(crate) extra: Option<Arc<ExtraRates>>,
     pub(crate) offline: bool,
 }
 
@@ -243,15 +628,20 @@ pub(crate) fn snapshot() -> Option<Snapshot> {
     let shared = SHARED.read().ok()?;
     shared.enabled.then(|| Snapshot {
         rates: shared.rates.clone(),
+        extra: shared.extra.clone(),
         offline: shared.offline,
     })
 }
 
 /// fend's exchange-rate hook. It notes that a currency was asked for (so the app can
-/// refresh stale rates) and answers from the saved table only, never the network.
+/// refresh stale rates) and answers from the saved tables only, never the network: ECB's
+/// rate when ECB publishes the currency, else ExchangeRate-API's.
 pub(crate) struct Handler {
     pub(crate) rates: Option<Arc<RateTable>>,
+    pub(crate) extra: Option<Arc<ExtraRates>>,
     pub(crate) used: Arc<AtomicBool>,
+    /// Set when an answer needed an ExchangeRate-API rate (the card then credits it).
+    pub(crate) used_extra: Arc<AtomicBool>,
 }
 
 impl fend_core::ExchangeRateFnV2 for Handler {
@@ -262,10 +652,22 @@ impl fend_core::ExchangeRateFnV2 for Handler {
     ) -> Result<f64, Box<dyn std::error::Error + Send + Sync + 'static>> {
         self.used.store(true, Ordering::Relaxed);
         WANTED.store(true, Ordering::Relaxed);
-        self.rates
-            .as_ref()
-            .and_then(|r| r.per_eur(currency))
-            .ok_or_else(|| format!("no ECB rate for {currency}").into())
+        if let Some(rate) = self.rates.as_ref().and_then(|r| r.per_eur(currency)) {
+            return Ok(rate);
+        }
+        let ecb_publishes = match &self.rates {
+            Some(rates) => rates.codes().any(|c| c.eq_ignore_ascii_case(currency)),
+            None => ECB_CODES.iter().any(|c| c.eq_ignore_ascii_case(currency)),
+        };
+        if ecb_publishes {
+            return Err(format!("no ECB rate for {currency}").into());
+        }
+        WANTED_EXTRA.store(true, Ordering::Relaxed);
+        let rate = self.extra.as_ref().and_then(|r| r.per_eur(currency));
+        if rate.is_some() {
+            self.used_extra.store(true, Ordering::Relaxed);
+        }
+        rate.ok_or_else(|| format!("no rate for {currency}").into())
     }
 }
 
@@ -301,8 +703,11 @@ pub(crate) fn tidy_amount(raw: &str) -> Option<String> {
     Some(format!("{value:.decimals$} {unit}"))
 }
 
-/// Currencies in ECB's list that are not usually shown with cents.
-const ZERO_DECIMAL: &[&str] = &["JPY", "KRW", "ISK", "HUF", "IDR"];
+/// Currencies not usually shown with cents (ISO 4217 zero-decimal, plus HUF and IDR).
+const ZERO_DECIMAL: &[&str] = &[
+    "BIF", "CLP", "DJF", "GNF", "HUF", "IDR", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX",
+    "UYI", "VND", "VUV", "XAF", "XOF", "XPF",
+];
 
 #[cfg(test)]
 mod tests {
@@ -398,10 +803,131 @@ mod tests {
     }
 
     fn fx(rates: Option<RateTable>, offline: bool) -> Option<Snapshot> {
+        fx_with(rates, None, offline)
+    }
+
+    fn fx_with(
+        rates: Option<RateTable>,
+        extra: Option<ExtraRates>,
+        offline: bool,
+    ) -> Option<Snapshot> {
         Some(Snapshot {
             rates: rates.map(Arc::new),
+            extra: extra.map(Arc::new),
             offline,
         })
+    }
+
+    /// A trimmed `open.er-api.com/v6/latest/EUR` reply (2025-12-04 00:02 UTC). Its USD
+    /// differs from ECB's on purpose: ECB's rate must win.
+    const ER_SAMPLE: &str = r#"{"result":"success","provider":"https://www.exchangerate-api.com",
+        "time_last_update_unix":1764806521,"time_last_update_utc":"Thu, 04 Dec 2025 00:02:01 +0000",
+        "time_next_update_unix":1764893671,"time_eol_unix":0,"base_code":"EUR",
+        "rates":{"EUR":1,"USD":1.07,"VND":27000,"THB":37.8,"BAD":-1,"toolong":2}}"#;
+
+    #[test]
+    fn parses_er_api_rates() {
+        let r = ExtraRates::parse_er_api(ER_SAMPLE).expect("parses");
+        assert_eq!(r.per_eur("vnd"), Some(27000.0));
+        assert_eq!(r.per_eur("EUR"), Some(1.0));
+        assert_eq!(r.per_eur("BAD"), None);
+        assert_eq!(r.date(), date(2025, 12, 4));
+        let next = Timestamp::from_second(1_764_893_671).expect("ts");
+        assert!(!r.is_stale(next - jiff::SignedDuration::from_secs(1)));
+        assert!(r.is_stale(next));
+        assert!(ExtraRates::parse_er_api(r#"{"result":"error","error-type":"x"}"#).is_none());
+        assert!(
+            ExtraRates::parse_er_api(
+                &ER_SAMPLE.replace(r#""base_code":"EUR""#, r#""base_code":"USD""#)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn rewrites_everyday_amounts() {
+        for (input, want) in [
+            ("2m vnd to usd", "2000000 VND to usd"),
+            ("2M VND to USD", "2000000 VND to USD"),
+            ("100k vnd", "100000 VND"),
+            ("1.5k usd to vnd", "1500 USD to vnd"),
+            ("2.25bn vnd to usd", "2250000000 VND to usd"),
+            ("2 million vnd to usd", "2000000 VND to usd"),
+            ("2,000,000 vnd to usd", "2000000 VND to usd"),
+            ("100k dong to usd", "100000 VND to usd"),
+            ("₫100k to usd", "100000 VND to usd"),
+            ("100k₫ to usd", "100000 VND to usd"),
+            ("$2k to vnd", "2000 USD to vnd"),
+            ("rm50 to sgd", "50 MYR to sgd"),
+            ("100 usd to dong", "100 usd to VND"),
+            ("100 baht in usd", "100 THB in usd"),
+        ] {
+            assert_eq!(rewrite_amounts(input), want, "{input}");
+        }
+        // Not money: left exactly as typed.
+        for input in [
+            "2m to ft",
+            "100k",
+            "5 km in miles",
+            "100 usd to eur",
+            "max(1,2)",
+            "2  +  2",
+            "I won 2 games",
+        ] {
+            assert_eq!(rewrite_amounts(input), input, "{input}");
+        }
+    }
+
+    #[test]
+    fn converts_currencies_ecb_does_not_publish() {
+        let ecb = RateTable::parse_ecb(SAMPLE);
+        let er = ExtraRates::parse_er_api(ER_SAMPLE);
+        let convert =
+            |q: &str| crate::calculator::evaluate_with(q, fx_with(ecb.clone(), er.clone(), false));
+        // 2,000,000 VND = 74.07 EUR; ECB's 1.08 USD per EUR wins over ExchangeRate-API's 1.07.
+        for q in [
+            "2m vnd to usd",
+            "2000000 vnd to usd",
+            "2,000,000 vnd to usd",
+            "2 million vnd in usd",
+            "₫2m to usd",
+            "2m dong to usd",
+        ] {
+            let card = convert(q).expect(q);
+            assert_eq!(card.primary, "80.00 USD", "{q}");
+            assert!(
+                card.secondary
+                    .starts_with("Rates by ExchangeRate-API · 4 Dec 2025"),
+                "{q}: {}",
+                card.secondary
+            );
+        }
+        assert_eq!(
+            convert("100k vnd to usd").expect("100k").primary,
+            "4.00 USD"
+        );
+        assert_eq!(
+            convert("100 usd to dong").expect("to dong").primary,
+            "2500000 VND"
+        );
+        // This ECB file has no THB, so ExchangeRate-API's rate fills in.
+        assert_eq!(
+            convert("100 eur to thb").expect("THB").primary,
+            "3780.00 THB"
+        );
+        // Only ECB currencies: still credited to ECB.
+        let ecb_only = convert("100 usd to eur").expect("ecb");
+        assert!(
+            ecb_only.secondary.starts_with("ECB rates"),
+            "{}",
+            ecb_only.secondary
+        );
+        // No ExchangeRate-API file yet: no answer (the app downloads it, then recomputes).
+        assert!(
+            crate::calculator::evaluate_with("2m vnd to usd", fx(ecb.clone(), false)).is_none()
+        );
+        // Metres stay metres.
+        assert_eq!(convert("2m to ft").expect("unit").badge, "UNIT");
     }
 
     #[test]
@@ -465,6 +991,15 @@ mod tests {
         let (xml, table) = fetch_ecb().expect("download");
         assert!(xml.contains("eurofxref"));
         assert!(table.per_eur("USD").is_some());
+    }
+
+    /// Hits the network, so it only runs on request: `cargo test -- --ignored fetches_live`.
+    #[test]
+    #[ignore = "downloads ExchangeRate-API's rates file"]
+    fn fetches_live_er_api_rates() {
+        let (json, rates) = fetch_er_api().expect("download");
+        assert!(json.contains("\"base_code\":\"EUR\""));
+        assert!(rates.per_eur("VND").is_some());
     }
 
     #[test]

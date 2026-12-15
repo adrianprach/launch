@@ -834,26 +834,67 @@ mod imp {
         false
     }
 
+    /// Windows has no Accessibility permission: any app may send keys to normal windows (an
+    /// elevated target is checked per paste).
     pub fn has_post_event_access() -> bool {
-        false
+        cfg!(target_os = "windows")
     }
 
     pub fn request_post_event_access() -> bool {
-        false
+        cfg!(target_os = "windows")
     }
 
+    /// Windows: the foreground window (as an `i32`, see `launch_macos_ffi::foreground`) when
+    /// it isn't Launch's own.
     pub fn frontmost_external_app_pid() -> Option<i32> {
-        None
+        #[cfg(target_os = "windows")]
+        {
+            launch_macos_ffi::foreground::foreground_window()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
     }
 
-    pub fn release_app_focus(_target_pid: Option<i32>) {}
+    /// Windows: gives the window the user was in the focus back.
+    #[allow(unused_variables)]
+    pub fn release_app_focus(target_pid: Option<i32>) {
+        #[cfg(target_os = "windows")]
+        if let Some(window) = target_pid {
+            let _ = launch_macos_ffi::foreground::focus_window(window);
+        }
+    }
 
     pub fn deactivate_if_panel_key() {}
 
     pub fn activate_app_and_wait(_target_pid: Option<i32>) {}
 
+    /// Windows: the clipboard's text (`CF_UNICODETEXT`), for `{clipboard}` placeholders.
     pub fn read_clipboard_text() -> Option<String> {
-        None
+        #[cfg(target_os = "windows")]
+        {
+            const CF_UNICODETEXT: u32 = 13;
+            let bytes = launch_macos_ffi::clipboard::read(|formats, read| {
+                formats
+                    .iter()
+                    .any(|f| f.id == CF_UNICODETEXT)
+                    .then(|| read(CF_UNICODETEXT, 4 * 1024 * 1024))
+                    .flatten()
+            })??;
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .take_while(|u| *u != 0)
+                .collect();
+            Some(String::from_utf16_lossy(&units)).filter(|s| !s.is_empty())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
     }
 
     pub fn write_expanded_to_pasteboard(

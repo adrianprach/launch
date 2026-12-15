@@ -7,6 +7,7 @@ pub mod dictionary;
 pub mod emoji;
 pub mod stardict;
 mod timezones;
+pub mod windows_apps;
 
 pub use apps::AppCatalog;
 pub use calendar::{CalendarOptions, parse_duration_minutes, parse_until_time};
@@ -107,6 +108,159 @@ mod tests {
         assert_eq!(
             clock("now - half an hour").expect("half").primary,
             "14:00 · Friday, November 27, 2026"
+        );
+    }
+
+    #[test]
+    fn time_span_between_two_clock_times() {
+        let span = clock("10am to 17:00").expect("10am to 17:00");
+        assert_eq!(span.primary, "7h");
+        assert_eq!(span.secondary, "10:00 → 17:00 · 7 hours");
+        assert_eq!(span.badge, "DURATION");
+        assert_eq!(span.alt_copy_value.as_deref(), Some("7"));
+        for q in [
+            "10am - 5pm",
+            "10am-5pm",
+            "10:00–17:00",
+            "from 10am to 5 pm",
+            "10 AM until 5 PM",
+            "between 10am and 5pm",
+            "hours between 10am and 5pm",
+            "how long from 10am to 5pm",
+            "10 to 5pm",
+            "10am to 5",
+            "10am to 17",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, "7h", "{q}");
+        }
+
+        let half = clock("9:15am to 5:45pm").expect("minutes");
+        assert_eq!(half.primary, "8h 30m");
+        assert_eq!(half.alt_copy_value.as_deref(), Some("8.5"));
+
+        let night = clock("5 pm to 1am").expect("overnight");
+        assert_eq!(night.primary, "8h");
+        assert!(
+            night.secondary.ends_with("overnight"),
+            "{}",
+            night.secondary
+        );
+        assert_eq!(clock("11pm to 2").expect("bare end").primary, "3h");
+        assert_eq!(clock("noon to midnight").expect("words").primary, "12h");
+        assert_eq!(clock("9am to 9:20am").expect("short").primary, "20m");
+        assert_eq!(
+            clock("9am to 9:20am")
+                .expect("short")
+                .alt_copy_value
+                .as_deref(),
+            Some("0.33")
+        );
+    }
+
+    #[test]
+    fn time_span_from_now_here_and_in_another_city() {
+        // fixed_now is 14:30 in Adelaide (UTC+10:30), so 11:00 in Phnom Penh (UTC+7).
+        let soon = clock("now to 15:00").expect("now to 15:00");
+        assert_eq!(soon.badge, "DURATION");
+        assert_eq!(soon.primary, "30m");
+        assert_eq!(soon.secondary, "Now 14:30 → 15:00 · 0.5 hours");
+        for q in [
+            "now to 3pm",
+            "now until 15:00",
+            "until 3pm",
+            "from now to 15:00",
+            "now - 15:00",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, "30m", "{q}");
+        }
+
+        let pp = clock("now to 15:00 in pp").expect("now to 15:00 in pp");
+        assert_eq!(pp.badge, "DURATION");
+        assert_eq!(pp.primary, "4h");
+        assert_eq!(
+            pp.secondary,
+            "Now 11:00 → 15:00 · 4 hours · Phnom Penh time"
+        );
+        assert_eq!(
+            clock("until 3pm in phnom penh")
+                .expect("until in city")
+                .primary,
+            "4h"
+        );
+
+        // Past the time today: it counts to tomorrow's.
+        let late = clock("now to 9am").expect("tomorrow");
+        assert_eq!(late.primary, "18h 30m");
+        assert!(late.secondary.ends_with("tomorrow"), "{}", late.secondary);
+
+        // Question forms count from now.
+        for q in [
+            "how long until 15:00",
+            "time until 3pm",
+            "time to 15:00",
+            "minutes until 15:00",
+        ] {
+            assert_eq!(clock(q).expect(q).primary, "30m", "{q}");
+        }
+        assert_eq!(
+            clock("how long until 3pm in pp")
+                .expect("question in city")
+                .primary,
+            "4h"
+        );
+        let since = clock("15:00 to now").expect("since");
+        assert!(
+            since.secondary.ends_with("since yesterday"),
+            "{}",
+            since.secondary
+        );
+
+        // The other end can name a day: fixed_now is a Friday, so "friday 9am" is next week's.
+        assert_eq!(
+            clock("now to 15:00 tomorrow").expect("time day").primary,
+            "1d 30m"
+        );
+        assert_eq!(
+            clock("now to tomorrow 3pm").expect("day time").primary,
+            "1d 30m"
+        );
+        let friday = clock("now to friday 9am").expect("weekday");
+        assert_eq!(friday.primary, "6d 18h 30m");
+        assert!(
+            friday.secondary.contains("Fri Dec 4 09:00"),
+            "{}",
+            friday.secondary
+        );
+        assert_eq!(
+            clock("friday 9am to now").expect("since weekday").primary,
+            "5h 30m"
+        );
+        assert_eq!(
+            clock("until 15:00 tomorrow in pp")
+                .expect("day in city")
+                .primary,
+            "1d 4h"
+        );
+
+        // A span between two fixed times is the same length anywhere.
+        assert_eq!(clock("9am to 5pm in london").expect("place").primary, "8h");
+    }
+
+    #[test]
+    fn time_span_leaves_other_queries_alone() {
+        // Two bare numbers stay maths; clock arithmetic and dates still work.
+        assert!(clock("9-5").is_none());
+        assert!(clock("9 to 5").is_none());
+        assert_eq!(
+            clock("5pm - 3h").expect("arithmetic").primary,
+            "14:00 · Friday, November 27, 2026"
+        );
+        assert!(clock("2026-12-25").is_none_or(|c| c.badge != "DURATION"));
+        assert_eq!(
+            evaluate_answer_at("9-5", &fixed_now())
+                .expect("maths")
+                .primary,
+            "4"
         );
     }
 

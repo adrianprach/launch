@@ -314,14 +314,24 @@ fn index() -> &'static Index {
             .map(|n| n.as_str().to_owned())
             .collect();
         let dir = zoneinfo_dir();
-        let read = |file: &str| {
+        let read = |file: &str, bundled: &str| {
             dir.as_ref()
                 .and_then(|d| std::fs::read_to_string(d.join(file)).ok())
-                .unwrap_or_default()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| bundled.to_owned())
         };
-        build_index(&names, &read("iso3166.tab"), &read("zone.tab"))
+        build_index(
+            &names,
+            &read("iso3166.tab", BUNDLED_ISO3166_TAB),
+            &read("zone.tab", BUNDLED_ZONE_TAB),
+        )
     })
 }
+
+/// Copies of tzdb's `iso3166.tab` and `zone.tab` (public domain, tzdata 2026f), used when the
+/// system has no zoneinfo directory (Windows) so country and city lookups still work there.
+const BUNDLED_ISO3166_TAB: &str = include_str!("../data/tzdb/iso3166.tab");
+const BUNDLED_ZONE_TAB: &str = include_str!("../data/tzdb/zone.tab");
 
 fn zoneinfo_dir() -> Option<PathBuf> {
     let env = std::env::var_os("TZDIR").map(PathBuf::from);
@@ -1221,6 +1231,21 @@ mod tests {
             names,
             ["Honolulu", "Los Angeles", "Denver", "Chicago", "New York"]
         );
+    }
+
+    #[test]
+    fn bundled_tables_cover_countries_and_cities_without_a_zoneinfo_dir() {
+        let names: Vec<String> = jiff::tz::db()
+            .available()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+        let idx = build_index(&names, BUNDLED_ISO3166_TAB, BUNDLED_ZONE_TAB);
+        match resolve_in(&idx, "usa", ts("2026-12-09T12:00:00Z")) {
+            Some(Place::Many { zones, .. }) => assert!(zones.len() >= 4, "{zones:?}"),
+            other => panic!("usa: {other:?}"),
+        }
+        assert_eq!(one(&idx, "phnom penh").name, "Asia/Phnom_Penh");
+        assert_eq!(one(&idx, "germany").name, "Europe/Berlin");
     }
 
     #[test]

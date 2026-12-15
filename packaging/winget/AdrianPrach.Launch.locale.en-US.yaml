@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: AdrianPrach.Launch
+PackageVersion: 0.5.1
+PackageLocale: en-US
+Publisher: Launch Contributors
+PublisherUrl: https://github.com/adrianprach/launch
+PublisherSupportUrl: https://github.com/adrianprach/launch/issues
+PackageName: Launch
+PackageUrl: https://github.com/adrianprach/launch
+License: MIT
+LicenseUrl: https://github.com/adrianprach/launch/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Launch Contributors
+ShortDescription: A small, fast, local-only launcher written in Rust.
+Description: >-
+  Launch is a keyboard launcher written in Rust with Rune: app search, calculator and
+  currency, world clock, clipboard history, snippets, quicklinks, notes, System Monitor,
+  Open Ports and media controls. No account, no sync, no telemetry; the only network
+  calls are the opt-in currency rates and Quick AI.
+Moniker: launch
+Tags:
+  - launcher
+  - productivity
+  - clipboard-manager
+  - snippets
+  - calculator
+ReleaseNotesUrl: https://github.com/adrianprach/launch/releases/tag/v0.5.1
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

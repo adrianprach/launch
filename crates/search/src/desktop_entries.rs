@@ -34,6 +34,9 @@ pub struct DesktopEntry {
     pub is_application: bool,
     /// The window class the app's windows carry, when it differs from the desktop-file ID.
     pub startup_wm_class: Option<String>,
+    /// `DBusActivatable=true`: the app is started with `org.freedesktop.Application.Activate`
+    /// on the bus name of its desktop-file ID rather than its `Exec` line.
+    pub dbus_activatable: bool,
 }
 
 impl DesktopEntry {
@@ -85,6 +88,7 @@ impl DesktopEntry {
             not_show_in: list("NotShowIn"),
             is_application: raw.get("Type").is_some_and(|t| *t == "Application"),
             startup_wm_class: get("StartupWMClass").filter(|s| !s.is_empty()),
+            dbus_activatable: flag("DBusActivatable"),
         })
     }
 

@@ -56,7 +56,7 @@ const SCHEDULE_PAD: f32 = 10.0;
 const SCHEDULE_INNER_GAP: f32 = 4.0;
 /// Height of the panel's content below its top padding with the default widgets but no sound row
 /// (Schedule shows its compact empty/status height).
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, target_os = "macos"))]
 const PANEL_CONTENT_H: f32 = CARD_H
     + CHIPS_H
     + (SCHEDULE_PAD + SCHEDULE_HEADER_H + 6.0 + SCHEDULE_ROW_H + SCHEDULE_PAD)
@@ -308,6 +308,8 @@ const BRIGHTNESS_REPLY_SECS: f64 = 1.5;
 /// Why the brightness slider is off when nothing answered.
 const NO_BRIGHTNESS_HINT: &str = if cfg!(target_os = "linux") {
     "No backlight"
+} else if cfg!(target_os = "windows") {
+    "No DDC/CI or panel control"
 } else {
     "Needs BetterDisplay"
 };
@@ -664,13 +666,13 @@ fn focus_row_in(rows: &[Vec<usize>], idx: usize) -> Option<(usize, usize)> {
 }
 
 /// Moves keyboard focus with the default widgets and no sound row, in a wide panel.
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, target_os = "macos"))]
 pub fn move_focus(idx: usize, dx: i32, dy: i32) -> usize {
     move_focus_for(idx, dx, dy, false, false)
 }
 
 /// Moves keyboard focus with the default widgets, `media` choosing whether the sound row shows.
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, target_os = "macos"))]
 fn move_focus_for(idx: usize, dx: i32, dy: i32, vertical: bool, media: bool) -> usize {
     let mut settings = NotchSettings::default();
     settings.set_widget_shown(NotchWidget::Sound, media);
@@ -1498,7 +1500,8 @@ impl NotchState {
         if let (Some(host), Some(_placement)) = (&self.host, self.placement) {
             // On Linux the layer surface is made again on every show with no output named, so
             // the compositor puts it on the focused monitor (the one `refresh_displays` sized).
-            #[cfg(not(target_os = "linux"))]
+            // On Windows the island is on the primary display, Rune's default target.
+            #[cfg(target_os = "macos")]
             host.set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::MacOS(
                 _placement.display_id,
             )));
@@ -1717,9 +1720,10 @@ impl NotchState {
         }
         self.expanded = Some(by);
         self.focus = self.first_focus();
-        self.keyboard_focus = by == OpenedBy::Hotkey;
+        // The Windows island never takes keys (see `notch_host::install`): no focus ring there.
+        self.keyboard_focus = by == OpenedBy::Hotkey && !cfg!(target_os = "windows");
         self.hover_due = None;
-        if by == OpenedBy::Hotkey
+        if self.keyboard_focus
             && let Some(host) = &self.host
         {
             host.request_keys();
@@ -2911,7 +2915,7 @@ fn now_playing_card(s: &NotchState, nc: &NotchColors) -> Option<El> {
         Lookup::Track(t) => t,
     };
 
-    let art = if s.has_artwork && track.player == Player::Music {
+    let art = if s.has_artwork && track.player.local_artwork() {
         el().size(ART, ART)
             .shrink()
             .radius(9.0)
@@ -2926,6 +2930,8 @@ fn now_playing_card(s: &NotchState, nc: &NotchColors) -> Option<El> {
         .collect::<Vec<_>>()
         .join(" — ");
     let source = match track.via {
+        // A Windows media session: the app's own name says it.
+        Some(app) if track.player == Player::Session => app.to_owned(),
         Some(browser) => format!("{} · {browser}", track.player.label()),
         None => track.player.label().to_owned(),
     };
@@ -3163,10 +3169,11 @@ pub fn notch_view(s: &NotchState, cx: &mut rune::Cx<NotchState>) -> El {
             .items_start()
             .child(row().w_full().justify_center().child(shape_el(s))),
     };
-    // macOS reports hover through an AppKit tracking area (`notch_host::install`); Linux has
-    // none, so the overlay's own pointer enter/leave drives it: leaving an open panel closes it
+    // macOS reports hover through an AppKit tracking area (`notch_host::install`); Linux and
+    // Windows have none, so the overlay's own pointer enter/leave drives it (Windows sends
+    // pointer moves to a topmost window that isn't focused): leaving an open panel closes it
     // after the same grace period.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let shape = shape.on_hover_change(|s: &mut NotchState, inside, tx| s.set_hover(inside, tx));
     if !s.scene_backdrop {
         return shape;
@@ -3706,7 +3713,7 @@ mod tests {
         assert_eq!(s.shape.w, 188.0 + 2.0 * TOAST_WING);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn linux_panel_has_no_schedule_widget() {
         let s = NotchSettings::default();
@@ -4177,8 +4184,8 @@ mod tests {
         assert!(rt.state.expanded.is_none());
     }
 
-    /// The macOS panel layout, which has the Schedule row (not on Linux).
-    #[cfg(not(target_os = "linux"))]
+    /// The macOS panel layout, which has the Schedule row (not on Linux or Windows).
+    #[cfg(target_os = "macos")]
     mod macos_layout {
         use super::*;
 

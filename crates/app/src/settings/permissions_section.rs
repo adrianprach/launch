@@ -3,6 +3,8 @@
 //!
 //! Linux has no per-app permissions to grant: what works depends on the compositor. There the
 //! section is a status page instead (`render_linux_status`), and nothing asks for a password.
+//! Windows has no such permissions either; it gets its own status page
+//! (`render_windows_status`).
 
 use launch_macos_ffi::CalendarAccess;
 use launch_snippets::{
@@ -33,10 +35,33 @@ pub(super) const KEYWORDS: &[&str] = &[
     "status",
     "wayland",
     "hyprland",
+    "windows",
+    "administrator",
 ];
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(super) const ROW_LABELS: &[&str] = &["Accessibility", "Input Monitoring", "Calendar"];
+#[cfg(target_os = "windows")]
+pub(super) const ROW_LABELS: &[&str] = &WINDOWS_LABELS;
+
+/// The Windows status rows, `(key, label)`, in display order (`render_windows_status`).
+const WINDOWS_ROWS: [(&str, &str); 4] = [
+    ("status-clipboard", "Clipboard history"),
+    ("status-paste", "Paste into apps"),
+    ("status-snippet-keywords", "Snippet keywords"),
+    ("status-calendar", "Calendar"),
+];
+
+#[cfg(target_os = "windows")]
+const WINDOWS_LABELS: [&str; WINDOWS_ROWS.len()] = {
+    let mut out = [""; WINDOWS_ROWS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = WINDOWS_ROWS[i].1;
+        i += 1;
+    }
+    out
+};
 #[cfg(target_os = "linux")]
 pub(super) const ROW_LABELS: &[&str] = &LINUX_LABELS;
 
@@ -80,7 +105,10 @@ impl SettingsState {
     /// its list in System Settings (the first time, with a system prompt), so the user only has
     /// to switch them on; then the first pane still missing is opened.
     pub(crate) fn request_all_permissions(&mut self) {
-        if cfg!(test) || rune::is_headless() || cfg!(target_os = "linux") {
+        if cfg!(test)
+            || rune::is_headless()
+            || cfg!(any(target_os = "linux", target_os = "windows"))
+        {
             return;
         }
         if !has_post_event_access() {
@@ -137,6 +165,8 @@ fn permission_row(
 pub(super) fn render_permissions_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     if cfg!(target_os = "linux") {
         render_linux_status(s, &linux_facts(), p)
+    } else if cfg!(target_os = "windows") {
+        render_windows_status(s, p)
     } else {
         render_macos_permissions(s, p)
     }
@@ -288,10 +318,17 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
             "Your compositor's key binding reaches Launch.",
             ("Working", p.success),
         )
-    } else {
+    } else if facts.hyprland {
         (
             "Bind a key to `launch --toggle` in your compositor (also `--clipboard`, \
              `--snippets`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd(\"launch --toggle\"))",
+            ("Not used yet", p.text_muted),
+        )
+    } else {
+        (
+            "GNOME 48 and later ask once to allow Launch's shortcuts. Otherwise add one in \
+             Settings → Keyboard → Custom Shortcuts that runs `launch --toggle` (the installer \
+             does this for you).",
             ("Not used yet", p.text_muted),
         )
     };
@@ -304,8 +341,9 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
         )
     } else {
         (
-            "This compositor doesn't share the clipboard with apps (no data-control protocol).",
-            ("Unavailable", p.warning),
+            "This desktop (GNOME) doesn't share each copy with apps, so Launch saves what's on \
+             the clipboard each time it opens. Copies replaced before then aren't kept.",
+            ("When Launch opens", p.text_muted),
         )
     };
     let (paste, open_apps) = if facts.hyprland {
@@ -326,8 +364,8 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
                 ("Copy only", p.text_muted),
             ),
             (
-                "Opening apps needs Hyprland for now.",
-                ("Unavailable", p.warning),
+                "Your session's systemd starts the apps you pick.",
+                ("Via systemd", p.success),
             ),
         )
     };
@@ -366,6 +404,63 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
         text(
             "Linux has no per-app permission prompts like macOS: what Launch can do depends on \
              your compositor, and none of it needs your password.",
+        )
+        .font(TextStyle::new(11.5, 400.0).lh(17.0))
+        .color(p.text_faint)
+        .wrap()
+        .w_full()
+        .min_w(0.0),
+    );
+
+    vec![group_with("Status", None, None, card, p), hint]
+}
+
+/// Windows: nothing to allow; one row per capability saying what works.
+fn render_windows_status(s: &SettingsState, p: &Palette) -> Vec<El> {
+    let clipboard = if s.prefs.clipboard_enabled {
+        (
+            "Windows tells Launch about each copy. Copies that password managers mark as \
+             private are skipped while Skip concealed & transient items is on.",
+            ("Available", p.success),
+        )
+    } else {
+        ("Turned off in Clipboard History.", ("Off", p.text_muted))
+    };
+    let states: [(&str, (&str, rune::Color)); WINDOWS_ROWS.len()] = [
+        clipboard,
+        (
+            "Launch sends Ctrl+V to the window you were using. Apps running as administrator \
+             don't accept keys from Launch: there the item is copied and you paste it yourself.",
+            ("Available", p.success),
+        ),
+        (
+            "Typed keywords don't expand on Windows yet. Run snippets from the Snippets view.",
+            ("Not on Windows yet", p.text_muted),
+        ),
+        (
+            "My Schedule reads the macOS calendar; Windows calendars aren't supported yet.",
+            ("Not yet", p.text_muted),
+        ),
+    ];
+    let rows = WINDOWS_ROWS
+        .iter()
+        .zip(states)
+        .map(|(&(key, label), (hint, (pill, color)))| {
+            setting_row(
+                label,
+                Some(hint.to_owned()),
+                row().key(key).center_y().child(status_pill(pill, color, p)),
+                true,
+                p,
+            )
+        })
+        .collect();
+    let card = settings_card("permissions-status-card", rows, p);
+
+    let hint = col().w_full().px(2.0).child(
+        text(
+            "Windows has no per-app permission prompts like macOS: clipboard history and \
+             pasting work without any setup.",
         )
         .font(TextStyle::new(11.5, 400.0).lh(17.0))
         .color(p.text_faint)

@@ -239,7 +239,7 @@ pub enum SystemCommand {
     EmptyTrash,
     QuitAllApps,
     HideAllApps,
-    /// Lock the screen (Linux: through logind or hyprlock).
+    /// Lock the screen (Linux: through logind or hyprlock; Windows: `LockWorkStation`).
     LockScreen,
 }
 
@@ -249,14 +249,14 @@ impl SystemCommand {
         self.ends_session()
     }
 
-    /// Ends the session or turns the machine off. macOS asks first itself; on Linux Launch
-    /// asks for a second ↵ instead.
+    /// Ends the session or turns the machine off. macOS asks first itself; on Linux and
+    /// Windows Launch asks for a second ↵ instead.
     pub const fn ends_session(self) -> bool {
         matches!(self, Self::LogOut | Self::Restart | Self::ShutDown)
     }
 
-    /// Linux asks for a second ↵ before running it: the session-ending commands, and Quit All
-    /// Apps (it closes every window at once).
+    /// Linux (and Windows, which doesn't ask either) asks for a second ↵ before running it:
+    /// the session-ending commands, and Quit All Apps (it closes every window at once).
     pub const fn confirms_on_linux(self) -> bool {
         self.ends_session() || matches!(self, Self::QuitAllApps)
     }
@@ -268,6 +268,7 @@ impl SystemCommand {
             Self::ShutDown => "Shut Down…",
             Self::Sleep => "Sleep",
             Self::ScreenSaver => "Start Screen Saver",
+            Self::EmptyTrash if cfg!(target_os = "windows") => "Empty Recycle Bin",
             Self::EmptyTrash => "Empty Trash",
             Self::QuitAllApps => "Quit All Apps",
             Self::HideAllApps => "Hide All Apps",
@@ -889,13 +890,39 @@ pub fn default_clipboard_blacklist() -> Vec<String> {
 }
 
 /// Where apps are discovered: `.app` bundle folders on macOS, the XDG `applications`
-/// directories (`.desktop` entries) on Linux.
+/// directories (`.desktop` entries) on Linux, the Start Menu `Programs` folders (`.lnk`
+/// shortcuts) on Windows.
 pub fn default_app_search_paths() -> Vec<PathBuf> {
     if cfg!(target_os = "linux") {
         xdg_application_dirs()
+    } else if cfg!(target_os = "windows") {
+        windows_start_menu_dirs_from(
+            std::env::var("ProgramData").ok().as_deref(),
+            std::env::var("APPDATA").ok().as_deref(),
+        )
     } else {
         macos_app_search_paths()
     }
+}
+
+/// `Programs` in the all-users Start Menu (`%ProgramData%`) then the user's (`%APPDATA%`).
+pub fn windows_start_menu_dirs_from(
+    program_data: Option<&str>,
+    appdata: Option<&str>,
+) -> Vec<PathBuf> {
+    [program_data, appdata]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|root| {
+            PathBuf::from(root)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+        })
+        .collect()
 }
 
 /// `$XDG_DATA_HOME/applications` then each `$XDG_DATA_DIRS/applications`, in precedence order.
@@ -1091,7 +1118,13 @@ impl Default for UserPrefs {
             clipboard_enabled: true,
             clipboard_max_items: 500,
             clipboard_retention_days: 30,
-            launcher_shortcut: "alt+space".to_owned(),
+            // Alt+Space opens the window menu on Windows (and PowerToys Run uses it).
+            launcher_shortcut: if cfg!(target_os = "windows") {
+                "ctrl+space"
+            } else {
+                "alt+space"
+            }
+            .to_owned(),
             clipboard_shortcut: "alt+shift+v".to_owned(),
             snippets_shortcut: "alt+shift+s".to_owned(),
             snippets_expansion_enabled: true,
@@ -1654,6 +1687,29 @@ mod prefs_tests {
     fn temp_dir(label: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("launch-core-{label}-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn windows_start_menu_dirs_come_from_program_data_then_appdata() {
+        let programs = |root: &str| {
+            PathBuf::from(root)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+        };
+        assert_eq!(
+            windows_start_menu_dirs_from(Some(r" C:\ProgramData "), Some(r"C:\Users\me\AppData")),
+            vec![
+                programs(r"C:\ProgramData"),
+                programs(r"C:\Users\me\AppData")
+            ]
+        );
+        assert_eq!(
+            windows_start_menu_dirs_from(Some(r"C:\ProgramData"), Some("  ")),
+            vec![programs(r"C:\ProgramData")]
+        );
+        assert!(windows_start_menu_dirs_from(None, None).is_empty());
     }
 
     fn make_item(id: &str, kind: ItemKind) -> SearchItem {
@@ -2287,8 +2343,9 @@ mod prefs_tests {
 pub struct DataDir;
 
 /// Where data lives without `LAUNCH_DATA_DIR`: `~/Library/Application Support/Launch` on
-/// macOS, `$XDG_DATA_HOME/launch` (`~/.local/share/launch`) on Linux.
-#[cfg(not(target_os = "linux"))]
+/// macOS, `$XDG_DATA_HOME/launch` (`~/.local/share/launch`) on Linux, `%APPDATA%\Launch`
+/// on Windows (there `home` is `%APPDATA%`, see [`home_dir_env`]).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn default_data_dir(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Application Support")
@@ -2302,9 +2359,25 @@ fn default_data_dir(home: &Path) -> PathBuf {
         .join("launch")
 }
 
+#[cfg(target_os = "windows")]
+fn default_data_dir(appdata: &Path) -> PathBuf {
+    appdata.join("Launch")
+}
+
+/// The base folder handed to [`default_data_dir`] / [`default_clipboard_dir`]: `HOME` on
+/// macOS and Linux, `APPDATA` (the roaming profile folder) on Windows.
+fn home_dir_env() -> Option<String> {
+    if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok()
+    } else {
+        std::env::var("HOME").ok()
+    }
+}
+
 /// Clipboard history without `LAUNCH_DATA_DIR`: `~/Library/Logs/Launch/clipboard` on macOS,
-/// `$XDG_STATE_HOME/launch/clipboard` (`~/.local/state/launch/clipboard`) on Linux.
-#[cfg(not(target_os = "linux"))]
+/// `$XDG_STATE_HOME/launch/clipboard` (`~/.local/state/launch/clipboard`) on Linux,
+/// `%APPDATA%\Launch\clipboard` on Windows.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn default_clipboard_dir(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Logs")
@@ -2318,6 +2391,11 @@ fn default_clipboard_dir(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".local/state"))
         .join("launch")
         .join("clipboard")
+}
+
+#[cfg(target_os = "windows")]
+fn default_clipboard_dir(appdata: &Path) -> PathBuf {
+    appdata.join("Launch").join("clipboard")
 }
 
 impl DataDir {
@@ -2335,7 +2413,7 @@ impl DataDir {
 
     pub fn resolve() -> PathBuf {
         let override_dir = std::env::var("LAUNCH_DATA_DIR").ok();
-        let home = std::env::var("HOME").ok();
+        let home = home_dir_env();
         Self::resolve_from(override_dir.as_deref(), home.as_deref())
     }
 
@@ -2359,7 +2437,7 @@ impl DataDir {
     /// Resolves Launch's clipboard log directory from the current process environment.
     pub fn resolve_clipboard() -> PathBuf {
         let override_dir = std::env::var("LAUNCH_DATA_DIR").ok();
-        let home = std::env::var("HOME").ok();
+        let home = home_dir_env();
         Self::resolve_clipboard_from(override_dir.as_deref(), home.as_deref())
     }
 }
@@ -2409,7 +2487,21 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    fn data_dir_falls_back_to_appdata_launch() {
+        let appdata = r"C:\Users\u\AppData\Roaming";
+        assert_eq!(
+            DataDir::resolve_from(None, Some(appdata)),
+            Path::new(appdata).join("Launch")
+        );
+        assert_eq!(
+            DataDir::resolve_clipboard_from(None, Some(appdata)),
+            Path::new(appdata).join("Launch").join("clipboard")
+        );
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     fn data_dir_falls_back_to_macos_application_support_launch() {
         let resolved = DataDir::resolve_from(Some("   "), Some("/Users/example"));
         assert_eq!(

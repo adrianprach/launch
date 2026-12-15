@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+# Placeholders to fill per release:
+#   InstallerSha256  the Launch-<version>-windows-x86_64.msi line of SHA256SUMS-windows.txt
+#   ProductCode      the MSI's ProductCode (new for every build: `wingetcreate` fills it,
+#                    or read the Property table with Orca)
+#   ReleaseDate      the release day, YYYY-MM-DD
+# UpgradeCode is fixed in crates/app/wix/main.wxs and must not change.
+PackageIdentifier: AdrianPrach.Launch
+PackageVersion: 0.5.1
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.19045.0
+InstallerType: wix
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+# ReleaseDate: YYYY-MM-DD
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/adrianprach/launch/releases/download/v0.5.1/Launch-0.5.1-windows-x86_64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    ProductCode: "{00000000-0000-0000-0000-000000000000}"
+    AppsAndFeaturesEntries:
+      - DisplayName: Launch
+        Publisher: Launch Contributors
+        ProductCode: "{00000000-0000-0000-0000-000000000000}"
+        UpgradeCode: "{99ED319B-9C44-4588-B133-081FC33651F8}"
+ManifestType: installer
+ManifestVersion: 1.10.0

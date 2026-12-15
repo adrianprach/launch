@@ -1,0 +1,6 @@
+# Keep LF in every working tree, Windows included: rustfmt, include_str! data (themes, tzdb
+# tables) and the shell scripts all expect it. Git for Windows otherwise checks out CRLF.
+* text=auto eol=lf
+*.ico binary
+*.icns binary
+*.png binary

@@ -168,3 +168,199 @@ jobs:
               target/release/Launch-*.dmg \
               target/release/Launch-*.zip \
               target/release/SHA256SUMS.txt
+
+  # Windows x86_64: portable ZIP and per-user MSI (cargo-wix, crates/app/wix/main.wxs), built
+  # alongside the macOS job. Authenticode signing runs only when its secrets are set.
+  windows:
+    runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Runners default to core.autocrlf=true; keep LF so rustfmt and include_str! data match.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read version and verify tag
+        id: meta
+        run: |
+          $inSection = $false
+          $version = $null
+          foreach ($line in Get-Content Cargo.toml) {
+              if ($line -match '^\[workspace\.package\]') { $inSection = $true; continue }
+              if ($inSection -and $line -match '^\[') { break }
+              if ($inSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if (-not $version) {
+              Write-Output "::error::Could not read [workspace.package] version from Cargo.toml"
+              exit 1
+          }
+          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+              $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
+              if ($tagVersion -ne $version) {
+                  Write-Output "::error::Tag version '$tagVersion' does not match Cargo.toml version '$version'"
+                  exit 1
+              }
+          }
+          # MSI ProductVersion is numeric only (major.minor.build): drop any -pre suffix.
+          $msiVersion = ($version -split '-', 2)[0]
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (lean release feature set)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (with headless tooling feature)
+        run: cargo clippy --workspace --all-targets --features launch-app/tooling -- -D warnings
+
+      - name: Workspace release tests
+        run: |
+          $dataDir = Join-Path $env:RUNNER_TEMP "launch-test-data"
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $env:LAUNCH_DATA_DIR = $dataDir
+          cargo test --workspace --release
+          exit $LASTEXITCODE
+
+      - name: Build launch.exe
+        run: cargo build --release -p launch-app
+
+      # Optional Authenticode signing. Set the repository secrets WINDOWS_CERT_PFX_BASE64 (the
+      # .pfx, base64) and WINDOWS_CERT_PASSWORD, and optionally WINDOWS_TIMESTAMP_URL. Without
+      # them the release ships unsigned (SmartScreen will warn on first run).
+      - name: Configure Windows code signing
+        id: signing
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrEmpty($env:WINDOWS_CERT_PASSWORD)) {
+              Write-Output "::warning::Windows signing secrets (WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD) are not set; the Windows release is unsigned."
+              "signed=false" >> $env:GITHUB_OUTPUT
+              exit 0
+          }
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+              Write-Output "::error::Signing secrets are set but signtool.exe was not found in the Windows SDK."
+              exit 1
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "launch-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          $timestamp = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
+          "LAUNCH_SIGNTOOL=$signtool" >> $env:GITHUB_ENV
+          "LAUNCH_SIGN_PFX=$pfx" >> $env:GITHUB_ENV
+          "LAUNCH_SIGN_TIMESTAMP=$timestamp" >> $env:GITHUB_ENV
+          "signed=true" >> $env:GITHUB_OUTPUT
+
+      - name: Sign launch.exe
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          & $env:LAUNCH_SIGNTOOL sign /f $env:LAUNCH_SIGN_PFX /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr $env:LAUNCH_SIGN_TIMESTAMP /td SHA256 target\release\launch.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:LAUNCH_SIGNTOOL verify /pa target\release\launch.exe
+          exit $LASTEXITCODE
+
+      - name: Package portable ZIP
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $stage = Join-Path $env:RUNNER_TEMP "Launch-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\launch.exe, README.md, LICENSE -Destination $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "target\release\Launch-$version-windows-x86_64.zip" -Force
+
+      # cargo-wix drives WiX Toolset v3 (candle.exe / light.exe), which newer runner images
+      # no longer preinstall.
+      - name: Install WiX Toolset v3 and cargo-wix
+        run: |
+          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
+              $bin = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset v3*\bin\candle.exe" -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+              if (-not $bin) {
+                  choco install wixtoolset --version 3.14.1 -y --no-progress
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  $bin = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset v3*\bin\candle.exe" | Select-Object -First 1
+              }
+              $bin.DirectoryName >> $env:GITHUB_PATH
+          }
+          cargo install cargo-wix --version 0.3.9 --locked
+          exit $LASTEXITCODE
+
+      - name: Build MSI
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          cargo wix --package launch-app --no-build --nocapture `
+              --install-version "${{ steps.meta.outputs.msi_version }}" `
+              --output "target\release\Launch-$version-windows-x86_64.msi"
+          exit $LASTEXITCODE
+
+      - name: Sign MSI
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $msi = "target\release\Launch-${{ steps.meta.outputs.version }}-windows-x86_64.msi"
+          & $env:LAUNCH_SIGNTOOL sign /f $env:LAUNCH_SIGN_PFX /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr $env:LAUNCH_SIGN_TIMESTAMP /td SHA256 $msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:LAUNCH_SIGNTOOL verify /pa $msi
+          exit $LASTEXITCODE
+
+      - name: Remove signing certificate
+        if: always()
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "launch-signing.pfx")
+
+      - name: Windows checksums
+        run: |
+          Set-Location target\release
+          $lines = Get-ChildItem "Launch-*-windows-*.zip", "Launch-*-windows-*.msi" | Sort-Object Name | ForEach-Object {
+              "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          }
+          [IO.File]::WriteAllLines("$PWD\SHA256SUMS-windows.txt", [string[]]$lines)
+          Get-Content SHA256SUMS-windows.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-windows-release
+          path: |
+            target/release/Launch-*-windows-*.zip
+            target/release/Launch-*-windows-*.msi
+            target/release/SHA256SUMS-windows.txt
+
+  # Adds the Windows files to the GitHub Release the macOS job created for this tag.
+  windows-publish:
+    needs: [release, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: launch-windows-release
+          path: windows-release
+
+      - name: Upload Windows files to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${{ needs.windows.outputs.signed }}" != "true" ]]; then
+              echo "::warning::The Windows release files are unsigned (Windows signing secrets not configured)."
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber windows-release/*

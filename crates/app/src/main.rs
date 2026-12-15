@@ -1,11 +1,13 @@
 mod ai_view;
 mod answer_card;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;
 mod clipboard_view;
 mod currency_rates;
+#[cfg(target_os = "linux")]
+mod desktop_launch;
 mod desktop_theme;
 mod dictionary_view;
 mod emoji_view;
@@ -25,6 +27,7 @@ mod ports_view;
 mod process_view;
 mod processes;
 mod quicklinks_view;
+mod quit_guard;
 mod raycast_import;
 mod schedule_view;
 mod settings;
@@ -37,6 +40,8 @@ mod theme;
 mod tray_glyph;
 mod updates;
 mod url_open;
+#[cfg(target_os = "windows")]
+mod windows_icons;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -49,7 +54,7 @@ use std::time::Instant;
 
 use jiff::ZonedDateTime;
 use launch_ai::AiConversationStore;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use launch_clipboard::post_cmd_v_delayed;
 use launch_clipboard::{
     ClipboardConfig, ClipboardFilter, ClipboardItem, ClipboardKind, ClipboardStore,
@@ -390,7 +395,7 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Moon,
         tile_idx: hypr_view::HYPR_TILE,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     BuiltinCommandMeta {
         id: "system:lock-screen",
         title: "Lock Screen",
@@ -401,10 +406,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:log-out",
         title: "Log Out",
-        subtitle: if cfg!(target_os = "linux") {
-            "End this desktop session"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Log out of the current macOS account"
+        } else {
+            "End this desktop session"
         },
         glyph: icons::Glyph::LogOut,
         tile_idx: 3,
@@ -412,10 +417,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:restart",
         title: "Restart",
-        subtitle: if cfg!(target_os = "linux") {
-            "Restart this computer"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Restart this Mac"
+        } else {
+            "Restart this computer"
         },
         glyph: icons::Glyph::Restart,
         tile_idx: 3,
@@ -423,10 +428,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:shut-down",
         title: "Shut Down",
-        subtitle: if cfg!(target_os = "linux") {
-            "Shut down this computer"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Shut down this Mac"
+        } else {
+            "Shut down this computer"
         },
         glyph: icons::Glyph::Power,
         tile_idx: 0,
@@ -434,10 +439,10 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "system:sleep",
         title: "Sleep",
-        subtitle: if cfg!(target_os = "linux") {
-            "Suspend this computer"
-        } else {
+        subtitle: if cfg!(target_os = "macos") {
             "Put this Mac to sleep"
+        } else {
+            "Suspend this computer"
         },
         glyph: icons::Glyph::Moon,
         tile_idx: 4,
@@ -452,11 +457,17 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     },
     BuiltinCommandMeta {
         id: "system:empty-trash",
-        title: "Empty Trash",
-        subtitle: if cfg!(target_os = "linux") {
-            "Empty the Trash"
+        title: if cfg!(target_os = "windows") {
+            "Empty Recycle Bin"
         } else {
+            "Empty Trash"
+        },
+        subtitle: if cfg!(target_os = "macos") {
             "Empty the macOS Trash"
+        } else if cfg!(target_os = "windows") {
+            "Empty the Recycle Bin on every drive"
+        } else {
+            "Empty the Trash"
         },
         glyph: icons::Glyph::Trash,
         tile_idx: 0,
@@ -606,6 +617,13 @@ pub struct Launcher {
     #[cfg(target_os = "linux")]
     hypr_show_cache: RefCell<Option<HyprShowSnapshot>>,
     pending_system_confirm: Option<SystemCommand>,
+    /// An activation token forwarded by `launch --toggle` (Linux), used by the next show so
+    /// compositors with focus-stealing prevention (GNOME) let the launcher take focus.
+    pending_activation: Option<String>,
+    /// Linux without data-control (GNOME): a hash of the clipboard as it was when the launcher
+    /// last opened, so an unchanged clipboard isn't saved again on every open.
+    #[cfg(target_os = "linux")]
+    seen_clipboard_on_open: Option<u64>,
     root_flash: Option<String>,
     pub(crate) clipboard_query: TextEdit,
     pub(crate) clipboard_store: Arc<Mutex<ClipboardStore>>,
@@ -679,6 +697,25 @@ pub(crate) enum CloseFocusPolicy {
     DeactivateIfPanelKey,
 }
 
+/// Whether a built-in command can run in this session: Hyprland's commands (and Quit All Apps,
+/// which closes windows through it) are left out on other Linux desktops such as GNOME.
+fn command_works_here(id: &str) -> bool {
+    !(cfg!(target_os = "linux") && (id.starts_with("hypr:") || id == "system:quit-all-apps"))
+        || hyprland_session()
+}
+
+/// Running under Hyprland. Tests and headless scenes count as Hyprland so its screens show.
+pub(crate) fn hyprland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        cfg!(test) || rune::is_headless() || hyprland::socket().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn hypr_command_for_id(id: &str, night_light_kelvin: u32) -> Option<HyprCommand> {
     Some(match id {
@@ -750,7 +787,7 @@ fn builtin_command_items_with(
         .collect();
 
     for meta in BUILTIN_COMMANDS {
-        if !prefs.command_pref(meta.id).enabled {
+        if !prefs.command_pref(meta.id).enabled || !command_works_here(meta.id) {
             continue;
         }
         let (keywords, action, symbol) = match meta.id {
@@ -1084,13 +1121,19 @@ fn builtin_command_items_with(
                 "S",
             ),
             "system:empty-trash" => (
-                vec![
-                    "empty trash".to_owned(),
-                    "trash".to_owned(),
-                    "bin".to_owned(),
-                    "clean".to_owned(),
-                    "system".to_owned(),
-                ],
+                {
+                    let mut kws = vec![
+                        "empty trash".to_owned(),
+                        "trash".to_owned(),
+                        "bin".to_owned(),
+                        "clean".to_owned(),
+                        "system".to_owned(),
+                    ];
+                    if cfg!(target_os = "windows") {
+                        kws.extend(["empty recycle bin".to_owned(), "recycle bin".to_owned()]);
+                    }
+                    kws
+                },
                 Action::SystemCommand(SystemCommand::EmptyTrash),
                 "T",
             ),
@@ -1446,13 +1489,16 @@ pub(crate) fn paste_access() -> bool {
 }
 
 /// Whether Launch can notice keys typed in other apps (snippet keywords): Input Monitoring on
-/// macOS. Wayland never lets an app see another app's keystrokes, so never on Linux.
+/// macOS. Wayland never lets an app see another app's keystrokes, so never on Linux; Windows
+/// has no keyword watcher yet.
 pub(crate) fn keystroke_access() -> bool {
-    cfg!(not(target_os = "linux")) && has_input_monitoring_access()
+    cfg!(not(any(target_os = "linux", target_os = "windows"))) && has_input_monitoring_access()
 }
 
-/// Snippet keyword expansion needs [`keystroke_access`], which Linux/Wayland doesn't offer.
-pub(crate) const KEYWORD_EXPANSION_SUPPORTED: bool = cfg!(not(target_os = "linux"));
+/// Snippet keyword expansion needs [`keystroke_access`], which Linux/Wayland doesn't offer
+/// (and Windows doesn't have yet).
+pub(crate) const KEYWORD_EXPANSION_SUPPORTED: bool =
+    cfg!(not(any(target_os = "linux", target_os = "windows")));
 
 pub(crate) fn can_post_paste() -> bool {
     // Linux: Hyprland sends the paste shortcut (`hyprland::paste_into_active_window`).
@@ -1569,6 +1615,9 @@ impl Launcher {
             #[cfg(target_os = "linux")]
             hypr_show_cache: RefCell::new(None),
             pending_system_confirm: None,
+            pending_activation: None,
+            #[cfg(target_os = "linux")]
+            seen_clipboard_on_open: None,
             root_flash: None,
             clipboard_query: TextEdit::new(""),
             clipboard_store,
@@ -1681,6 +1730,20 @@ impl Launcher {
     }
 
     pub(crate) fn ensure_post_paste_access(&self) -> bool {
+        // Windows: no permission to ask for, but keys can't reach an app run as administrator.
+        #[cfg(target_os = "windows")]
+        if !cfg!(test)
+            && !rune::is_headless()
+            && self
+                .paste_target_pid()
+                .is_some_and(launch_clipboard::paste_blocked_to)
+        {
+            self.notch.push_toast(
+                notch::ToastKind::Copied,
+                launch_clipboard::PasteFallback::Elevated.toast(),
+            );
+            return false;
+        }
         if can_post_paste() {
             true
         } else {
@@ -1837,6 +1900,19 @@ impl Launcher {
                 height: h,
             },
         );
+    }
+
+    /// Shows the launcher window, with the activation token from `launch --toggle` or from the
+    /// global shortcut that fired, when there is one (Wayland focus-stealing prevention).
+    pub(crate) fn open_me(&mut self, tx: &Tx) {
+        let token = self
+            .pending_activation
+            .take()
+            .or_else(|| tx.activation_token().map(str::to_owned));
+        match token {
+            Some(token) => self.me.activate(token),
+            None => self.me.open(),
+        }
     }
 
     fn place_launcher(&self) {
@@ -2001,11 +2077,11 @@ impl Launcher {
         }
     }
 
-    /// Runs a system command from its hotkey. On Linux, Log Out / Restart / Shut Down and Quit
-    /// All Apps ask first, like the launcher's ↵: the launcher opens on that command with "Press ↵ again", so one
+    /// Runs a system command from its hotkey. On Linux and Windows, Log Out / Restart / Shut
+    /// Down and Quit All Apps ask first, like the launcher's ↵: the launcher opens on that command with "Press ↵ again", so one
     /// stray key press never ends the session.
     fn run_system_command_from_shortcut(&mut self, cmd: SystemCommand, tx: &mut Tx) {
-        if !(cfg!(target_os = "linux") && cmd.confirms_on_linux()) {
+        if !(cfg!(any(target_os = "linux", target_os = "windows")) && cmd.confirms_on_linux()) {
             if let Err(err) = system_cmd::run(cmd, false) {
                 // Say why in the launcher rather than failing silently.
                 self.last_hidden_at = None;
@@ -2014,7 +2090,7 @@ impl Launcher {
                 self.root_flash = Some(err);
                 self.sync_window_size(tx);
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             return;
         }
@@ -2036,7 +2112,7 @@ impl Launcher {
         }
         self.sync_window_size(tx);
         self.place_launcher();
-        self.me.open();
+        self.open_me(tx);
     }
 
     /// Back to the root search with an empty query, as after the pop-to-root timeout.
@@ -2458,21 +2534,21 @@ impl Launcher {
                 self.last_hidden_at = None;
                 self.enter_clipboard_mode(Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:snippets" => {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
                 self.enter_snippets_mode(Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:new-snippet" => {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
                 self.open_new_snippet_editor(Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:settings" => {
                 self.settings.open();
@@ -2497,7 +2573,7 @@ impl Launcher {
                     self.enter_quicklinks_mode(Some(tx));
                 }
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:cycle-theme" => {
                 self.cycle_theme(tx);
@@ -2510,7 +2586,7 @@ impl Launcher {
                 self.last_hidden_at = None;
                 self.enter_caffeinate_mode(Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:decaffeinate" => {
                 self.stop_caffeinate(tx);
@@ -2520,21 +2596,21 @@ impl Launcher {
                 self.last_hidden_at = None;
                 self.enter_emoji_mode(Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:quick-ai" => {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
                 self.enter_ai_mode(None, Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "builtin:search-ai-chats" => {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
                 self.enter_ai_history_mode(Some(tx));
                 self.place_launcher();
-                self.me.open();
+                self.open_me(tx);
             }
             "system:lock-screen" => {
                 self.run_system_command_from_shortcut(SystemCommand::LockScreen, tx);
@@ -2571,7 +2647,7 @@ impl Launcher {
                         self.last_hidden_at = None;
                         self.enter_hypr_mode(list, Some(tx));
                         self.place_launcher();
-                        self.me.open();
+                        self.open_me(tx);
                     } else if hypr_view::run_quick_command(cmd).is_ok()
                         && !cfg!(test)
                         && !rune::is_headless()
@@ -2878,7 +2954,7 @@ impl Launcher {
 
     fn check_app_shortcut_conflict(&self, sc: &Shortcut) -> Option<String> {
         let canon = sc.to_string();
-        let caps = sc.keycaps().join("");
+        let caps = crate::shortcut_ui::join_keycaps(&sc.keycaps());
         let matches = |raw: &str| {
             let trimmed = raw.trim();
             !trimmed.is_empty()
@@ -3014,7 +3090,7 @@ impl Launcher {
             prompt.focus_idx(0, Some(tx));
             self.snippet_subview = SnippetSubview::PromptArgs(prompt);
             self.place_launcher();
-            self.me.open();
+            self.open_me(tx);
         }
     }
 
@@ -3673,6 +3749,8 @@ impl Launcher {
 
     fn setup(&mut self, waker: Waker) {
         self.icon_cache = Some(ImageCache::new(waker.clone()));
+        #[cfg(target_os = "windows")]
+        windows_icons::set_waker(waker.clone());
         self.search.set_waker(waker.clone());
         self.fx.set_waker(waker.clone());
         self.dict.set_waker(waker.clone());
@@ -3702,6 +3780,40 @@ impl Launcher {
         }
     }
 
+    /// Linux desktops without a data-control protocol (GNOME) only let the focused app read the
+    /// clipboard, so clipboard history saves what's on it each time the launcher takes focus.
+    #[cfg(target_os = "linux")]
+    fn save_clipboard_on_open(&mut self, tx: &mut Tx) {
+        if cfg!(test)
+            || rune::is_headless()
+            || !self.prefs.clipboard_enabled
+            || launch_clipboard::history_supported()
+        {
+            return;
+        }
+        tx.read_clipboard(|s: &mut Launcher, content, tx| {
+            let Some((hash, capture)) = clipboard_capture_from(content) else {
+                return;
+            };
+            if s.seen_clipboard_on_open == Some(hash) {
+                return;
+            }
+            s.seen_clipboard_on_open = Some(hash);
+            let saved = s
+                .clipboard_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ingest(capture, launch_clipboard::now_unix_secs())
+                .is_some();
+            if saved {
+                s.clipboard_revision.fetch_add(1, Ordering::AcqRel);
+                s.notch
+                    .set_last_copied(newest_clip_preview(&s.clipboard_store));
+                tx.instant();
+            }
+        });
+    }
+
     fn start_watcher_if_ready(&mut self) {
         let Some(waker) = self.watcher_waker.clone() else {
             return;
@@ -3725,17 +3837,22 @@ impl Launcher {
         let IconRef::AppBundle(path) = &item.icon else {
             return None;
         };
-        let cache = self.icon_cache.as_ref()?;
-        Some(
-            self.icon_lru
-                .borrow_mut()
-                .get_or_load(path.clone(), |p| cache.app_icon_scaled(p, 22.0, 2.0)),
-        )
+        self.app_icon_at(path)
     }
 
     /// The icon of the app bundle at `path`, cached like the root list's app icons.
     pub(crate) fn app_icon_at(&self, path: &Path) -> Option<Image> {
         let cache = self.icon_cache.as_ref()?;
+        // Windows: the shell's icon (shortcuts, Store apps), once its worker has it.
+        #[cfg(target_os = "windows")]
+        if !rune::is_headless() {
+            let (w, h, rgba) = windows_icons::icon(path)?;
+            return Some(
+                self.icon_lru
+                    .borrow_mut()
+                    .get_or_load(path.to_path_buf(), |_| cache.rgba(w, h, rgba)),
+            );
+        }
         Some(
             self.icon_lru
                 .borrow_mut()
@@ -3754,7 +3871,9 @@ impl Launcher {
     fn refresh_hypr_top(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            self.hypr_top = hypr_view::query_workspace_item(&self.query.text);
+            self.hypr_top = hyprland_session()
+                .then(|| hypr_view::query_workspace_item(&self.query.text))
+                .flatten();
         }
     }
 
@@ -4008,6 +4127,18 @@ fn scene_fixed_now() -> ZonedDateTime {
         .unwrap_or_else(|_| ZonedDateTime::now())
 }
 
+/// The display the launcher opens on for the Top and Center positions. macOS: the one under
+/// the mouse pointer, as Spotlight does, so it follows the screen being worked on; the
+/// primary display when that can't be read (off the main thread, so in tests). Elsewhere the
+/// primary display, as before (Hyprland and GNOME place it on the focused monitor).
+fn launcher_display_target() -> DisplayTarget {
+    #[cfg(target_os = "macos")]
+    if let Some(id) = launch_macos_ffi::pointer_display() {
+        return DisplayTarget::Native(rune::NativeDisplayId::MacOS(id));
+    }
+    DisplayTarget::Primary
+}
+
 pub(crate) fn launcher_placement_for(
     pos: WindowPosition,
     height: f32,
@@ -4023,7 +4154,7 @@ pub(crate) fn launcher_placement_for(
             },
         ),
         WindowPosition::Top => (
-            DisplayTarget::Primary,
+            launcher_display_target(),
             OverlayPlacement::Edge {
                 edge: ScreenEdge::Top,
                 margin: 48.0,
@@ -4032,12 +4163,15 @@ pub(crate) fn launcher_placement_for(
             },
         ),
         WindowPosition::Center => {
+            let target = launcher_display_target();
             let displays = rune::displays();
-            let primary = displays
-                .iter()
-                .find(|d| d.primary)
-                .or_else(|| displays.first());
-            let center_margin = primary
+            let shown_on = match &target {
+                DisplayTarget::Native(id) => displays.iter().find(|d| d.native_id() == Some(*id)),
+                _ => None,
+            }
+            .or_else(|| displays.iter().find(|d| d.primary))
+            .or_else(|| displays.first());
+            let center_margin = shown_on
                 .map(|d| {
                     let scale = if d.scale > 0.0 { d.scale as f32 } else { 1.0 };
                     let disp_h = d.size.1 as f32 / scale;
@@ -4045,7 +4179,7 @@ pub(crate) fn launcher_placement_for(
                 })
                 .unwrap_or(260.0);
             (
-                DisplayTarget::Primary,
+                target,
                 OverlayPlacement::Edge {
                     edge: ScreenEdge::Top,
                     margin: center_margin,
@@ -4057,12 +4191,59 @@ pub(crate) fn launcher_placement_for(
     }
 }
 
+/// A Windows Store/AppsFolder app (`shell:AppsFolder\\<AUMID>`), which has no file of its own.
+fn is_apps_folder_app(path: &Path) -> bool {
+    launch_search::windows_apps::apps_folder_id(path).is_some()
+}
+
+/// What the launcher read off the clipboard as a history capture, with a hash of its content
+/// (files, else image, else text, as the store ranks them). `None` when it holds nothing.
+#[cfg(target_os = "linux")]
+fn clipboard_capture_from(
+    content: &rune::ClipboardContent,
+) -> Option<(u64, launch_clipboard::ClipboardCapture)> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut capture = launch_clipboard::ClipboardCapture::default();
+    if !content.files().is_empty() {
+        content.files().hash(&mut hasher);
+        capture.pasteboard_types.push("text/uri-list".to_owned());
+        capture.files = content.files().to_vec();
+    } else if let Some(image) = content.image() {
+        image.png().hash(&mut hasher);
+        capture.pasteboard_types.push("image/png".to_owned());
+        capture.image = Some(launch_clipboard::CapturedImage {
+            bytes: image.png().to_vec(),
+            format: launch_clipboard::ImageFormat::Png,
+        });
+    } else if !content.text().is_empty() {
+        content.text().hash(&mut hasher);
+        capture
+            .pasteboard_types
+            .push("text/plain;charset=utf-8".to_owned());
+        capture.text = Some(content.text().to_owned());
+    } else {
+        return None;
+    }
+    Some((hasher.finish(), capture))
+}
+
 /// Opens an app item: macOS bundles through Rune (`NSWorkspace`); on Linux a `.desktop` entry
-/// is started through Hyprland. Headless runs record the request instead.
+/// is started through Hyprland, or the session bus elsewhere (`desktop_launch`); on Windows
+/// shortcuts open through Rune (`ShellExecuteW`) and Store apps through the shell's activation
+/// manager. Headless runs record the request instead.
 fn open_app_path(tx: &mut Tx, path: &Path) {
     #[cfg(target_os = "linux")]
     if !rune::is_headless() && path.extension().is_some_and(|e| e == "desktop") {
-        hyprland::launch_desktop_entry(path);
+        desktop_launch::launch_desktop_entry(path);
+        return;
+    }
+    // Windows: a Store/AppsFolder app; shortcuts and `.exe` files open as files below.
+    #[cfg(target_os = "windows")]
+    if !rune::is_headless()
+        && let Some(app_id) = launch_search::windows_apps::apps_folder_id(path)
+    {
+        launch_macos_ffi::activate_app(app_id);
         return;
     }
     let _ = tx.open_path(path);
@@ -4078,7 +4259,7 @@ pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
         s.capture_active_app();
         s.prepare_reopen_at(Instant::now(), Some(tx));
         s.place_launcher();
-        s.me.open();
+        s.open_me(tx);
     }
 }
 
@@ -4094,7 +4275,7 @@ pub(crate) fn open_clipboard_launcher(s: &mut Launcher, tx: &mut Tx) {
         s.last_hidden_at = None;
         s.enter_clipboard_mode(Some(tx));
         s.place_launcher();
-        s.me.open();
+        s.open_me(tx);
     }
 }
 
@@ -4110,7 +4291,7 @@ pub(crate) fn open_snippets_launcher(s: &mut Launcher, tx: &mut Tx) {
         s.last_hidden_at = None;
         s.enter_snippets_mode(Some(tx));
         s.place_launcher();
-        s.me.open();
+        s.open_me(tx);
     }
 }
 
@@ -4168,7 +4349,7 @@ fn open_launcher_for(s: &mut Launcher, tx: &mut Tx, target: notch::QuickTarget) 
         notch::QuickTarget::Quicklinks => s.enter_quicklinks_mode(Some(tx)),
     }
     s.place_launcher();
-    s.me.open();
+    s.open_me(tx);
 }
 
 /// Runs the notch panel's commands on the launcher's event loop (it owns Caffeinate prefs,
@@ -4217,7 +4398,7 @@ fn notch_commands(launcher: AppHandle<Launcher>) -> notch::CommandSink {
                     s.capture_active_app();
                     s.enter_schedule_mode(Some(tx));
                     s.place_launcher();
-                    s.me.open();
+                    s.open_me(tx);
                 }
                 notch::NotchCommand::PasteLastCopied => {
                     paste_newest_clipboard(s, tx);
@@ -4232,8 +4413,8 @@ pub(crate) fn toggle_caffeinate_launcher(s: &mut Launcher, tx: &mut Tx) {
 }
 
 /// Hides Launch and pastes `rendered` into the app that gets focus back: Linux copies it and
-/// has Hyprland send the paste shortcut; macOS posts ⌘V to `target_pid`, restoring the
-/// clipboard afterwards when `restore`.
+/// has Hyprland send the paste shortcut; Windows copies it and sends Ctrl+V to `target_pid`'s
+/// window; macOS posts ⌘V to `target_pid`, restoring the clipboard afterwards when `restore`.
 pub(crate) fn paste_rendered_after_hide(
     s: &mut Launcher,
     tx: &mut Tx,
@@ -4250,22 +4431,52 @@ pub(crate) fn paste_rendered_after_hide(
         reset_and_close(s, tx);
         hyprland::paste_into_active_window();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // No restore either: putting the old contents back could race the target's paste.
+        // The copy is Launch's own, so it stays out of clipboard history (as on macOS).
+        let _ = restore;
+        s.watcher.suppress_text(&rendered.plain);
+        match &rendered.html {
+            Some(html) => {
+                tx.copy_rich(ClipboardContent::new(&rendered.plain).with_html(html.as_str()));
+            }
+            None => tx.copy(&rendered.plain),
+        }
+        reset_and_close(s, tx);
+        windows_paste(s, target_pid, rendered.cursor_rewind_chars);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         reset_and_close(s, tx);
         launch_snippets::paste_rendered_delayed(rendered, restore, target_pid);
     }
 }
 
+/// Windows: sends Ctrl+V to `target_pid`'s window once Launch has hidden; when it can't, the
+/// item stays copied and the toast says so.
+#[cfg(target_os = "windows")]
+fn windows_paste(s: &Launcher, target_pid: Option<i32>, cursor_rewind: usize) {
+    let notch = s.notch.clone();
+    launch_clipboard::paste_into_window(target_pid, cursor_rewind, move |why| {
+        notch.push_toast(notch::ToastKind::Copied, why.toast());
+    });
+}
+
 /// Pastes what's already on the clipboard into the app that gets focus once Launch has hidden.
-pub(crate) fn post_paste_after_hide(target_pid: Option<i32>) {
+pub(crate) fn post_paste_after_hide(s: &Launcher, target_pid: Option<i32>) {
     #[cfg(target_os = "linux")]
     {
-        let _ = target_pid;
+        let _ = (s, target_pid);
         hyprland::paste_into_active_window();
     }
-    #[cfg(not(target_os = "linux"))]
-    post_cmd_v_delayed(target_pid);
+    #[cfg(target_os = "windows")]
+    windows_paste(s, target_pid, 0);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = s;
+        post_cmd_v_delayed(target_pid);
+    }
 }
 
 pub(crate) fn reset_and_close(s: &mut Launcher, tx: &mut Tx) {
@@ -4525,7 +4736,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::SystemCommand(cmd)) => {
             let cmd = *cmd;
             let immediate = alt && cmd.supports_immediate();
-            if cfg!(target_os = "linux")
+            if cfg!(any(target_os = "linux", target_os = "windows"))
                 && !immediate
                 && cmd.confirms_on_linux()
                 && s.pending_system_confirm != Some(cmd)
@@ -4634,8 +4845,8 @@ fn copy_or_paste_clipboard_item(
 ) -> bool {
     let target_pid = s.paste_target_pid();
     let will_paste = paste && !cfg!(test) && !rune::is_headless() && s.ensure_post_paste_access();
-    // macOS writes the pasteboard itself before posting ⌘V; Linux copies through Rune as a plain
-    // copy does, then has the compositor send the paste shortcut.
+    // macOS writes the pasteboard itself before posting ⌘V; Linux and Windows copy through Rune
+    // as a plain copy does, then send the paste shortcut (Hyprland; SendInput on Windows).
     let native_write = will_paste && cfg!(target_os = "macos");
     let (abs_image_path, touched) = {
         let mut store = s.clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4712,7 +4923,7 @@ fn copy_or_paste_clipboard_item(
 
     reset_and_close(s, tx);
     if will_paste {
-        post_paste_after_hide(target_pid);
+        post_paste_after_hide(s, target_pid);
     }
     true
 }
@@ -5359,25 +5570,30 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             keycaps: &["↵"],
                             destructive: false,
                         });
-                        actions.push(PanelActionItem {
-                            id: PanelActionId::RootRevealInFinder(path.clone()),
-                            group: 0,
-                            label: if cfg!(target_os = "macos") {
-                                "Reveal in Finder"
-                            } else {
-                                "Show in Files"
-                            }
-                            .to_owned(),
-                            keycaps: &["⌘", "↵"],
-                            destructive: false,
-                        });
-                        actions.push(PanelActionItem {
-                            id: PanelActionId::RootCopyPath(path.clone()),
-                            group: 0,
-                            label: "Copy Path".to_owned(),
-                            keycaps: &["⌘", "⇧", "C"],
-                            destructive: false,
-                        });
+                        // A Windows Store app has no file to show or copy.
+                        if !is_apps_folder_app(path) {
+                            actions.push(PanelActionItem {
+                                id: PanelActionId::RootRevealInFinder(path.clone()),
+                                group: 0,
+                                label: if cfg!(target_os = "macos") {
+                                    "Reveal in Finder"
+                                } else if cfg!(target_os = "windows") {
+                                    "Open File Location"
+                                } else {
+                                    "Show in Files"
+                                }
+                                .to_owned(),
+                                keycaps: &["⌘", "↵"],
+                                destructive: false,
+                            });
+                            actions.push(PanelActionItem {
+                                id: PanelActionId::RootCopyPath(path.clone()),
+                                group: 0,
+                                label: "Copy Path".to_owned(),
+                                keycaps: &["⌘", "⇧", "C"],
+                                destructive: false,
+                            });
+                        }
                         actions.push(PanelActionItem {
                             id: PanelActionId::OpenClipboardHistory,
                             group: 1,
@@ -6175,8 +6391,9 @@ fn row_subtitle(item: &SearchItem, is_active_theme: bool, alias: Option<&str>) -
         } else {
             String::new()
         }
-    } else if cfg!(target_os = "linux") && item.kind == ItemKind::App {
-        // `.desktop` entries carry their GenericName or Comment.
+    } else if cfg!(any(target_os = "linux", target_os = "windows")) && item.kind == ItemKind::App {
+        // `.desktop` entries carry their GenericName or Comment; Windows shortcuts their
+        // Start Menu folder.
         if item.subtitle.is_empty() {
             "Application".to_owned()
         } else {
@@ -6339,6 +6556,8 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         .key("launcher-root")
         .w_full()
         .h_full()
+        // Any spot no control takes moves the panel, not only the strip above the query.
+        .window_drag()
         .on_screen_layout(|s: &mut Launcher, rect| s.screen_rect.set(Some(rect)))
         .child(base);
     if !s.clip_zoom_active() {
@@ -6438,6 +6657,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .picked_app_item()
             .and_then(|it| it.actions.first())
             .cloned()
+        && !is_apps_folder_app(&path)
     {
         let _ = tx.reveal_path(&path);
         reset_and_close_launching(s, tx);
@@ -6466,6 +6686,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
             .picked_app_item()
             .and_then(|it| it.actions.first())
             .cloned()
+            && !is_apps_folder_app(&path)
         {
             tx.copy(path.display().to_string());
             reset_and_close(s, tx);
@@ -7197,7 +7418,7 @@ fn create_tray(
                     s.capture_active_app();
                     s.prepare_reopen_at(Instant::now(), Some(tx));
                     s.place_launcher();
-                    s.me.open();
+                    s.open_me(tx);
                 });
             }
             "clipboard" => {
@@ -7207,7 +7428,7 @@ fn create_tray(
                     s.last_hidden_at = None;
                     s.enter_clipboard_mode(Some(tx));
                     s.place_launcher();
-                    s.me.open();
+                    s.open_me(tx);
                 });
             }
             "snippets" => {
@@ -7217,7 +7438,7 @@ fn create_tray(
                     s.last_hidden_at = None;
                     s.enter_snippets_mode(Some(tx));
                     s.place_launcher();
-                    s.me.open();
+                    s.open_me(tx);
                 });
             }
             "caff_stop" => {
@@ -7351,7 +7572,11 @@ fn main() {
         let socket = single_instance::socket_path(&data_dir);
         if !headless {
             if let Some(command) = command
-                && single_instance::send(&socket, command)
+                && single_instance::send(
+                    &socket,
+                    command,
+                    single_instance::own_activation_token().as_deref(),
+                )
             {
                 std::process::exit(0);
             }
@@ -7429,7 +7654,7 @@ fn main() {
         AppCatalog::discover_in(&initial_prefs.app_search_paths)
     };
     if headless
-        || (!cfg!(target_os = "linux")
+        || (cfg!(target_os = "macos")
             && catalog.items.is_empty()
             && initial_prefs.app_search_paths == default_app_search_paths())
     {
@@ -7710,6 +7935,24 @@ fn main() {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "100 usd to eur", false);
                 }),
+                ("currency-vnd", |s| {
+                    // Fixed sample rates (ECB plus ExchangeRate-API); never the network.
+                    let ecb = "<Cube time='2026-12-04'><Cube currency='USD' rate='1.0800'/></Cube>";
+                    let er = r#"{"result":"success","base_code":"EUR",
+                        "time_last_update_unix":1796342521,"time_next_update_unix":1796428921,
+                        "rates":{"EUR":1,"USD":1.07,"VND":27000}}"#;
+                    if let (Some(rates), Some(extra)) = (
+                        launch_search::currency::RateTable::parse_ecb(ecb),
+                        launch_search::currency::ExtraRates::parse_er_api(er),
+                    ) {
+                        launch_search::currency::set_enabled(true);
+                        launch_search::currency::set_rates(rates);
+                        launch_search::currency::set_extra_rates(extra);
+                    }
+                    s.prefs.currency_conversion = true;
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "2m vnd to usd", false);
+                }),
                 ("calendar", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "next week", true);
@@ -7764,6 +8007,10 @@ fn main() {
                 ("countdown", |s| {
                     s.mode = LauncherMode::Root;
                     set_scene_query(s, "days until dec 25", true);
+                }),
+                ("time-span", |s| {
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "5 pm to 1:30am", true);
                 }),
                 ("light", |s| {
                     s.mode = LauncherMode::Root;
@@ -7924,6 +8171,7 @@ fn main() {
         let mut launcher_app = App::new(launcher_spec)
             .windowless()
             .keep_running()
+            .on_quit_request(quit_guard::on_quit_request)
             .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
         let notch_link = notch_host::NotchLink::new(initial_prefs.notch.clone());
 
@@ -7936,7 +8184,7 @@ fn main() {
         };
         let launcher_handle = launcher_app.handle();
         let settings_handle = settings_app.handle();
-        if !headless {
+        if !headless && notch_host::supported() {
             notch_host::install(
                 &mut launcher_app,
                 &notch_link,
@@ -8059,6 +8307,8 @@ fn main() {
                     s.refresh_active_app_if_external();
                     s.close_after_drag = false;
                     s.recheck_theme_on_show();
+                    #[cfg(target_os = "linux")]
+                    s.save_clipboard_on_open(tx);
                     if !cfg!(test)
                         && !rune::is_headless()
                         && s.prefs.snippets_expansion_enabled
@@ -8080,6 +8330,23 @@ fn main() {
         let launcher_opts = if cfg!(target_os = "macos") {
             WindowOptions::launcher_panel()
                 .macos(|m| m.corner_radius(12.0).accepts_first_mouse(true))
+        } else if cfg!(target_os = "windows") {
+            // A topmost tool window: off the taskbar and Alt-Tab, but it still takes keyboard
+            // focus when shown (no `no_activate`), so typing and dismiss-on-blur work.
+            WindowOptions {
+                visible: false,
+                borderless: true,
+                transparent: true,
+                resizable: false,
+                always_on_top: true,
+                min_size: Some((360.0, 56.0)),
+                ..Default::default()
+            }
+            .windows(
+                rune::WindowsWindowOptions::default()
+                    .tool_window(true)
+                    .undecorated_shadow(false),
+            )
         } else {
             WindowOptions {
                 visible: false,
@@ -8111,16 +8378,21 @@ fn main() {
             #[cfg(target_os = "linux")]
             {
                 let ipc_handle = launcher_handle.clone();
-                let run = move |command| {
-                    ipc_handle.update(move |s, tx| match command {
-                        single_instance::Command::Toggle => toggle_launcher(s, tx),
-                        single_instance::Command::Clipboard => open_clipboard_launcher(s, tx),
-                        single_instance::Command::Snippets => open_snippets_launcher(s, tx),
-                        single_instance::Command::Panel => s.notch.toggle_panel(),
+                let run = move |command, token: Option<String>| {
+                    ipc_handle.update(move |s, tx| {
+                        s.pending_activation = token;
+                        match command {
+                            single_instance::Command::Toggle => toggle_launcher(s, tx),
+                            single_instance::Command::Clipboard => open_clipboard_launcher(s, tx),
+                            single_instance::Command::Snippets => open_snippets_launcher(s, tx),
+                            single_instance::Command::Panel => s.notch.toggle_panel(),
+                        }
+                        // A token is good for one show; a toggle that hid the launcher drops it.
+                        s.pending_activation = None;
                     });
                 };
                 if let Some(command) = startup_command {
-                    run(command);
+                    run(command, single_instance::own_activation_token());
                 }
                 if let Err(err) = single_instance::listen(&ipc_socket, run) {
                     eprintln!("launch: `launch --toggle` unavailable: {err}");
@@ -12045,5 +12317,38 @@ mod tests {
                 "query '{query}'"
             );
         }
+    }
+
+    #[test]
+    fn empty_launcher_space_moves_the_panel_but_the_query_keeps_its_press() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.016);
+        rt.frame(1.0);
+        let press = |rt: &mut Runtime<Launcher>, x: f32, y: f32| {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            let action = rt.take_titlebar_action();
+            rt.pointer_up(x, y);
+            action
+        };
+        // The empty strip under the results and the footer's left side: nothing takes those
+        // presses, so they move the panel (before, only the strip above the query did).
+        for (x, y) in [(100.0, 420.0), (20.0, 450.0)] {
+            assert_eq!(
+                press(&mut rt, x, y),
+                Some(rune::TitlebarAction::Drag),
+                "({x}, {y})"
+            );
+            rt.frame(2.0);
+        }
+        rt.frame(1.0);
+        let ([qx, qy, qw, qh], _) = rt.presented("query").expect("query field");
+        assert_eq!(press(&mut rt, qx + qw * 0.6, qy + qh / 2.0), None);
     }
 }

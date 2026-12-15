@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
+# winget manifest template for Launch (three files: this version manifest, the installer and
+# the en-US locale). For each release: set PackageVersion in all three, then fill the
+# installer placeholders from the release's SHA256SUMS-windows.txt and MSI, and submit to
+# microsoft/winget-pkgs under manifests/a/AdrianPrach/Launch/<version>/ (or use
+# `wingetcreate update AdrianPrach.Launch --version <version> --urls <msi url>`).
+PackageIdentifier: AdrianPrach.Launch
+PackageVersion: 0.5.1
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0
