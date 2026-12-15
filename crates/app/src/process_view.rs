@@ -15,7 +15,7 @@ use rune::{
 use crate::icons::{Glyph, render_tile_glyph};
 use crate::processes::{self, ProcessEntry, UsageSampler, UsageSnapshot, format_bytes};
 use crate::theme::Palette;
-use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
+use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char, is_cmd_key};
 
 /// Tile colour slot for Kill Process and app rows without an icon.
 pub(crate) const KILL_TILE: usize = 0;
@@ -345,7 +345,7 @@ pub(crate) fn handle_process_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -
         s.toggle_action_panel(tx);
         return true;
     }
-    if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift {
+    if is_cmd_key(ev, Key::Enter) {
         s.kill_picked_process(true);
         return true;
     }

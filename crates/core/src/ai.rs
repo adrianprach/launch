@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_AI_SYSTEM_PROMPT: &str = if cfg!(target_os = "macos") {
     "You are a concise, helpful assistant inside a macOS launcher. Answer directly and clearly using brief Markdown when useful."
+} else if cfg!(target_os = "windows") {
+    "You are a concise, helpful assistant inside a Windows desktop launcher. Answer directly and clearly using brief Markdown when useful."
 } else {
     "You are a concise, helpful assistant inside a Linux desktop launcher. Answer directly and clearly using brief Markdown when useful."
 };

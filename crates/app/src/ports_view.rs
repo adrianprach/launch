@@ -14,7 +14,7 @@ use crate::ports::{self, Exposure, PortRow, PortSection};
 use crate::process_view::ProcessSort;
 use crate::processes;
 use crate::theme::Palette;
-use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
+use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char, is_cmd_key};
 
 /// Tile colour slot for Open Ports.
 pub(crate) const PORTS_TILE: usize = 1;
@@ -339,7 +339,7 @@ pub(crate) fn handle_ports_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> 
         s.toggle_action_panel(tx);
         return true;
     }
-    if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift {
+    if is_cmd_key(ev, Key::Enter) {
         if picked_row(s).is_some_and(enter_stops) {
             s.stop_picked_port_process(true);
         }

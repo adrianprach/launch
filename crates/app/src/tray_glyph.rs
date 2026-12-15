@@ -56,7 +56,13 @@ fn coverage(u: f32, v: f32, px: f32) -> f32 {
 }
 
 /// Straight (non-premultiplied) RGBA pixels, white with the glyph in the alpha channel.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn pixels(size: u32) -> Vec<u8> {
+    pixels_tinted(size, [255, 255, 255])
+}
+
+/// Straight (non-premultiplied) RGBA pixels tinted with `rgb` and the glyph in alpha.
+pub fn pixels_tinted(size: u32, rgb: [u8; 3]) -> Vec<u8> {
     let px = size as f32;
     let mut out = vec![0u8; (size * size * 4) as usize];
     // 3×3 supersampling keeps the thin crescent end and the star tips smooth.
@@ -73,15 +79,24 @@ pub fn pixels(size: u32) -> Vec<u8> {
             }
             let alpha = (acc / (SS * SS) as f32 * 255.0).round() as u8;
             let i = ((y * size + x) * 4) as usize;
-            out[i..i + 4].copy_from_slice(&[255, 255, 255, alpha]);
+            out[i..i + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
         }
     }
     out
 }
 
-/// The status item icon (template: macOS picks black or white for the menu bar).
+/// The status item icon (template: macOS picks black or white for the menu bar; Windows adapts
+/// to `SystemUsesLightTheme` so the glyph stays visible on light taskbars too).
 pub fn tray_icon() -> TrayIcon {
-    TrayIcon::rgba(SIZE, SIZE, pixels(SIZE)).template(true)
+    #[cfg(target_os = "windows")]
+    let rgb = if launch_macos_ffi::windows_taskbar_is_light() {
+        [24, 24, 28]
+    } else {
+        [255, 255, 255]
+    };
+    #[cfg(not(target_os = "windows"))]
+    let rgb = [255, 255, 255];
+    TrayIcon::rgba(SIZE, SIZE, pixels_tinted(SIZE, rgb)).template(true)
 }
 
 #[cfg(test)]

@@ -76,12 +76,20 @@ the current code.
 
 - Data lives in `%APPDATA%\Launch` (clipboard history in `%APPDATA%\Launch\clipboard`);
   `LAUNCH_DATA_DIR` still wins (`launch_core::DataDir`).
-- The default launcher hotkey is `ctrl+space` on Windows (Alt+Space opens the window menu
-  and is PowerToys Run's default). Clipboard and snippets keep `alt+shift+v` / `alt+shift+s`.
-  Hotkeys register through Rune's `RegisterHotKey` backend; the Linux `launch --toggle`
-  socket stays Linux-only.
-- Ctrl acts as Cmd: Rune already sets `mods.cmd` for Ctrl off macOS, so no app code is
-  needed. Shortcut hints use Rune's Windows words joined with `+` ("Ctrl+Space").
+- The default launcher hotkey is `alt+space`, as on the other platforms: the registered hotkey
+  wins over the window menu, while Ctrl+Space is often swallowed by input methods and apps
+  with keyboard hooks. If PowerToys Run already holds Alt+Space, Launch reports the clash and
+  the user picks another in Settings. Clipboard and snippets keep `alt+shift+v` / `alt+shift+s`.
+  Hotkeys register through Rune's `RegisterHotKey` backend. A single-instance guard
+  (`Local\LaunchInstance-<key>` named mutex + `HWND_MESSAGE` IPC window in
+  `windows_single_instance.rs`) routes `--toggle`, `--clipboard`, `--snippets`, `--panel`,
+  and bare re-launches (`Show`) to the running copy while granting foreground permission;
+  starting without `--background` or a command flag opens the launcher immediately, whereas
+  Launch at login (`Run` registry value) passes `--background`.
+- Ctrl acts as Cmd: Rune sets both `mods.cmd` and `mods.ctrl` when Ctrl is held off macOS,
+  so in-app shortcut helpers allow `mods.ctrl == mods.cmd` rather than rejecting `mods.ctrl`.
+  Shortcut hints use Rune's Windows words joined with `+` ("Ctrl+Space"), and UI keycaps map
+  to `Ctrl`, `Alt`, and `Del`.
 - The launcher is a borderless, transparent, topmost tool window (no taskbar or Alt-Tab
   entry) that takes focus when shown (`WindowsWindowOptions::tool_window`, no `no_activate`).
 - Time zones: jiff's `tzdb-bundle-platform` bundles the tzdb only where there's no system
@@ -89,13 +97,25 @@ the current code.
   domain) are embedded and used when no zoneinfo directory exists, so country and city
   lookups work there.
 - Clipboard history listens for `WM_CLIPBOARDUPDATE` (`AddClipboardFormatListener` on a
-  message-only window, `launch_macos_ffi::clipboard`); a worker thread reads and saves each
-  copy. Order: `CF_HDROP` files, registered `PNG`, `CF_DIBV5`/`CF_DIB` (converted to PNG), then
-  `CF_UNICODETEXT`; text wins over the picture Office/Excel add (`Rich Text Format`, `Csv`,
-  `Biff*`). A copy is skipped (with Skip concealed on) when it carries
+  message-only window, `launch_macos_ffi::clipboard`, retrying `OpenClipboard` up to ~600 ms
+  for slow image producers); a worker thread reads and saves each copy. Order: `CF_HDROP`
+  files, images (`PNG`/`image/png`, `GIF`/`image/gif`, `JFIF`/`image/jpeg`/`image/jpg`,
+  `image/webp`, `CF_DIBV5`/`CF_DIB`, `CF_BITMAP` via `GetDIBits`, `CF_TIFF`, transcoded to
+  PNG where needed), falling back to `CF_UNICODETEXT` if image conversion fails; text wins
+  over the picture Office/Excel add (`Rich Text Format`, `Csv`, `XML Spreadsheet`, `Biff*`).
+  A copy is skipped (with Skip concealed on) when it carries
   `ExcludeClipboardContentFromMonitorProcessing` or `Clipboard Viewer Ignore`, or when
-  `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` is 0. The source app is the
-  foreground window's executable (`notepad.exe`). GIF formats aren't read.
+  `CanIncludeInClipboardHistory` is 0 (`CanUploadToCloudClipboard` is ignored since Launch
+  never syncs to the cloud). The source app is the foreground window's executable
+  (`notepad.exe`); default clipboard blacklist uses password-manager `.exe` names
+  (`1Password.exe`, `Bitwarden.exe`, `KeePassXC.exe`, `KeePass.exe`).
+- Native file, folder, and app pickers use Rune's `native-file-dialog` feature (`rfd`);
+  `Launcher::picking_file` suppresses focus-loss auto-hide while the modal Win32 dialog is
+  open, and blocked-app selection resolves `.lnk` shortcuts to `.exe` names when needed.
+- Dictionary: offline StarDict dictionaries from `%STARDICT_DATA_DIR%\dic`,
+  `%USERPROFILE%\.stardict\dic`, `<data_dir>\stardict\dic`, and `%APPDATA%\stardict\dic`.
+- Tray icon: `windows_session::taskbar_is_light` reads `SystemUsesLightTheme` so the
+  monochrome tray glyph adapts cleanly to light and dark taskbars.
 - Paste into the previous app: the foreground window (`GetForegroundWindow`) is kept in the
   `i32` slot macOS uses for a pid (window handles are 32-bit significant). Launch copies through
   Rune, hides, gives the window focus back (`SetForegroundWindow`; if the foreground lock refuses,

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 /// Opens a native file picker and returns the selected file path, if confirmed.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn pick_file(title: &str) -> Option<PathBuf> {
     if cfg!(test) || rune::is_headless() {
         return None;
@@ -9,6 +10,7 @@ pub fn pick_file(title: &str) -> Option<PathBuf> {
 }
 
 /// Opens a native file picker allowing multiple files and returns all selected paths.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn pick_files(title: &str) -> Vec<PathBuf> {
     if cfg!(test) || rune::is_headless() {
         return Vec::new();
@@ -17,6 +19,7 @@ pub fn pick_files(title: &str) -> Vec<PathBuf> {
 }
 
 /// Opens a native folder picker and returns the selected directory path, if confirmed.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
     if cfg!(test) || rune::is_headless() {
         return None;
@@ -28,6 +31,7 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
 ///
 /// Returns `(bundle_id, display_name)` for the selected `.app` bundle, or `None` if cancelled or
 /// if the chosen item does not have a bundle identifier.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn pick_application(title: &str) -> Option<(String, String)> {
     if cfg!(test) || rune::is_headless() {
         return None;
@@ -162,18 +166,22 @@ mod platform {
         None
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(super) fn pick_file(_title: &str) -> Option<PathBuf> {
         None
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(super) fn pick_files(_title: &str) -> Vec<PathBuf> {
         Vec::new()
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(super) fn pick_folder(_title: &str) -> Option<PathBuf> {
         None
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(super) fn pick_application(_title: &str) -> Option<(String, String)> {
         None
     }

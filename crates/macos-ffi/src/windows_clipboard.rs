@@ -9,6 +9,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, GetClipboardSequenceNumber, GetOpenClipboardWindow, OpenClipboard,
@@ -199,14 +203,16 @@ impl Drop for OpenClipboardGuard {
 
 #[allow(unsafe_code)]
 fn open_clipboard() -> Option<OpenClipboardGuard> {
-    // The app that just wrote may still hold the clipboard for a moment.
-    for attempt in 0..10 {
+    // The app that just wrote (screenshots, remote desktop, browsers) may hold the clipboard
+    // briefly while finishing large image writes.
+    const DELAYS_MS: &[u64] = &[10, 10, 15, 20, 25, 30, 40, 50, 75, 100, 100, 125];
+    for (attempt, &delay) in DELAYS_MS.iter().enumerate() {
         // SAFETY: opens the clipboard for this thread without an owner window.
         if unsafe { OpenClipboard(None) }.is_ok() {
             return Some(OpenClipboardGuard);
         }
-        if attempt < 9 {
-            std::thread::sleep(Duration::from_millis(15));
+        if attempt + 1 < DELAYS_MS.len() {
+            std::thread::sleep(Duration::from_millis(delay));
         }
     }
     None
@@ -270,15 +276,93 @@ fn list_formats() -> Vec<ClipboardFormat> {
     out
 }
 
-/// Copies one memory-backed format (`HGLOBAL`) while the clipboard is open.
+/// Copies `CF_BITMAP` (`HBITMAP`) out as an uncompressed 32-bit top-down `CF_DIB` buffer.
+#[allow(unsafe_code)]
+fn read_bitmap_as_dib(bitmap: HBITMAP, limit: usize) -> Option<Vec<u8>> {
+    const MAX_DIM: i32 = 8_192;
+    const MAX_PIXELS: u64 = 32_000_000;
+    let mut info = BITMAP::default();
+    // SAFETY: `bitmap` is owned by the open clipboard; `info` receives one `BITMAP` struct.
+    let read = unsafe {
+        GetObjectW(
+            HGDIOBJ(bitmap.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut info).cast()),
+        )
+    };
+    let (w, h) = (info.bmWidth, info.bmHeight.abs());
+    if read == 0
+        || w <= 0
+        || h <= 0
+        || w > MAX_DIM
+        || h > MAX_DIM
+        || u64::from(w as u32) * u64::from(h as u32) > MAX_PIXELS
+    {
+        return None;
+    }
+    let pixel_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let total = 40usize.checked_add(pixel_bytes)?;
+    if total > limit {
+        return None;
+    }
+    let mut header = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: 40,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: pixel_bytes as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out = vec![0u8; total];
+    out[0..4].copy_from_slice(&40u32.to_le_bytes());
+    out[4..8].copy_from_slice(&w.to_le_bytes());
+    out[8..12].copy_from_slice(&(-h).to_le_bytes());
+    out[12..14].copy_from_slice(&1u16.to_le_bytes());
+    out[14..16].copy_from_slice(&32u16.to_le_bytes());
+    out[16..20].copy_from_slice(&BI_RGB.0.to_le_bytes());
+    out[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    // SAFETY: screen-compatible memory DC, deleted below.
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        return None;
+    }
+    // SAFETY: `bitmap` is live while the clipboard is open and `out[40..]` is `w*h*4` bytes
+    // matching the 32-bit top-down `header`.
+    let rows = unsafe {
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            h as u32,
+            Some(out[40..].as_mut_ptr().cast()),
+            &mut header,
+            DIB_RGB_COLORS,
+        )
+    };
+    // SAFETY: `dc` was created above and is not used afterwards.
+    unsafe {
+        let _ = DeleteDC(dc);
+    }
+    (rows != 0).then_some(out)
+}
+
+/// Copies one clipboard format (`CF_BITMAP` via GDI `GetDIBits`, or memory-backed `HGLOBAL`)
+/// while the clipboard is open.
 #[allow(unsafe_code)]
 fn read_format(id: u32, limit: usize) -> Option<Vec<u8>> {
-    // SAFETY: the clipboard is open on this thread. Every format Launch asks for is stored
-    // as an `HGLOBAL`; for anything else `GlobalSize` reports 0 and nothing is read. The
-    // block stays locked while its `size` bytes are copied out, then is unlocked; the
-    // clipboard keeps ownership of the handle.
+    // SAFETY: the clipboard is open on this thread. `CF_BITMAP` yields a GDI bitmap handle
+    // owned by the clipboard; all other formats requested are `HGLOBAL` blocks whose locked
+    // slice is copied before unlocking.
     unsafe {
         let handle = GetClipboardData(id).ok()?;
+        if id == crate::clipboard::formats::CF_BITMAP {
+            return read_bitmap_as_dib(HBITMAP(handle.0), limit);
+        }
         let global = HGLOBAL(handle.0);
         let size = GlobalSize(global);
         if size == 0 || size > limit {

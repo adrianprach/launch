@@ -883,10 +883,19 @@ impl Default for CommandPref {
 }
 
 pub fn default_clipboard_blacklist() -> Vec<String> {
-    vec![
-        "com.apple.keychainaccess".to_owned(),
-        "com.apple.Passwords".to_owned(),
-    ]
+    if cfg!(target_os = "windows") {
+        vec![
+            "1Password.exe".to_owned(),
+            "Bitwarden.exe".to_owned(),
+            "KeePassXC.exe".to_owned(),
+            "KeePass.exe".to_owned(),
+        ]
+    } else {
+        vec![
+            "com.apple.keychainaccess".to_owned(),
+            "com.apple.Passwords".to_owned(),
+        ]
+    }
 }
 
 /// Where apps are discovered: `.app` bundle folders on macOS, the XDG `applications`
@@ -1118,13 +1127,9 @@ impl Default for UserPrefs {
             clipboard_enabled: true,
             clipboard_max_items: 500,
             clipboard_retention_days: 30,
-            // Alt+Space opens the window menu on Windows (and PowerToys Run uses it).
-            launcher_shortcut: if cfg!(target_os = "windows") {
-                "ctrl+space"
-            } else {
-                "alt+space"
-            }
-            .to_owned(),
+            // On Windows the registered hotkey takes Alt+Space ahead of the window menu, and
+            // Ctrl+Space is often swallowed by input methods and apps with keyboard hooks.
+            launcher_shortcut: "alt+space".to_owned(),
             clipboard_shortcut: "alt+shift+v".to_owned(),
             snippets_shortcut: "alt+shift+s".to_owned(),
             snippets_expansion_enabled: true,

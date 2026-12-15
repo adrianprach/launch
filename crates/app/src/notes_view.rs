@@ -24,7 +24,7 @@ use rune::{
 
 use crate::icons::{Glyph, render_glyph};
 use crate::theme::{Palette, ThemeCache};
-use crate::{ActionPanelState, is_cmd_char, is_cmd_shift_char, render_keycap};
+use crate::{ActionPanelState, is_cmd_char, is_cmd_key, is_cmd_shift_char, render_keycap};
 
 pub(crate) const NOTES_WIDTH: f32 = WindowFrame::DEFAULT_WIDTH;
 pub(crate) const NOTES_HEIGHT: f32 = WindowFrame::DEFAULT_HEIGHT;
@@ -631,10 +631,6 @@ fn filtered_actions(s: &NotesState) -> (String, Vec<NotesActionItem>) {
             .filter(|a| a.label.to_lowercase().contains(&q))
             .collect(),
     )
-}
-
-fn is_cmd_key(ev: &KeyEvent, key: Key) -> bool {
-    ev.mods.cmd && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && ev.key == key
 }
 
 /// Editor key handling (returns true when consumed).

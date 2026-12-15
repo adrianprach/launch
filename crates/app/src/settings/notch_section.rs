@@ -66,6 +66,7 @@ pub(super) const KEYWORDS: &[&str] = &[
 /// built-in/all-displays choice don't apply (it opens on the focused monitor), and the hotkey
 /// is a compositor binding rather than a recorded shortcut.
 const LINUX: bool = cfg!(target_os = "linux");
+const WINDOWS: bool = cfg!(target_os = "windows");
 
 /// A Waybar module that opens the panel (`~/.config/waybar/config.jsonc`).
 pub(crate) const WAYBAR_MODULE: &str = r#""custom/launch": {
@@ -102,7 +103,29 @@ pub(super) const ROW_LABELS: &[&str] = &[
     "Software brightness (hyprsunset)",
 ];
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub(super) const ROW_LABELS: &[&str] = &[
+    "Show virtual notch",
+    "Colour variant",
+    "Position",
+    "Edge alignment",
+    "Open panel on",
+    "Panel hotkey",
+    "Caffeinate",
+    "Copy confirmations",
+    "Snippet expansions",
+    "Caffeinate controls",
+    "Now playing",
+    "Sound and brightness",
+    "Quick launch tiles",
+    "Last copied",
+    "Clipboard tile",
+    "Snippets tile",
+    "Notes tile",
+    "Quicklinks tile",
+];
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(super) const ROW_LABELS: &[&str] = &[
     "Show virtual notch",
     "Colour variant",
@@ -200,6 +223,8 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 if LINUX {
                     "A drop-down panel under your bar, opened from a bar button, the tray \
                          icon or a key binding"
+                } else if WINDOWS {
+                    "A top-edge status island on your primary display"
                 } else {
                     "Live status beside the camera, or docked at a screen edge"
                 }
@@ -230,7 +255,7 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             p,
         ),
     ];
-    if !LINUX {
+    if !LINUX && !WINDOWS {
         main_rows.push(setting_row(
             "Show on",
             Some("Built-in display only, or every connected display".to_owned()),
@@ -282,6 +307,8 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         Some(
             if LINUX {
                 "Where along the edge it opens"
+            } else if WINDOWS {
+                "Position along the screen edge (top island stays centred)"
             } else {
                 "Position along the screen edge (hardware notch always stays centred)"
             }
@@ -354,7 +381,14 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         ));
         main_rows.push(setting_row(
             "Panel hotkey",
-            Some("Opens the panel with keyboard focus".to_owned()),
+            Some(
+                if WINDOWS {
+                    "Toggles the panel without taking focus from your current window"
+                } else {
+                    "Opens the panel with keyboard focus"
+                }
+                .to_owned(),
+            ),
             render_shortcut_recorder_hug(
                 "shortcut-notch",
                 "Notch panel hotkey",
@@ -385,6 +419,8 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 Some(
                     if LINUX {
                         "Cup and time left while sleep is blocked"
+                    } else if WINDOWS {
+                        "Cup and time left while Windows is kept awake"
                     } else {
                         "Cup and time left while your Mac is kept awake"
                     }
@@ -433,95 +469,103 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     );
 
-    let without_idx = match n.without_notch {
-        NotchWithoutNotch::EdgeBar => 0,
-        NotchWithoutNotch::FloatingPill => 1,
-        NotchWithoutNotch::Hide => 2,
-    };
-    let (without_label, without_hint, without_options) = if LINUX {
-        (
-            "At rest",
-            "Panel only shows nothing until you open it; Status pill also shows Caffeinate \
-             and copies; Edge tab stays visible",
-            ["Edge tab", "Status pill", "Panel only"],
-        )
-    } else {
-        (
-            "Displays without a notch",
-            "Edge tab stays at the edge to reveal on hover; Floating pill shows only while active",
-            ["Edge tab", "Floating pill", "Hide"],
-        )
-    };
-    let mut display_rows = vec![setting_row(
-        without_label,
-        Some(without_hint.to_owned()),
-        segmented_control(
-            "notch-without",
-            &without_options,
-            without_idx,
-            on,
-            p,
-            |st, idx, _| {
-                update_notch(st, |n| {
-                    n.without_notch = match idx {
-                        0 => NotchWithoutNotch::EdgeBar,
-                        2 => NotchWithoutNotch::Hide,
-                        _ => NotchWithoutNotch::FloatingPill,
-                    };
-                });
-            },
-        ),
-        on,
-        p,
-    )];
-    if LINUX {
-        display_rows.push(setting_row(
-            "Software brightness (hyprsunset)",
-            Some(
-                "Fall back to hyprsunset gamma when there is no laptop backlight (external \
-                 monitors, VMs). Lowers colour accuracy."
-                    .to_owned(),
-            ),
-            toggle_switch(
-                "toggle-notch-hyprsunset-brightness",
-                "Software brightness (hyprsunset)",
-                n.hyprsunset_brightness,
+    let mut groups = vec![
+        group("Virtual notch", main_card, p),
+        group("What it shows", shows_card, p),
+        group("Panel widgets", widgets_card(n, on, p), p),
+        group("Quick launch tiles", tiles_card(n, on, p), p),
+    ];
+    if !WINDOWS {
+        let without_idx = match n.without_notch {
+            NotchWithoutNotch::EdgeBar => 0,
+            NotchWithoutNotch::FloatingPill => 1,
+            NotchWithoutNotch::Hide => 2,
+        };
+        let (without_label, without_hint, without_options) = if LINUX {
+            (
+                "At rest",
+                "Panel only shows nothing until you open it; Status pill also shows Caffeinate \
+                 and copies; Edge tab stays visible",
+                ["Edge tab", "Status pill", "Panel only"],
+            )
+        } else {
+            (
+                "Displays without a notch",
+                "Edge tab stays at the edge to reveal on hover; Floating pill shows only while active",
+                ["Edge tab", "Floating pill", "Hide"],
+            )
+        };
+        let mut display_rows = vec![setting_row(
+            without_label,
+            Some(without_hint.to_owned()),
+            segmented_control(
+                "notch-without",
+                &without_options,
+                without_idx,
                 on,
                 p,
-                |st, _| {
+                |st, idx, _| {
                     update_notch(st, |n| {
-                        n.hyprsunset_brightness = !n.hyprsunset_brightness;
+                        n.without_notch = match idx {
+                            0 => NotchWithoutNotch::EdgeBar,
+                            2 => NotchWithoutNotch::Hide,
+                            _ => NotchWithoutNotch::FloatingPill,
+                        };
                     });
                 },
             ),
             on,
             p,
-        ));
-    }
-    let displays_card = settings_card("notch-displays-card", display_rows, p);
-
-    vec![
-        group("Virtual notch", main_card, p),
-        group("What it shows", shows_card, p),
-        group("Panel widgets", widgets_card(n, on, p), p),
-        group("Quick launch tiles", tiles_card(n, on, p), p),
-        group(
+        )];
+        if LINUX {
+            display_rows.push(setting_row(
+                "Software brightness (hyprsunset)",
+                Some(
+                    "Fall back to hyprsunset gamma when there is no laptop backlight (external \
+                     monitors, VMs). Lowers colour accuracy."
+                        .to_owned(),
+                ),
+                toggle_switch(
+                    "toggle-notch-hyprsunset-brightness",
+                    "Software brightness (hyprsunset)",
+                    n.hyprsunset_brightness,
+                    on,
+                    p,
+                    |st, _| {
+                        update_notch(st, |n| {
+                            n.hyprsunset_brightness = !n.hyprsunset_brightness;
+                        });
+                    },
+                ),
+                on,
+                p,
+            ));
+        }
+        let displays_card = settings_card("notch-displays-card", display_rows, p);
+        groups.push(group(
             if LINUX { "Appearance" } else { "Displays" },
             displays_card,
             p,
-        ),
-    ]
+        ));
+    }
+    groups
 }
 
 fn widget_hint(widget: NotchWidget) -> &'static str {
     match widget {
         NotchWidget::Caffeinate => "Keep-awake switch, durations and Display on",
+        NotchWidget::NowPlaying if WINDOWS => {
+            "Current media from Windows media sessions, with previous, play/pause and next"
+        }
         NotchWidget::NowPlaying => {
             "What Music or Spotify is playing, with previous, play/pause and next"
         }
         NotchWidget::Schedule => "Upcoming Calendar events; opens My Schedule",
         NotchWidget::Sound if LINUX => {
             "Volume and mute (PipeWire or PulseAudio); screen brightness and night light (hyprsunset)"
+        }
+        NotchWidget::Sound if WINDOWS => {
+            "Default output volume and mute; primary display brightness (DDC/CI or laptop panel)"
         }
         NotchWidget::Sound => "Volume and mute; display brightness needs BetterDisplay running",
         NotchWidget::QuickLaunch => "Open Clipboard, Snippets, Notes or Quicklinks",

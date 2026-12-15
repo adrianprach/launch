@@ -10,7 +10,9 @@ use rune::{
 use launch_search::dictionary::{self, Entry, Part, Sense};
 
 use crate::theme::Palette;
-use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
+use crate::{
+    Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char, is_cmd_shift_char,
+};
 
 /// Tile colour slot for Define Word.
 pub(crate) const DICTIONARY_TILE: usize = 2;
@@ -374,12 +376,7 @@ pub(crate) fn handle_dictionary_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx
         return true;
     }
     let no_selection = s.dict.query.anchor == s.dict.query.focus;
-    if ev.mods.cmd
-        && ev.mods.shift
-        && !ev.mods.ctrl
-        && !ev.mods.alt
-        && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("c"))
-    {
+    if is_cmd_shift_char(ev, 'c') {
         s.copy_dictionary(CopyWhat::Entry, tx);
         return true;
     }
@@ -683,7 +680,11 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
         centered_message(
             "dict-empty",
             "Look up a word".to_owned(),
-            "Meanings, examples, usage notes and origins from the macOS dictionary.",
+            if HAS_DICTIONARY_APP {
+                "Meanings, examples, usage notes and origins from the macOS dictionary."
+            } else {
+                "Look up words from installed offline StarDict dictionaries."
+            },
             scale,
             p,
         )
@@ -696,6 +697,9 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
             if HAS_DICTIONARY_APP {
                 "↵ searches Dictionary.app. If every word is missing, open Dictionary.app once so \
                  macOS downloads its dictionaries."
+            } else if cfg!(target_os = "windows") {
+                "↵ copies the word. Launch reads StarDict dictionaries from \
+                 %USERPROFILE%\\.stardict\\dic and %APPDATA%\\Launch\\stardict\\dic."
             } else {
                 "↵ copies the word. Launch reads StarDict dictionaries from \
                  ~/.local/share/stardict/dic and /usr/share/stardict/dic."
