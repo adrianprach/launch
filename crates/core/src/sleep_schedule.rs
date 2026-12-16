@@ -100,6 +100,8 @@ pub const KNOWN_BROWSERS: &[KnownBrowser] = &[
 
 pub const MAX_SLEEP_ROUTINES: usize = 12;
 pub const MAX_ROUTINE_WARN_MINUTES: u32 = 30;
+/// Longest "run first" entry kept (a Shortcut name, command line or path).
+pub const MAX_RUN_FIRST_CHARS: usize = 1000;
 
 /// Days of the week as a bit set, Monday = bit 0 … Sunday = bit 6.
 pub const EVERY_DAY: u8 = 0b111_1111;
@@ -126,6 +128,9 @@ pub struct SleepRoutine {
     pub pause_music: bool,
     /// Force quit apps that are still open after the grace period (unsaved work is lost).
     pub force_quit: bool,
+    /// Runs before anything is quit; empty = nothing. macOS: a Shortcut's name. Linux: a shell
+    /// command line. Windows: a `.cmd` / `.bat` file (or anything the shell can open).
+    pub run_first: String,
     pub action: RoutineAction,
     /// Minutes of warning (notch countdown) before it runs; 0 runs without warning.
     pub warn_minutes: u32,
@@ -144,6 +149,7 @@ impl Default for SleepRoutine {
             quit_apps: Vec::new(),
             pause_music: true,
             force_quit: false,
+            run_first: String::new(),
             action: RoutineAction::Sleep,
             warn_minutes: 5,
         }
@@ -151,6 +157,26 @@ impl Default for SleepRoutine {
 }
 
 impl SleepRoutine {
+    pub fn has_run_first(&self) -> bool {
+        !self.run_first.trim().is_empty()
+    }
+
+    /// A short name for the "run first" step: the Shortcut name, or a script's file name.
+    pub fn run_first_label(&self) -> String {
+        let raw = self.run_first.trim();
+        let last = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw)
+            .trim_matches(['\'', '"']);
+        let label = if last.is_empty() { raw } else { last };
+        if label.chars().count() > 28 {
+            label.chars().take(27).collect::<String>() + "…"
+        } else {
+            label.to_owned()
+        }
+    }
+
     /// Whether it runs on `weekday` (Monday = 0 … Sunday = 6).
     pub fn runs_on(&self, weekday: u8) -> bool {
         weekday < 7 && self.days & (1 << weekday) != 0
@@ -189,6 +215,9 @@ impl SleepRoutine {
         }
         quits.extend(self.quit_apps.iter().cloned());
         let mut parts = Vec::new();
+        if self.has_run_first() {
+            parts.push(format!("run “{}”", self.run_first_label()));
+        }
         if !quits.is_empty() {
             parts.push(format!(
                 "{} {}",
@@ -231,6 +260,13 @@ pub fn sanitized_sleep_routines(list: Vec<SleepRoutine>) -> Vec<SleepRoutine> {
         r.days &= EVERY_DAY;
         r.warn_minutes = r.warn_minutes.min(MAX_ROUTINE_WARN_MINUTES);
         r.name = r.name.trim().chars().take(60).collect();
+        r.run_first = r
+            .run_first
+            .trim()
+            .chars()
+            .filter(|c| *c != '\n' && *c != '\r')
+            .take(MAX_RUN_FIRST_CHARS)
+            .collect();
         r.quit_apps = r
             .quit_apps
             .iter()
@@ -433,5 +469,24 @@ mod tests {
     fn summary_reads_naturally() {
         let r = SleepRoutine::default();
         assert_eq!(r.summary(), "Quit browsers · pause music · sleep");
+    }
+
+    #[test]
+    fn run_first_step() {
+        let mut r = SleepRoutine {
+            run_first: "  sh '/home/me/.local/share/launch/scripts/bedtime-1.sh'\n".to_owned(),
+            pause_music: false,
+            ..SleepRoutine::default()
+        };
+        assert_eq!(r.run_first_label(), "bedtime-1.sh");
+        assert_eq!(r.summary(), "Run “bedtime-1.sh” · quit browsers · sleep");
+        r = sanitized_sleep_routines(vec![r]).remove(0);
+        assert!(!r.run_first.contains('\n'));
+        r.run_first = "Wind Down".to_owned();
+        assert_eq!(r.run_first_label(), "Wind Down");
+        r.run_first = "C:\\Scripts\\a very long bedtime script name.cmd".to_owned();
+        assert_eq!(r.run_first_label().chars().count(), 28);
+        r.run_first = "   ".to_owned();
+        assert!(!r.has_run_first());
     }
 }

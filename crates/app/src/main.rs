@@ -29,6 +29,7 @@ mod processes;
 mod quicklinks_view;
 mod quit_guard;
 mod raycast_import;
+mod routine_script;
 mod schedule_view;
 mod settings;
 mod shortcut_ui;
@@ -7837,13 +7838,18 @@ fn main() {
         let settings_spec = AppSpec::<SettingsState> {
             setup: Some(|st, waker| {
                 st.ai_ui.set_waker(waker.clone());
+                st.ui.sleep_ai.set_waker(waker.clone());
                 st.ui.icon_cache = Some(ImageCache::new(waker));
             }),
-            poll: Some(|st, _, _| st.ai_ui.poll_models_fetch()),
+            poll: Some(|st, _, _| {
+                let models = st.ai_ui.poll_models_fetch();
+                settings::poll_sleep_ai(st) || models
+            }),
             scenes: &[
                 ("general", |st| {
                     st.ui.section = SettingsSection::General;
                 }),
+                ("sleep-ai", settings::load_sleep_ai_scene),
                 ("themes", |st| {
                     st.ui.section = SettingsSection::Themes;
                 }),
@@ -11564,6 +11570,28 @@ mod tests {
         pointer_double_click(&mut rt, c0x, c0y);
         assert!(rt.state.caffeine.state().active);
         assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn sleep_routine_runs_its_first_step_then_sleeps() {
+        let _ = system_cmd::take_requests();
+        let _ = routine_script::take_requests();
+        let mut s = test_launcher(Vec::new(), "");
+        s.start_routine(launch_core::SleepRoutine {
+            run_first: "Wind Down".to_owned(),
+            quit_browsers: false,
+            pause_music: false,
+            ..launch_core::SleepRoutine::default()
+        });
+        assert_eq!(
+            routine_script::take_requests(),
+            vec!["Wind Down".to_owned()]
+        );
+        let cmds = system_cmd::take_requests();
+        assert!(
+            cmds.iter()
+                .any(|r| r.command == launch_core::SystemCommand::Sleep)
+        );
     }
 
     #[test]

@@ -752,6 +752,8 @@ pub struct SettingsUiState {
     pub place_nickname_edits: Option<Vec<(TextEdit, TextEdit)>>,
     /// Sleep Schedule routine editors, created from prefs on first edit.
     pub sleep_edits: Option<Vec<sleep_section::RoutineEdits>>,
+    /// Sleep Schedule "Write with AI" draft.
+    pub sleep_ai: sleep_section::SleepAi,
     /// Windows: whether the `HKCU\...\Run` value starts this copy of Launch.
     #[cfg(target_os = "windows")]
     pub launch_at_login: bool,
@@ -786,6 +788,7 @@ impl Default for SettingsUiState {
             library_status: None,
             place_nickname_edits: None,
             sleep_edits: None,
+            sleep_ai: sleep_section::SleepAi::default(),
             #[cfg(target_os = "windows")]
             launch_at_login: !(cfg!(test) || rune::is_headless())
                 && launch_macos_ffi::launch_at_login(),
@@ -805,6 +808,7 @@ mod permissions_section;
 mod places_section;
 #[path = "settings/sleep_section.rs"]
 mod sleep_section;
+pub(crate) use sleep_section::{load_sleep_ai_scene, poll_sleep_ai};
 
 pub use ai_section::AiSettingsUi;
 

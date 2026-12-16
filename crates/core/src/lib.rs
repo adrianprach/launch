@@ -26,8 +26,9 @@ pub use notch::{
 };
 pub use release::LAUNCH_RELEASES_URL;
 pub use sleep_schedule::{
-    KNOWN_BROWSERS, KnownBrowser, MAX_SLEEP_ROUTINES, RoutineAction, SleepRoutine, next_routine_id,
-    parse_routine_time, routine_targets_app, sanitized_sleep_routines,
+    KNOWN_BROWSERS, KnownBrowser, MAX_RUN_FIRST_CHARS, MAX_SLEEP_ROUTINES, RoutineAction,
+    SleepRoutine, next_routine_id, parse_routine_time, routine_targets_app,
+    sanitized_sleep_routines,
 };
 pub mod xdg;
 
@@ -1898,6 +1899,7 @@ mod prefs_tests {
                 minute: 15,
                 quit_apps: vec!["Slack".to_owned()],
                 force_quit: true,
+                run_first: "Wind Down".to_owned(),
                 action: RoutineAction::Lock,
                 warn_minutes: 10,
                 ..SleepRoutine::default()
