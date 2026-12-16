@@ -186,6 +186,43 @@ fn start_write(st: &mut SettingsState, i: usize) {
     );
 }
 
+/// The browsers named under "Quit browsers": the ones this platform has, most common first.
+fn browser_examples() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = KNOWN_BROWSERS
+        .iter()
+        .filter(|b| cfg!(target_os = "macos") || b.bundle_id != "com.apple.Safari")
+        .map(|b| b.name)
+        .collect();
+    if cfg!(target_os = "windows")
+        && let Some(edge) = names.iter().position(|n| *n == "Microsoft Edge")
+    {
+        let edge = names.remove(edge);
+        names.insert(0, edge);
+    }
+    names.truncate(6);
+    names
+}
+
+/// What "Also quit" matches on this platform.
+fn apps_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "App names or bundle IDs, separated by commas"
+    } else if cfg!(target_os = "windows") {
+        "App names or .exe names, separated by commas"
+    } else {
+        "App or executable names, separated by commas"
+    }
+}
+
+/// Which players "Pause music" reaches on this platform.
+fn music_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Whatever is playing in Windows' media controls"
+    } else {
+        "Music, Spotify or YouTube Music, if it's playing"
+    }
+}
+
 /// "Use it": macOS copies the script and opens Shortcuts to make the shortcut; elsewhere the
 /// script is saved in the data folder and becomes the routine's "run first" step.
 fn use_draft(st: &mut SettingsState, i: usize, tx: &mut Tx) {
@@ -433,10 +470,9 @@ fn render_routine(
         p,
     );
 
-    let browsers: Vec<&str> = KNOWN_BROWSERS.iter().take(6).map(|b| b.name).collect();
     let browsers_row = setting_row(
         "Quit browsers",
-        Some(format!("{}, and more", browsers.join(", "))),
+        Some(format!("{}, and more", browser_examples().join(", "))),
         toggle_switch(
             format!("toggle-sleep-browsers-{i}"),
             "Quit browsers",
@@ -470,7 +506,7 @@ fn render_routine(
         });
     let apps_row = setting_row(
         "Also quit",
-        Some("App names or bundle IDs, separated by commas".to_owned()),
+        Some(apps_hint().to_owned()),
         compact_input_box(240.0, p, apps_input),
         true,
         p,
@@ -478,7 +514,7 @@ fn render_routine(
 
     let music_row = setting_row(
         "Pause music",
-        Some("Music, Spotify or YouTube Music, if it's playing".to_owned()),
+        Some(music_hint().to_owned()),
         toggle_switch(
             format!("toggle-sleep-music-{i}"),
             "Pause music",
