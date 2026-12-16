@@ -147,28 +147,47 @@ impl ClipboardWatcher {
         // up the listener's window; changes that arrive meanwhile are read once.
         #[cfg(target_os = "windows")]
         {
+            /// Waits before reading again while another app still holds the clipboard open
+            /// (the copying app, Windows' own history, remote-desktop sync). Apps that write
+            /// with no owner window (RustDesk) send a single notification, so a read that finds
+            /// the clipboard busy must try again or the copy is lost.
+            const BUSY_RETRY_MS: &[u64] = &[50, 100, 200, 400, 800];
+
             let suppress = Arc::clone(&self.suppress);
             let (wake, woken) = std::sync::mpsc::channel::<()>();
             let Ok(worker) = std::thread::Builder::new()
                 .name("launch-clipboard-watch".to_owned())
                 .spawn(move || {
-                    while woken.recv().is_ok() {
-                        while woken.try_recv().is_ok() {}
+                    let handle_change = || {
                         // Launch's own copies are dropped anyway; don't read them back first.
                         if ClipboardOpGuard::is_suppressed() {
-                            continue;
+                            return;
                         }
                         let skip_concealed = store
                             .lock()
                             .map(|s| s.config().skip_concealed)
                             .unwrap_or(true);
-                        let Some(capture) = crate::windows::read_capture(skip_concealed) else {
-                            continue;
-                        };
-                        if ingest_capture(capture, &store, &suppress) {
+                        let mut read = crate::windows::read_capture(skip_concealed);
+                        for &delay in BUSY_RETRY_MS {
+                            if read.is_ok() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(delay));
+                            read = crate::windows::read_capture(skip_concealed);
+                        }
+                        if let Ok(Some(capture)) = read
+                            && ingest_capture(capture, &store, &suppress)
+                        {
                             revision.fetch_add(1, Ordering::AcqRel);
                             on_change();
                         }
+                    };
+                    while woken.recv().is_ok() {
+                        while woken.try_recv().is_ok() {}
+                        // One copy that trips a bug must not end clipboard history for the
+                        // rest of the session: the next copy still gets read.
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handle_change));
                     }
                 })
             else {
@@ -278,9 +297,10 @@ fn ingest_capture(
     store: &Mutex<ClipboardStore>,
     suppress: &SuppressSlot,
 ) -> bool {
-    let Ok(mut st) = store.lock() else {
-        return false;
-    };
+    // A panic while saving an earlier copy poisons the lock; the store itself is still usable.
+    let mut st = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let preview_fp = preview_fingerprint(&capture);
     if preview_fp
         .as_deref()

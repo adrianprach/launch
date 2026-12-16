@@ -1,3 +1,11 @@
+// A GUI app on Windows: without this, starting launch.exe opens a console window, and
+// closing that console kills Launch. Tooling builds keep the console for headless
+// `--scene` / `--snap` / `--tree` output, and test builds keep it for the harness.
+#![cfg_attr(
+    all(target_os = "windows", not(feature = "tooling"), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod ai_view;
 mod answer_card;
 #[cfg(target_os = "macos")]
