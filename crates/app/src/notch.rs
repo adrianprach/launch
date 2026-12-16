@@ -176,6 +176,8 @@ impl BedtimeSnap {
 pub enum ToastKind {
     Copied,
     Snippet,
+    /// A Sleep Schedule routine's step (always shown while the notch is on).
+    Routine,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2161,6 +2163,7 @@ fn collapsed_content(s: &NotchState, b: ShapeBox, nc: &NotchColors) -> El {
             let glyph = match t.kind {
                 ToastKind::Copied => Glyph::Check,
                 ToastKind::Snippet => Glyph::Code,
+                ToastKind::Routine => Glyph::Moon,
             };
             let icon = render_glyph(glyph, 15.0, nc.success);
             if vertical {

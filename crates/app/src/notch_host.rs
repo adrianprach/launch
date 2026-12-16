@@ -567,6 +567,7 @@ impl NotchLink {
             && match kind {
                 ToastKind::Copied => settings.show_copies,
                 ToastKind::Snippet => settings.show_snippets,
+                ToastKind::Routine => true,
             };
         if !wanted {
             return;

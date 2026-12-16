@@ -17,6 +17,7 @@ use rune::{row, text, text_input};
 use crate::icons::{Glyph, render_tile_glyph};
 use crate::notch::BedtimeSnap;
 use crate::processes::{self, ProcessEntry};
+use crate::routine_script;
 use crate::sleep_schedule::{self, Pending, QUIT_GRACE_SECS, Scheduler, WakeTimer};
 use crate::theme::Palette;
 use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
@@ -27,11 +28,15 @@ pub(crate) const SLEEP_TILE: usize = 5;
 /// How often a running routine checks whether its apps have quit.
 const QUIT_CHECK_SECS: i64 = 2;
 
-/// A routine whose apps are quitting.
+/// A routine that is running its "run first" step, or whose apps are quitting.
 struct ActiveRun {
     routine: SleepRoutine,
     targets: Vec<ProcessEntry>,
+    /// While `script_pending`: when to stop waiting for the step. Then: when to stop waiting
+    /// for the apps.
     finish_at: i64,
+    /// The "run first" step hasn't finished yet; nothing has been quit.
+    script_pending: bool,
 }
 
 /// Sleep Schedule state (lives in `Launcher::bedtime`).
@@ -41,6 +46,8 @@ pub(crate) struct BedtimeUi {
     flash: Option<String>,
     scheduler: Scheduler,
     timer: Option<WakeTimer>,
+    /// For the "run first" thread to report back (real runs only).
+    handle: Option<AppHandle<Launcher>>,
     run: Option<ActiveRun>,
     /// What the notch shows (so it's only told about changes).
     shown: Option<(u64, BedtimeSnap)>,
@@ -56,6 +63,7 @@ impl Default for BedtimeUi {
             flash: None,
             scheduler: Scheduler::new(sleep_schedule::now_unix_secs()),
             timer: None,
+            handle: None,
             run: None,
             shown: None,
             fixed_now: None,
@@ -129,6 +137,7 @@ fn when_label(run_at: i64, now: i64, fmt: launch_core::TimeFormat) -> String {
 impl Launcher {
     /// Starts the wake timer (real runs only) and does the first tick.
     pub(crate) fn install_bedtime_timer(&mut self, handle: AppHandle<Launcher>) {
+        self.bedtime.handle = Some(handle.clone());
         self.bedtime.timer = Some(WakeTimer::new(move || {
             handle.update(|s, _| s.bedtime_tick());
         }));
@@ -149,7 +158,16 @@ impl Launcher {
                 self.start_routine(r.clone());
             }
         }
-        if let Some(run) = self.bedtime.run.as_ref() {
+        if let Some(run) = self.bedtime.run.as_ref().filter(|r| r.script_pending) {
+            if now >= run.finish_at {
+                if let Some(run) = self.bedtime.run.take() {
+                    self.quit_routine_apps(run.routine);
+                }
+            } else {
+                next_wake = Some(next_wake.map_or(run.finish_at, |w| w.min(run.finish_at)));
+            }
+        }
+        if let Some(run) = self.bedtime.run.as_ref().filter(|r| !r.script_pending) {
             let all_gone = {
                 let running = processes::list();
                 !run.targets
@@ -197,10 +215,91 @@ impl Launcher {
         self.bedtime_tick();
     }
 
-    fn start_routine(&mut self, routine: SleepRoutine) {
+    pub(crate) fn start_routine(&mut self, routine: SleepRoutine) {
         if let Some(prev) = self.bedtime.run.take() {
-            self.finish_routine(prev);
+            if prev.script_pending {
+                self.quit_routine_apps(prev.routine);
+                if let Some(prev) = self.bedtime.run.take() {
+                    self.finish_routine(prev);
+                }
+            } else {
+                self.finish_routine(prev);
+            }
         }
+        if routine.has_run_first() {
+            let Some(handle) = self.bedtime.handle.clone() else {
+                // Tests and headless runs: recorded, then straight on.
+                if let Err(err) = routine_script::run(&routine.run_first) {
+                    self.run_first_failed(&routine, err);
+                }
+                self.quit_routine_apps(routine);
+                return;
+            };
+            let (id, spec) = (routine.id, routine.run_first.clone());
+            let wait = if routine_script::waits_for_finish() {
+                routine_script::RUN_FIRST_TIMEOUT_SECS
+            } else {
+                routine_script::RUN_FIRST_HEAD_START_SECS
+            };
+            self.bedtime.run = Some(ActiveRun {
+                routine,
+                targets: Vec::new(),
+                // The thread reports back first; this is only a backstop.
+                finish_at: now(self) + wait + 10,
+                script_pending: true,
+            });
+            let spawned = std::thread::Builder::new()
+                .name("launch-sleep-run-first".to_owned())
+                .spawn(move || {
+                    let result = routine_script::run(&spec);
+                    if result.is_ok() && !routine_script::waits_for_finish() {
+                        std::thread::sleep(std::time::Duration::from_secs(
+                            routine_script::RUN_FIRST_HEAD_START_SECS as u64,
+                        ));
+                    }
+                    handle.update(move |s, _| s.run_first_done(id, result));
+                });
+            if spawned.is_err()
+                && let Some(run) = self.bedtime.run.take()
+            {
+                self.quit_routine_apps(run.routine);
+            }
+            return;
+        }
+        self.quit_routine_apps(routine);
+    }
+
+    /// The "run first" step of routine `id` finished (or failed): on to quitting apps.
+    fn run_first_done(&mut self, id: u64, result: Result<(), String>) {
+        let pending = self
+            .bedtime
+            .run
+            .as_ref()
+            .is_some_and(|r| r.script_pending && r.routine.id == id);
+        if !pending {
+            return;
+        }
+        let Some(run) = self.bedtime.run.take() else {
+            return;
+        };
+        if let Err(err) = result {
+            self.run_first_failed(&run.routine, err);
+        }
+        self.quit_routine_apps(run.routine);
+        self.bedtime_tick();
+    }
+
+    fn run_first_failed(&mut self, routine: &SleepRoutine, err: String) {
+        eprintln!("launch: sleep schedule: {err}");
+        self.notch.push_toast(
+            crate::notch::ToastKind::Routine,
+            format!("“{}” didn't run", routine.run_first_label()),
+        );
+        self.bedtime.flash = Some(err);
+    }
+
+    /// Pauses music and asks the routine's apps to quit; [`Self::finish_routine`] follows.
+    fn quit_routine_apps(&mut self, routine: SleepRoutine) {
         if routine.pause_music {
             pause_music();
         }
@@ -217,6 +316,7 @@ impl Launcher {
             routine,
             finish_at: now(self) + QUIT_GRACE_SECS,
             targets,
+            script_pending: false,
         };
         if run.targets.is_empty() {
             self.finish_routine(run);

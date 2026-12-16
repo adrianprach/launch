@@ -5,7 +5,7 @@
 # microsoft/winget-pkgs under manifests/a/AdrianPrach/Launch/<version>/ (or use
 # `wingetcreate update AdrianPrach.Launch --version <version> --urls <msi url>`).
 PackageIdentifier: AdrianPrach.Launch
-PackageVersion: 0.5.4
+PackageVersion: 0.5.5
 DefaultLocale: en-US
 ManifestType: version
 ManifestVersion: 1.10.0
