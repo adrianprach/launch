@@ -6,7 +6,7 @@
 #   ReleaseDate      the release day, YYYY-MM-DD
 # UpgradeCode is fixed in crates/app/wix/main.wxs and must not change.
 PackageIdentifier: AdrianPrach.Launch
-PackageVersion: 0.5.5
+PackageVersion: 0.5.6
 InstallerLocale: en-US
 MinimumOSVersion: 10.0.19045.0
 InstallerType: wix
@@ -19,7 +19,7 @@ UpgradeBehavior: install
 # ReleaseDate: YYYY-MM-DD
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/adrianprach/launch/releases/download/v0.5.5/Launch-0.5.5-windows-x86_64.msi
+    InstallerUrl: https://github.com/adrianprach/launch/releases/download/v0.5.6/Launch-0.5.6-windows-x86_64.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     ProductCode: "{00000000-0000-0000-0000-000000000000}"
     AppsAndFeaturesEntries:
