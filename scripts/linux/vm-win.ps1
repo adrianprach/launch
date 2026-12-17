@@ -47,6 +47,16 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 [ -d ~/.cargo/bin ] && export PATH="$HOME/.cargo/bin:$PATH"
 '@ -replace "`r`n", "`n"
 
+# ssh.exe writes to stderr while the VM boots ("Connection timed out during banner exchange").
+# Windows PowerShell 5.1 turns native stderr into a terminating error under
+# $ErrorActionPreference = "Stop", even with 2>$null, so probe through cmd.exe instead.
+function Test-VmSsh {
+    param([string]$RemoteCmd = "true")
+    $optStr = ($SshOpts | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join " "
+    cmd /c "ssh.exe $optStr dev@127.0.0.1 `"$RemoteCmd`" >nul 2>nul"
+    return ($LASTEXITCODE -eq 0)
+}
+
 function Get-VmState {
     if (-not (Test-Path $VBoxManage)) { throw "VBoxManage.exe not found at $VBoxManage" }
     $info = & $VBoxManage showvminfo $VmName --machinereadable 2>$null
@@ -68,8 +78,7 @@ switch ($Command) {
             if ($LASTEXITCODE -ne 0) { throw "VBoxManage startvm failed" }
         }
         for ($i = 0; $i -lt 60; $i++) {
-            & ssh.exe @SshOpts "dev@127.0.0.1" "true" 2>$null
-            if ($LASTEXITCODE -eq 0) {
+            if (Test-VmSsh) {
                 Write-Output "SSH ready on 127.0.0.1:$SshPort"
                 exit 0
             }
@@ -79,7 +88,7 @@ switch ($Command) {
     }
     "stop" {
         if ((Get-VmState) -eq "running") {
-            & ssh.exe @SshOpts "dev@127.0.0.1" "sudo poweroff" 2>$null | Out-Null
+            Test-VmSsh "sudo poweroff" | Out-Null
             for ($i = 0; $i -lt 25; $i++) {
                 if ((Get-VmState) -eq "poweroff") { exit 0 }
                 Start-Sleep -Seconds 1

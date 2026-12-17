@@ -358,7 +358,16 @@ pub fn routine_targets_app(
     {
         return true;
     }
-    routine.quit_apps.iter().any(|want| name_matches(want))
+    // "slack.exe" in the list matches as "slack", like the process's own `.exe` above.
+    routine.quit_apps.iter().any(|want| {
+        let want = want.trim();
+        let stem = want
+            .len()
+            .checked_sub(4)
+            .filter(|&at| want.is_char_boundary(at) && want[at..].eq_ignore_ascii_case(".exe"))
+            .map_or(want, |at| &want[..at]);
+        !stem.is_empty() && name_matches(stem)
+    })
 }
 
 #[cfg(test)]
@@ -439,6 +448,15 @@ mod tests {
             Some("com.apple.Terminal"),
             None
         ));
+        r.quit_apps = vec!["Code.EXE".to_owned()];
+        assert!(routine_targets_app(
+            &r,
+            "Visual Studio Code",
+            None,
+            Some("C:\\Users\\x\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe")
+        ));
+        r.quit_apps = vec![".exe".to_owned()];
+        assert!(!routine_targets_app(&r, "", None, None));
         r.quit_browsers = false;
         assert!(!routine_targets_app(
             &r,

@@ -627,11 +627,18 @@ pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, out))
 }
 
-/// Reads the clipboard now (called from the listener thread on each change). `None` when it
-/// can't be opened, holds nothing Launch keeps, or is concealed and `skip_concealed`.
+/// Another app kept the clipboard open through every retry; reading again later may work.
 #[cfg(target_os = "windows")]
-pub(crate) fn read_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
-    let (raw, types) = launch_macos_ffi::clipboard::read(|formats, read| {
+#[derive(Debug)]
+pub(crate) struct ClipboardBusy;
+
+/// Reads the clipboard now (called from the listener's worker on each change). `Ok(None)` when
+/// it holds nothing Launch keeps, or is concealed and `skip_concealed`.
+#[cfg(target_os = "windows")]
+pub(crate) fn read_capture(
+    skip_concealed: bool,
+) -> Result<Option<ClipboardCapture>, ClipboardBusy> {
+    let Some((raw, types)) = launch_macos_ffi::clipboard::read(|formats, read| {
         let list: Vec<Format<'_>> = formats
             .iter()
             .map(|f| Format {
@@ -641,7 +648,12 @@ pub(crate) fn read_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
             .collect();
         let types: Vec<String> = formats.iter().map(|f| f.name.clone()).collect();
         (read_raw(&list, read, skip_concealed), types)
-    })?;
+    }) else {
+        return Err(ClipboardBusy);
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
     let source = launch_macos_ffi::foreground::foreground_window()
         .and_then(launch_macos_ffi::foreground::window_process_name)
         .map(|exe| {
@@ -652,7 +664,7 @@ pub(crate) fn read_capture(skip_concealed: bool) -> Option<ClipboardCapture> {
             (Some(exe), Some(name))
         })
         .unwrap_or((None, None));
-    capture_from_raw(raw?, types, source)
+    Ok(capture_from_raw(raw, types, source))
 }
 
 #[cfg(test)]

@@ -1,3 +1,11 @@
+// A GUI app on Windows: without this, starting launch.exe opens a console window, and
+// closing that console kills Launch. Tooling builds keep the console for headless
+// `--scene` / `--snap` / `--tree` output, and test builds keep it for the harness.
+#![cfg_attr(
+    all(target_os = "windows", not(feature = "tooling"), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod ai_view;
 mod answer_card;
 #[cfg(target_os = "macos")]
@@ -12574,8 +12582,11 @@ mod tests {
         let press = |rt: &mut Runtime<Launcher>, x: f32, y: f32| {
             rt.pointer_move(x, y);
             rt.pointer_down(x, y);
+            // Linux waits for the pointer to travel past Rune's drag threshold (8 pt) before
+            // moving the window; macOS and Windows start on the press. Move on every platform.
+            rt.pointer_move(x + 10.0, y);
             let action = rt.take_titlebar_action();
-            rt.pointer_up(x, y);
+            rt.pointer_up(x + 10.0, y);
             action
         };
         // The empty strip under the results and the footer's left side: nothing takes those
