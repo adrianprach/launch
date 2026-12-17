@@ -105,9 +105,12 @@ fi
 
 mkdir -p "$OUT_DIR"
 
-STAGE_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d)"
+STAGE_DIR="$TMP_DIR/stage"
+RW_DMG="$TMP_DIR/Launch-rw.dmg"
+mkdir -p "$STAGE_DIR"
 cleanup() {
-    rm -rf "$STAGE_DIR"
+    rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
@@ -119,14 +122,24 @@ DMG_NAME="Launch-${VERSION}-${ARCH_LABEL}.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 rm -f "$DMG_PATH"
 
-echo "==> Creating compressed DMG: $DMG_PATH"
+STAGE_KB="$(du -sk "$STAGE_DIR" | awk '{print $1}')"
+DMG_MB="$(( STAGE_KB / 1024 + 64 ))"
+
+echo "==> Creating compressed DMG: $DMG_PATH (staged ${STAGE_KB} KiB, volume ${DMG_MB} MiB)"
 hdiutil create \
     -volname "Launch" \
     -srcfolder "$STAGE_DIR" \
+    -size "${DMG_MB}m" \
     -ov \
+    -format UDRW \
+    "$RW_DMG" >/dev/null
+hdiutil convert \
+    "$RW_DMG" \
     -format UDZO \
     -imagekey zlib-level=9 \
-    "$DMG_PATH" >/dev/null
+    -ov \
+    -o "$DMG_PATH" >/dev/null
+rm -f "$RW_DMG"
 
 if [[ -n "${LAUNCH_SIGN_IDENTITY:-}" ]]; then
     echo "==> Signing DMG with Developer ID identity: $LAUNCH_SIGN_IDENTITY"

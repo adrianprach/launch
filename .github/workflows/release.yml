@@ -126,6 +126,7 @@ jobs:
           if [[ "${{ steps.signing.outputs.signed }}" == "true" && ( -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" ) ]]; then
               echo "::warning::Notarization secrets (APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD) are incomplete; Launch.app will be Developer ID signed without notarization."
           fi
+          rm -rf target/debug target/release
           ./scripts/build-app.sh
 
       - name: Package DMG, ZIP, and checksums
@@ -133,7 +134,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: ./scripts/make-dmg.sh
+        run: |
+          rm -rf target/aarch64-apple-darwin target/x86_64-apple-darwin
+          df -h /
+          ./scripts/make-dmg.sh
 
       - name: Clean up temporary signing keychain
         if: always()
