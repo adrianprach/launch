@@ -374,6 +374,12 @@ pub enum Action {
     MySchedule,
     /// Open the Sleep Schedule screen (bedtime routines).
     SleepSchedule,
+    /// One-off sleep timer: run the bedtime steps in this many minutes.
+    SleepTimerIn(u32),
+    /// One-off sleep timer: run the bedtime steps at this Unix time (seconds).
+    SleepTimerAt(i64),
+    /// Cancel the sleep timer.
+    CancelSleepTimer,
     /// Open the Emoji & Symbols picker.
     SearchEmoji,
     /// Open Quick AI chat.

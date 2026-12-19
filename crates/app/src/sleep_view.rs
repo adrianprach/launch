@@ -9,7 +9,8 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use launch_core::{
-    RoutineAction, SleepRoutine, SystemCommand, next_routine_id, routine_targets_app,
+    Action, IconRef, ItemId, ItemKind, RoutineAction, SearchItem, SleepRoutine, SystemCommand,
+    next_routine_id, routine_targets_app,
 };
 use rune::{AppHandle, Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el};
 use rune::{row, text, text_input};
@@ -28,6 +29,136 @@ pub(crate) const SLEEP_TILE: usize = 5;
 /// How often a running routine checks whether its apps have quit.
 const QUIT_CHECK_SECS: i64 = 2;
 
+/// The sleep timer's id on the notch (never a routine's: those count up from 1).
+pub(crate) const TIMER_ID: u64 = u64::MAX;
+/// What "Sleep in 30 Minutes" and ⌘T start.
+pub(crate) const DEFAULT_TIMER_MINUTES: u32 = 30;
+/// The notch counts down the timer's last minutes.
+const TIMER_WARN_SECS: i64 = 5 * 60;
+/// Longest timer (a day): past that it's a routine.
+const MAX_TIMER_MINUTES: u32 = 24 * 60;
+
+/// A one-off "sleep in 30 minutes". Not saved: quitting Launch cancels it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SleepTimer {
+    pub(crate) run_at: i64,
+    started: i64,
+}
+
+impl SleepTimer {
+    fn warn_from(&self) -> i64 {
+        (self.run_at - TIMER_WARN_SECS).max(self.started)
+    }
+}
+
+/// The steps the timer runs: those of the first routine that's on (else the first, else the
+/// default Bedtime ones), run straight away with no warning of their own.
+fn timer_routine(routines: &[SleepRoutine]) -> SleepRoutine {
+    let base = routines
+        .iter()
+        .find(|r| r.enabled)
+        .or_else(|| routines.first())
+        .cloned()
+        .unwrap_or_default();
+    SleepRoutine {
+        id: TIMER_ID,
+        name: "Sleep timer".to_owned(),
+        warn_minutes: 0,
+        ..base
+    }
+}
+
+/// "Sleep in 45m", "sleep at 23:30", "sleep timer 1h", "cancel sleep timer": the timer the
+/// root query asks for. `Err(())` means "cancel".
+fn parse_timer_query(query: &str, now: &jiff::ZonedDateTime) -> Option<Result<i64, ()>> {
+    let q = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if matches!(
+        q.as_str(),
+        "cancel sleep timer" | "cancel sleep" | "sleep cancel" | "stop sleep timer"
+    ) || ["off", "cancel", "stop"]
+        .iter()
+        .any(|w| q == format!("sleep timer {w}"))
+    {
+        return Some(Err(()));
+    }
+    let (rest, at) = match q.strip_prefix("sleep at ").or(q.strip_prefix("sleep by ")) {
+        Some(r) => (r, true),
+        None => (
+            q.strip_prefix("sleep in ")
+                .or(q.strip_prefix("sleep after "))
+                .or(q.strip_prefix("sleep timer "))?,
+            false,
+        ),
+    };
+    let rest = rest.strip_prefix("for ").unwrap_or(rest).trim();
+    let now_secs = now.timestamp().as_second();
+    if !at {
+        let minutes = launch_search::parse_duration_minutes(rest)
+            .or_else(|| rest.parse::<u32>().ok().filter(|m| *m > 0));
+        if let Some(m) = minutes.filter(|m| *m <= MAX_TIMER_MINUTES) {
+            return Some(Ok(now_secs + i64::from(m) * 60));
+        }
+    }
+    let target = launch_search::parse_until_time(rest, now)?;
+    let secs = target.timestamp().as_second();
+    (secs > now_secs && secs - now_secs <= i64::from(MAX_TIMER_MINUTES) * 60).then_some(Ok(secs))
+}
+
+/// "30 min", "1h 5m".
+fn minutes_label(secs: i64) -> String {
+    let m = ((secs.max(0) + 59) / 60) as u32;
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// The root row for a timer query, above the search results.
+pub(crate) fn query_search_item(s: &Launcher, query: &str) -> Option<SearchItem> {
+    let now_secs = now(s);
+    let now_z = Timestamp::from_second(now_secs)
+        .ok()?
+        .to_zoned_datetime(TimeZone::system());
+    let fmt = s.prefs.time_format;
+    let (title, subtitle, action) = match parse_timer_query(query, &now_z)? {
+        Err(()) => {
+            let t = s.bedtime.sleep_timer?;
+            (
+                "Cancel Sleep Timer".to_owned(),
+                format!("It would run at {}", clock(t.run_at, fmt)),
+                Action::CancelSleepTimer,
+            )
+        }
+        Ok(at) => {
+            let steps = timer_routine(&s.prefs.sleep_routines).summary();
+            let replacing = if s.bedtime.sleep_timer.is_some() {
+                " · replaces the current timer"
+            } else {
+                ""
+            };
+            (
+                format!("Sleep in {}", minutes_label(at - now_secs)),
+                format!("At {} · {steps}{replacing}", clock(at, fmt)),
+                Action::SleepTimerAt(at),
+            )
+        }
+    };
+    Some(SearchItem {
+        id: ItemId("sleep-timer:query".to_owned()),
+        kind: ItemKind::Builtin,
+        title,
+        subtitle,
+        icon: IconRef::Symbol("sleep"),
+        keywords: Vec::new(),
+        actions: vec![action],
+    })
+}
+
 /// A routine that is running its "run first" step, or whose apps are quitting.
 struct ActiveRun {
     routine: SleepRoutine,
@@ -45,6 +176,7 @@ pub(crate) struct BedtimeUi {
     pub(crate) picked: usize,
     flash: Option<String>,
     scheduler: Scheduler,
+    pub(crate) sleep_timer: Option<SleepTimer>,
     timer: Option<WakeTimer>,
     /// For the "run first" thread to report back (real runs only).
     handle: Option<AppHandle<Launcher>>,
@@ -52,7 +184,7 @@ pub(crate) struct BedtimeUi {
     /// What the notch shows (so it's only told about changes).
     shown: Option<(u64, BedtimeSnap)>,
     /// Pins "now" for headless scenes and tests.
-    fixed_now: Option<i64>,
+    pub(crate) fixed_now: Option<i64>,
 }
 
 impl Default for BedtimeUi {
@@ -61,6 +193,7 @@ impl Default for BedtimeUi {
             query: TextEdit::default(),
             picked: 0,
             flash: None,
+            sleep_timer: None,
             scheduler: Scheduler::new(sleep_schedule::now_unix_secs()),
             timer: None,
             handle: None,
@@ -158,6 +291,32 @@ impl Launcher {
                 self.start_routine(r.clone());
             }
         }
+        let mut timer_snap = None;
+        if let Some(t) = self.bedtime.sleep_timer {
+            if now >= t.run_at {
+                self.bedtime.sleep_timer = None;
+                // Asleep (or Launch stuck) well past it: never run late.
+                if now - t.run_at <= sleep_schedule::MISSED_GRACE_SECS {
+                    self.start_routine(timer_routine(&routines));
+                }
+            } else {
+                let wake = if now < t.warn_from() {
+                    t.warn_from()
+                } else {
+                    timer_snap = Some((
+                        TIMER_ID,
+                        BedtimeSnap {
+                            name: "Sleep timer".to_owned(),
+                            summary: timer_routine(&routines).summary(),
+                            run_at: t.run_at,
+                            warn_from: t.warn_from(),
+                        },
+                    ));
+                    t.run_at
+                };
+                next_wake = Some(next_wake.map_or(wake, |w| w.min(wake)));
+            }
+        }
         if let Some(run) = self.bedtime.run.as_ref().filter(|r| r.script_pending) {
             if now >= run.finish_at {
                 if let Some(run) = self.bedtime.run.take() {
@@ -196,6 +355,10 @@ impl Launcher {
                 },
             ))
         });
+        let snap = match (snap, timer_snap) {
+            (Some(a), Some(b)) => Some(if b.1.run_at < a.1.run_at { b } else { a }),
+            (a, b) => a.or(b),
+        };
         if self.bedtime.shown != snap {
             self.notch
                 .set_bedtime(snap.as_ref().map(|(_, b)| b.clone()));
@@ -386,15 +549,78 @@ impl Launcher {
 
     /// Skips the routine counting down on the notch.
     pub(crate) fn skip_counting_down_routine(&mut self) {
-        if let Some((id, _)) = self.bedtime.shown.clone() {
-            self.skip_routine(id);
+        match self.bedtime.shown.clone() {
+            Some((TIMER_ID, _)) => self.cancel_sleep_timer(None),
+            Some((id, _)) => self.skip_routine(id),
+            None => {}
         }
     }
 
     /// Snoozes the routine counting down on the notch.
     pub(crate) fn snooze_counting_down_routine(&mut self) {
-        if let Some((id, _)) = self.bedtime.shown.clone() {
-            self.snooze_routine(id);
+        match self.bedtime.shown.clone() {
+            Some((TIMER_ID, _)) => self.snooze_sleep_timer(),
+            Some((id, _)) => self.snooze_routine(id),
+            None => {}
+        }
+    }
+
+    /// Starts (or replaces) the sleep timer and closes the launcher.
+    pub(crate) fn start_sleep_timer(&mut self, run_at: i64, tx: &mut Tx) {
+        self.set_sleep_timer(run_at);
+        crate::reset_and_close(self, tx);
+    }
+
+    pub(crate) fn set_sleep_timer(&mut self, run_at: i64) {
+        let now = now(self);
+        let run_at = run_at.max(now + 60);
+        self.bedtime.sleep_timer = Some(SleepTimer {
+            run_at,
+            started: now,
+        });
+        let at = clock(run_at, self.prefs.time_format);
+        self.bedtime.flash = Some(format!("Sleep timer set for {at}"));
+        self.notch.push_toast(
+            crate::notch::ToastKind::Routine,
+            format!("Sleeping at {at}"),
+        );
+        self.bedtime_tick();
+    }
+
+    pub(crate) fn cancel_sleep_timer(&mut self, tx: Option<&mut Tx>) {
+        if self.bedtime.sleep_timer.take().is_some() {
+            self.bedtime.flash = Some("Sleep timer cancelled".to_owned());
+            self.notch
+                .push_toast(crate::notch::ToastKind::Routine, "Sleep timer cancelled");
+        }
+        self.bedtime_tick();
+        if let Some(tx) = tx
+            && self.mode != LauncherMode::Sleep
+        {
+            crate::reset_and_close(self, tx);
+        }
+    }
+
+    fn snooze_sleep_timer(&mut self) {
+        let now = now(self);
+        if let Some(t) = &mut self.bedtime.sleep_timer {
+            t.run_at = t.run_at.max(now) + sleep_schedule::SNOOZE_SECS;
+            t.started = now;
+            self.bedtime.flash = Some(format!(
+                "Sleep timer moved to {}",
+                clock(t.run_at, self.prefs.time_format)
+            ));
+        }
+        self.bedtime_tick();
+    }
+
+    /// ⌘T on the Sleep Schedule screen: start the default timer, or cancel the running one.
+    fn toggle_sleep_timer(&mut self, tx: &mut Tx) {
+        if self.bedtime.sleep_timer.is_some() {
+            self.cancel_sleep_timer(Some(tx));
+        } else {
+            let at = now(self) + i64::from(DEFAULT_TIMER_MINUTES) * 60;
+            self.start_sleep_timer(at, tx);
         }
     }
 
@@ -530,7 +756,10 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn primary_sleep_action(&mut self, _tx: &mut Tx) {
+    pub(crate) fn primary_sleep_action(&mut self, tx: &mut Tx) {
+        if let Some(at) = typed_timer(self) {
+            return self.start_sleep_timer(at, tx);
+        }
         self.toggle_picked_routine();
     }
 }
@@ -544,6 +773,30 @@ fn clock_hm(hour: u8, minute: u8, fmt: launch_core::TimeFormat) -> String {
                 h => h,
             };
             format!("{h}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
+        }
+    }
+}
+
+/// The Sleep Schedule query read as a timer ("45m", "1h", "23:30"), when no routine matches it.
+fn typed_timer(s: &Launcher) -> Option<i64> {
+    let q = s.bedtime.query.text.trim();
+    if q.is_empty() || !visible(s).is_empty() {
+        return None;
+    }
+    let now_z = Timestamp::from_second(now(s))
+        .ok()?
+        .to_zoned_datetime(TimeZone::system());
+    parse_timer_query(&format!("sleep in {q}"), &now_z)
+        .or_else(|| parse_timer_query(&format!("sleep at {q}"), &now_z))?
+        .ok()
+}
+
+impl Launcher {
+    /// ⌘T / ↵ on a typed duration: start that timer, else toggle the default one.
+    fn sleep_timer_from_screen(&mut self, tx: &mut Tx) {
+        match typed_timer(self) {
+            Some(at) => self.start_sleep_timer(at, tx),
+            None => self.toggle_sleep_timer(tx),
         }
     }
 }
@@ -623,6 +876,17 @@ pub(crate) fn sleep_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>
         });
     }
     actions.push(PanelActionItem {
+        id: PanelActionId::SleepTimer,
+        group: 2,
+        label: match (s.bedtime.sleep_timer, typed_timer(s)) {
+            (_, Some(at)) => format!("Sleep in {}", minutes_label(at - now(s))),
+            (Some(_), None) => "Cancel Sleep Timer".to_owned(),
+            (None, None) => format!("Sleep in {DEFAULT_TIMER_MINUTES} Minutes"),
+        },
+        keycaps: &["⌘", "T"],
+        destructive: false,
+    });
+    actions.push(PanelActionItem {
         id: PanelActionId::SleepNew,
         group: 2,
         label: "New Routine".to_owned(),
@@ -658,6 +922,7 @@ pub(crate) fn execute_sleep_action(s: &mut Launcher, action: PanelActionId, tx: 
         }
         PanelActionId::SleepRunNow => return s.run_picked_routine_now(tx),
         PanelActionId::SleepNew => s.add_default_routine(),
+        PanelActionId::SleepTimer => return s.sleep_timer_from_screen(tx),
         PanelActionId::SleepEdit => return s.edit_sleep_routines_in_settings(tx),
         _ => return,
     }
@@ -686,6 +951,10 @@ pub(crate) fn handle_sleep_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> 
     }
     if is_cmd_char(ev, 'n') {
         s.add_default_routine();
+        return true;
+    }
+    if is_cmd_char(ev, 't') {
+        s.sleep_timer_from_screen(tx);
         return true;
     }
     if is_cmd_char(ev, 'e') {
@@ -766,7 +1035,21 @@ pub(crate) fn render_sleep_view(s: &Launcher, p: &Palette) -> El {
     let body = if s.prefs.sleep_routines.is_empty() {
         empty_state(
             "No sleep routines yet.\nPress ↵ to add “Bedtime”: every day at 23:30, quit your \
-             browsers, pause music and sleep. Change it in Settings (⌘E).",
+             browsers, pause music and sleep. Change it in Settings (⌘E).\nOr type “30m” and ↵ \
+             (or ⌘T) to sleep in 30 minutes, just this once.",
+            scale,
+            p,
+        )
+    } else if let Some(at) = typed_timer(s) {
+        empty_state(
+            &format!(
+                "Press ↵ to sleep in {} (at {}): {}.",
+                minutes_label(at - now(s)),
+                clock(at, s.prefs.time_format),
+                timer_routine(&s.prefs.sleep_routines)
+                    .summary()
+                    .to_lowercase()
+            ),
             scale,
             p,
         )
@@ -776,7 +1059,14 @@ pub(crate) fn render_sleep_view(s: &Launcher, p: &Palette) -> El {
         render_routine_list(s, &rows, scale, row_h, tile_size, p)
     };
 
-    let footer_left = s.bedtime.flash.clone().unwrap_or_else(|| {
+    let timer_line = s.bedtime.sleep_timer.map(|t| {
+        format!(
+            "Sleep timer: {} ({}) · ⌘T cancels",
+            clock(t.run_at, s.prefs.time_format),
+            when_label(t.run_at, now(s), s.prefs.time_format)
+        )
+    });
+    let footer_left = s.bedtime.flash.clone().or(timer_line).unwrap_or_else(|| {
         let next = s
             .prefs
             .sleep_routines
@@ -798,6 +1088,7 @@ pub(crate) fn render_sleep_view(s: &Launcher, p: &Palette) -> El {
         }
     });
     let primary = match s.picked_routine() {
+        _ if typed_timer(s).is_some() => "Start Timer",
         None => "Add Bedtime",
         Some(r) if r.enabled => "Turn Off",
         Some(_) => "Turn On",
@@ -980,6 +1271,61 @@ mod tests {
         assert_eq!(clock_hm(23, 5, launch_core::TimeFormat::H24), "23:05");
         assert_eq!(clock_hm(0, 30, launch_core::TimeFormat::H12), "12:30 AM");
         assert_eq!(clock_hm(13, 0, launch_core::TimeFormat::H12), "1:00 PM");
+    }
+
+    #[test]
+    fn reads_timer_queries() {
+        let now = jiff::civil::date(2026, 12, 19)
+            .at(22, 0, 0, 0)
+            .in_tz("UTC")
+            .unwrap();
+        let t = now.timestamp().as_second();
+        assert_eq!(parse_timer_query("sleep in 30m", &now), Some(Ok(t + 1800)));
+        assert_eq!(parse_timer_query("Sleep  in 45", &now), Some(Ok(t + 2700)));
+        assert_eq!(
+            parse_timer_query("sleep in 1h 30m", &now),
+            Some(Ok(t + 5400))
+        );
+        assert_eq!(
+            parse_timer_query("sleep timer for 1h", &now),
+            Some(Ok(t + 3600))
+        );
+        assert_eq!(
+            parse_timer_query("sleep at 23:30", &now),
+            Some(Ok(t + 5400))
+        );
+        assert_eq!(parse_timer_query("sleep at 11pm", &now), Some(Ok(t + 3600)));
+        assert_eq!(parse_timer_query("cancel sleep timer", &now), Some(Err(())));
+        assert_eq!(parse_timer_query("sleep timer off", &now), Some(Err(())));
+        assert_eq!(parse_timer_query("sleep", &now), None);
+        assert_eq!(parse_timer_query("sleep in", &now), None);
+        assert_eq!(parse_timer_query("sleep in 3 days", &now), None);
+        assert_eq!(parse_timer_query("sleep schedule", &now), None);
+        assert_eq!(minutes_label(1800), "30 min");
+        assert_eq!(minutes_label(5400), "1h 30m");
+        assert_eq!(minutes_label(7200), "2 h");
+    }
+
+    #[test]
+    fn timer_uses_the_first_routine_that_is_on() {
+        let off = SleepRoutine {
+            id: 1,
+            enabled: false,
+            pause_music: false,
+            ..SleepRoutine::default()
+        };
+        let on = SleepRoutine {
+            id: 2,
+            quit_apps: vec!["Slack".to_owned()],
+            warn_minutes: 10,
+            ..SleepRoutine::default()
+        };
+        let t = timer_routine(&[off.clone(), on]);
+        assert_eq!(t.id, TIMER_ID);
+        assert_eq!(t.quit_apps, vec!["Slack".to_owned()]);
+        assert_eq!(t.warn_minutes, 0);
+        assert!(!timer_routine(&[off]).pause_music);
+        assert!(timer_routine(&[]).quit_browsers);
     }
 
     #[test]
