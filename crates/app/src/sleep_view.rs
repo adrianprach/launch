@@ -227,6 +227,12 @@ fn pause_music() {
     let _ = std::thread::Builder::new()
         .name("launch-sleep-pause".to_owned())
         .spawn(|| {
+            // Linux: every MPRIS player that's playing (Launch's now playing is macOS/Windows).
+            #[cfg(target_os = "linux")]
+            if let Err(err) = launch_macos_ffi::linux_session::pause_playing_players() {
+                eprintln!("launch: sleep schedule: couldn't pause music: {err}");
+            }
+            #[cfg(not(target_os = "linux"))]
             if let crate::now_playing::Lookup::Track(t) = crate::now_playing::lookup(None)
                 && t.playing
             {

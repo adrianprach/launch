@@ -230,9 +230,62 @@ pub fn has_gnome_session() -> bool {
         .unwrap_or(false)
 }
 
+/// The bus-name prefix MPRIS media players own (`org.mpris.MediaPlayer2.spotify`,
+/// `org.mpris.MediaPlayer2.firefox.instance_1_42` …).
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+/// Whether `name` is an MPRIS player's bus name.
+pub fn is_mpris_player(name: &str) -> bool {
+    name.len() > MPRIS_PREFIX.len() && name.starts_with(MPRIS_PREFIX)
+}
+
+/// Pauses every MPRIS player that is playing (Spotify, mpv, browsers playing a tab …) and
+/// returns how many it paused. Players that are paused or stopped are left alone, so nothing
+/// starts playing. Blocking; call off the UI thread.
+pub fn pause_playing_players() -> Result<usize, String> {
+    let conn = session()?;
+    let dbus = proxy(
+        &conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )?;
+    let names: Vec<String> = dbus
+        .call("ListNames", &())
+        .map_err(|e| format!("session bus: {e}"))?;
+    let mut paused = 0;
+    for name in names.iter().filter(|n| is_mpris_player(n)) {
+        let Ok(player) = proxy(
+            &conn,
+            name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        ) else {
+            continue;
+        };
+        let playing = player
+            .get_property::<String>("PlaybackStatus")
+            .is_ok_and(|s| s == "Playing");
+        if playing && player.call_method("Pause", &()).is_ok() {
+            paused += 1;
+        }
+    }
+    Ok(paused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_mpris_names() {
+        assert!(is_mpris_player("org.mpris.MediaPlayer2.spotify"));
+        assert!(is_mpris_player(
+            "org.mpris.MediaPlayer2.firefox.instance_1_42"
+        ));
+        assert!(!is_mpris_player("org.mpris.MediaPlayer2."));
+        assert!(!is_mpris_player("org.freedesktop.DBus"));
+    }
 
     #[test]
     fn object_paths_follow_the_spec() {
