@@ -218,6 +218,8 @@ fn apps_hint() -> &'static str {
 fn music_hint() -> &'static str {
     if cfg!(target_os = "windows") {
         "Whatever is playing in Windows' media controls"
+    } else if cfg!(target_os = "linux") {
+        "Any player that's playing: Spotify, mpv, a browser tab (MPRIS)"
     } else {
         "Music, Spotify or YouTube Music, if it's playing"
     }
