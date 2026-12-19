@@ -262,6 +262,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: sleep_view::SLEEP_TILE,
     },
     BuiltinCommandMeta {
+        id: "builtin:sleep-timer",
+        title: "Sleep in 30 Minutes",
+        subtitle: "Quit browsers & sleep in 30 min, or type “sleep in 45m”",
+        glyph: icons::Glyph::Moon,
+        tile_idx: sleep_view::SLEEP_TILE,
+    },
+    BuiltinCommandMeta {
         id: "builtin:emoji",
         title: "Search Emoji & Symbols",
         subtitle: "Search, browse, copy & paste emojis and symbols",
@@ -1000,6 +1007,18 @@ fn builtin_command_items_with(
                     "night".to_owned(),
                 ],
                 Action::SleepSchedule,
+                "Z",
+            ),
+            "builtin:sleep-timer" => (
+                vec![
+                    "sleep timer".to_owned(),
+                    "sleep in".to_owned(),
+                    "sleep later".to_owned(),
+                    "timer".to_owned(),
+                    "bedtime".to_owned(),
+                    "close browsers".to_owned(),
+                ],
+                Action::SleepTimerIn(sleep_view::DEFAULT_TIMER_MINUTES),
                 "Z",
             ),
             "builtin:emoji" => (
@@ -3933,7 +3952,8 @@ impl Launcher {
             &self.query.text,
             &self.current_now(),
             self.prefs.time_format,
-        );
+        )
+        .or_else(|| sleep_view::query_search_item(self, &self.query.text));
     }
 
     fn refresh_hypr_top(&mut self) {
@@ -4799,6 +4819,18 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.record_recent(&item.id.0);
             s.enter_sleep_mode(Some(tx));
         }
+        Some(Action::SleepTimerIn(minutes)) => {
+            if item.id.0 == "builtin:sleep-timer" {
+                s.record_recent(&item.id.0);
+            }
+            let at = s.current_now_secs() + i64::from(*minutes) * 60;
+            s.start_sleep_timer(at, tx);
+        }
+        Some(Action::SleepTimerAt(at)) => {
+            let at = *at;
+            s.start_sleep_timer(at, tx);
+        }
+        Some(Action::CancelSleepTimer) => s.cancel_sleep_timer(Some(tx)),
         Some(Action::SearchEmoji) => {
             s.record_recent(&item.id.0);
             s.enter_emoji_mode(Some(tx));
@@ -5499,6 +5531,7 @@ enum PanelActionId {
     SleepSnooze,
     SleepRunNow,
     SleepNew,
+    SleepTimer,
     SleepEdit,
     EmojiPaste,
     EmojiCopy,
@@ -5581,6 +5614,8 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::Define) => "Define Word",
         Some(Action::MySchedule) => "My Schedule",
         Some(Action::SleepSchedule) => "Open Schedule",
+        Some(Action::SleepTimerIn(_) | Action::SleepTimerAt(_)) => "Start Timer",
+        Some(Action::CancelSleepTimer) => "Cancel Timer",
         Some(Action::SearchEmoji) => "Search Emoji",
         Some(Action::QuickAi) => "Open Quick AI",
         Some(Action::SearchAiChats) => "Browse Chats",
@@ -6283,6 +6318,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::SleepSnooze
         | PanelActionId::SleepRunNow
         | PanelActionId::SleepNew
+        | PanelActionId::SleepTimer
         | PanelActionId::SleepEdit) => {
             sleep_view::execute_sleep_action(s, other, tx);
         }
@@ -6614,6 +6650,10 @@ fn item_icon(
     if let Some(meta) = BUILTIN_COMMANDS.iter().find(|m| m.id == item.id.0) {
         let (tile_bg, tile_fg) = p.tile_pair(meta.tile_idx);
         return icons::render_tile_glyph(meta.glyph, tile_size, 6.0, tile_bg, tile_fg);
+    }
+    if matches!(item.icon, IconRef::Symbol("sleep")) {
+        let (tile_bg, tile_fg) = p.tile_pair(sleep_view::SLEEP_TILE);
+        return icons::render_tile_glyph(icons::Glyph::Moon, tile_size, 6.0, tile_bg, tile_fg);
     }
     if matches!(item.icon, IconRef::Symbol("caff")) {
         let (tile_bg, tile_fg) = p.tile_pair(CAFFEINATE_TILE);
@@ -8303,6 +8343,15 @@ fn main() {
                 ),
                 ("schedule", schedule_view::load_schedule_scene),
                 ("sleep", sleep_view::load_sleep_scene),
+                ("sleep-timer", |s| {
+                    sleep_view::load_sleep_scene(s);
+                    s.set_sleep_timer(s.bedtime.fixed_now.unwrap_or(0) + 40 * 60);
+                }),
+                ("sleep-timer-query", |s| {
+                    sleep_view::load_sleep_scene(s);
+                    s.mode = LauncherMode::Root;
+                    set_scene_query(s, "sleep in 45m", false);
+                }),
                 ("emoji", emoji_view::load_emoji_scene),
                 ("emoji-search", emoji_view::load_emoji_search_scene),
                 ("root-ai-hint", |s| {
@@ -11578,6 +11627,57 @@ mod tests {
         pointer_double_click(&mut rt, c0x, c0y);
         assert!(rt.state.caffeine.state().active);
         assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn sleep_timer_counts_down_then_runs_once() {
+        let _ = system_cmd::take_requests();
+        let mut s = test_launcher(Vec::new(), "");
+        let t0 = 2_000_000_000;
+        s.bedtime.fixed_now = Some(t0);
+        s.prefs.sleep_routines = vec![launch_core::SleepRoutine {
+            quit_browsers: false,
+            pause_music: false,
+            ..launch_core::SleepRoutine::default()
+        }];
+        s.set_sleep_timer(t0 + 30 * 60);
+
+        let item = sleep_view::query_search_item(&s, "sleep in 45m").expect("timer row");
+        assert_eq!(item.title, "Sleep in 45 min");
+        assert_eq!(
+            sleep_view::query_search_item(&s, "cancel sleep timer").map(|i| i.actions),
+            Some(vec![Action::CancelSleepTimer])
+        );
+
+        // Last five minutes: the notch counts down, and +15 min moves it.
+        s.bedtime.fixed_now = Some(t0 + 26 * 60);
+        s.bedtime_tick();
+        s.snooze_counting_down_routine();
+        assert_eq!(s.bedtime.sleep_timer.map(|t| t.run_at), Some(t0 + 45 * 60));
+        s.bedtime.fixed_now = Some(t0 + 45 * 60);
+        s.bedtime_tick();
+        assert!(s.bedtime.sleep_timer.is_none());
+        let cmds = system_cmd::take_requests();
+        assert_eq!(
+            cmds.iter()
+                .filter(|r| r.command == launch_core::SystemCommand::Sleep)
+                .count(),
+            1
+        );
+        s.bedtime_tick();
+        assert!(system_cmd::take_requests().is_empty());
+
+        // Skip on the notch cancels; one woken long after its time never runs.
+        s.set_sleep_timer(t0 + 50 * 60);
+        s.bedtime.fixed_now = Some(t0 + 48 * 60);
+        s.bedtime_tick();
+        s.skip_counting_down_routine();
+        assert!(s.bedtime.sleep_timer.is_none());
+        s.set_sleep_timer(t0 + 60 * 60);
+        s.bedtime.fixed_now = Some(t0 + 90 * 60);
+        s.bedtime_tick();
+        assert!(s.bedtime.sleep_timer.is_none());
+        assert!(system_cmd::take_requests().is_empty());
     }
 
     #[test]
