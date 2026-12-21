@@ -382,6 +382,8 @@ pub enum Action {
     CancelSleepTimer,
     /// Open the Emoji & Symbols picker.
     SearchEmoji,
+    /// Open Calculator History (past calculator answers).
+    CalculatorHistory,
     /// Open Quick AI chat.
     QuickAi,
     /// Browse saved Quick AI conversations.
