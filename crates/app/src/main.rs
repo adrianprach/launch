@@ -12,6 +12,7 @@ mod answer_card;
 mod betterdisplay;
 mod caffeinate;
 mod caffeinate_view;
+mod calc_history_view;
 mod clipboard_view;
 mod currency_rates;
 #[cfg(target_os = "linux")]
@@ -102,6 +103,7 @@ use rune::{
 use ai_view::{AI_TILE, AiSubview, AiUi};
 use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
 use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
+use calc_history_view::CalcHistoryUi;
 use dictionary_view::DictionaryUi;
 use emoji_view::EmojiUi;
 use ports_view::PortsUi;
@@ -274,6 +276,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         subtitle: "Search, browse, copy & paste emojis and symbols",
         glyph: icons::Glyph::Smile,
         tile_idx: emoji_view::EMOJI_TILE,
+    },
+    BuiltinCommandMeta {
+        id: "builtin:calculator-history",
+        title: "Calculator History",
+        subtitle: "Copy, paste or edit past calculations",
+        glyph: icons::Glyph::Grid,
+        tile_idx: calc_history_view::CALC_HISTORY_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:quick-ai",
@@ -533,6 +542,7 @@ pub(crate) enum LauncherMode {
     Schedule,
     Sleep,
     Emoji,
+    CalcHistory,
     QuickAi,
     #[cfg(target_os = "linux")]
     Hypr,
@@ -696,6 +706,7 @@ pub struct Launcher {
     pub(crate) schedule: ScheduleUi,
     pub(crate) bedtime: sleep_view::BedtimeUi,
     pub(crate) emoji: EmojiUi,
+    pub(crate) calc: CalcHistoryUi,
     pub(crate) ai: AiUi,
     pub(crate) ai_revision: Arc<AtomicU64>,
     seen_ai_revision: u64,
@@ -715,6 +726,10 @@ pub struct Launcher {
     pub(crate) close_after_drag: bool,
     /// PID of the last frontmost external app observed before or while Launch opened.
     pub(crate) last_active_app_pid: Option<i32>,
+    /// The app that was frontmost when the user last switched desktops (Spaces). Until another
+    /// app comes to the front it may only have windows on the old desktop, so closing the
+    /// launcher must not activate it (macOS would switch back to that desktop).
+    space_stale_pid: Option<i32>,
     /// What to do with AppKit key-window focus right after the launcher panel orders out.
     pub(crate) close_focus_policy: CloseFocusPolicy,
 }
@@ -1037,6 +1052,19 @@ fn builtin_command_items_with(
                 ],
                 Action::SearchEmoji,
                 "E",
+            ),
+            "builtin:calculator-history" => (
+                vec![
+                    "calculator history".to_owned(),
+                    "calculator".to_owned(),
+                    "calc".to_owned(),
+                    "calculations".to_owned(),
+                    "math".to_owned(),
+                    "history".to_owned(),
+                    "results".to_owned(),
+                ],
+                Action::CalculatorHistory,
+                "C",
             ),
             "builtin:quick-ai" => (
                 vec![
@@ -1724,6 +1752,7 @@ impl Launcher {
             schedule: ScheduleUi::default(),
             bedtime: sleep_view::BedtimeUi::default(),
             emoji: EmojiUi::default(),
+            calc: CalcHistoryUi::default(),
             ai: AiUi::new(ai_store),
             ai_revision,
             seen_ai_revision: seen_ai_rev,
@@ -1736,6 +1765,7 @@ impl Launcher {
             picking_file: false,
             close_after_drag: false,
             last_active_app_pid: None,
+            space_stale_pid: None,
             close_focus_policy: CloseFocusPolicy::LeaveFocus,
         }
     }
@@ -1743,6 +1773,11 @@ impl Launcher {
     pub(crate) fn capture_active_app(&mut self) {
         if !cfg!(test) && !rune::is_headless() {
             self.last_active_app_pid = frontmost_external_app_pid();
+            if self.last_active_app_pid.is_some()
+                && self.last_active_app_pid != self.space_stale_pid
+            {
+                self.space_stale_pid = None;
+            }
         }
     }
 
@@ -1753,6 +1788,28 @@ impl Launcher {
         {
             self.last_active_app_pid = Some(pid);
         }
+    }
+
+    /// The user switched to another desktop (Space) while the launcher was open: hide it
+    /// without handing focus back to the app it was opened over. That app can live on the
+    /// old desktop, and activating it would pull the user back there; hidden, the next
+    /// hotkey press shows the launcher on the desktop they are on now.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn on_active_space_changed(&mut self, tx: &mut Tx) {
+        let front = if cfg!(test) || rune::is_headless() {
+            None
+        } else {
+            frontmost_external_app_pid()
+        };
+        self.space_stale_pid = front.or(self.last_active_app_pid);
+        if !self.me.is_visible() || self.picking_file || self.dragging_out {
+            return;
+        }
+        self.keyword_expander.set_suppressed(false);
+        self.last_hidden_at = Some(Instant::now());
+        self.last_active_app_pid = None;
+        self.close_focus_policy = CloseFocusPolicy::LeaveFocus;
+        tx.close_window();
     }
 
     /// Runs on the main thread right after `Host::close` orders out the launcher panel.
@@ -1767,7 +1824,10 @@ impl Launcher {
                 deactivate_if_panel_key();
             }
             CloseFocusPolicy::RestorePrevious => {
-                if let Some(pid) = self.last_active_app_pid {
+                if let Some(pid) = self
+                    .last_active_app_pid
+                    .filter(|&pid| Some(pid) != self.space_stale_pid)
+                {
                     release_app_focus(Some(pid));
                 } else {
                     deactivate_if_panel_key();
@@ -2079,6 +2139,12 @@ impl Launcher {
                 self.emoji.query.focused = true;
                 if let Some(tx) = tx {
                     tx.focus_when_shown("emoji-query", false);
+                }
+            }
+            LauncherMode::CalcHistory => {
+                self.calc.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("calc-query", false);
                 }
             }
             LauncherMode::QuickAi => match self.ai.subview {
@@ -2428,6 +2494,10 @@ impl Launcher {
                 self.emoji.query.focused = true;
                 Some("emoji-query")
             }
+            LauncherMode::CalcHistory => {
+                self.calc.query.focused = true;
+                Some("calc-query")
+            }
             LauncherMode::QuickAi => match self.ai.subview {
                 AiSubview::Chat => {
                     self.ai.input.focused = true;
@@ -2677,6 +2747,13 @@ impl Launcher {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
                 self.enter_emoji_mode(Some(tx));
+                self.place_launcher();
+                self.open_me(tx);
+            }
+            "builtin:calculator-history" => {
+                self.recheck_theme_on_show();
+                self.last_hidden_at = None;
+                self.enter_calc_history_mode(Some(tx));
                 self.place_launcher();
                 self.open_me(tx);
             }
@@ -4344,6 +4421,13 @@ fn open_app_path(tx: &mut Tx, path: &Path) {
     let _ = tx.open_path(path);
 }
 
+thread_local! {
+    /// Main-thread AppKit observers the launcher keeps for the app's lifetime.
+    #[cfg(target_os = "macos")]
+    static LAUNCHER_OBSERVERS: std::cell::RefCell<Vec<launch_macos_ffi::Observer>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn toggle_launcher(s: &mut Launcher, tx: &mut Tx) {
     if s.me.is_visible() {
         s.keyword_expander.set_suppressed(false);
@@ -4605,6 +4689,7 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
     s.ports.reset();
     s.dict.reset();
     s.emoji.reset_view();
+    s.calc.reset_view();
     s.ai.cancel_stream();
     #[cfg(target_os = "linux")]
     s.hypr.reset();
@@ -4616,6 +4701,7 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
             | LauncherMode::Schedule
             | LauncherMode::Sleep
             | LauncherMode::Emoji
+            | LauncherMode::CalcHistory
             | LauncherMode::QuickAi
     ) || {
         #[cfg(target_os = "linux")]
@@ -4653,9 +4739,31 @@ fn copy_answer(s: &mut Launcher, tx: &mut Tx, alt: bool) -> bool {
         card.alt_copy_value.as_deref().unwrap_or(&card.copy_value)
     } else {
         &card.copy_value
-    };
+    }
+    .to_owned();
+    s.record_calculation();
     tx.copy(text);
     reset_and_close(s, tx);
+    true
+}
+
+/// Tab on a calculator card: the answer replaces the query, so the next calculation can
+/// build on it (`96.6` → `96.6 * 2`).
+fn use_answer_as_query(s: &mut Launcher, tx: &mut Tx) -> bool {
+    let Some(value) = s
+        .answer
+        .as_ref()
+        .filter(|c| calc_history_view::is_calculator_card(c))
+        .map(|c| c.copy_value.clone())
+    else {
+        return false;
+    };
+    s.record_calculation();
+    s.query = TextEdit::new(&value);
+    s.query.focused = true;
+    s.recompute_filter_sync();
+    s.sync_window_size(tx);
+    tx.focus_when_shown("query", false);
     true
 }
 
@@ -4834,6 +4942,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::SearchEmoji) => {
             s.record_recent(&item.id.0);
             s.enter_emoji_mode(Some(tx));
+        }
+        Some(Action::CalculatorHistory) => {
+            s.record_recent(&item.id.0);
+            s.enter_calc_history_mode(Some(tx));
         }
         Some(Action::QuickAi) => {
             s.record_recent(&item.id.0);
@@ -5543,6 +5655,15 @@ enum PanelActionId {
     EmojiCycleSkinTone,
     EmojiSetSkinTone(launch_search::emoji::SkinTonePref),
     EmojiResetFrequent,
+    RootUseAnswer,
+    OpenCalcHistory,
+    CalcCopy,
+    CalcPaste,
+    CalcEdit,
+    CalcContinue,
+    CalcCopyQuestion,
+    CalcDelete,
+    CalcClear,
     AiCopyAnswer,
     AiCopyConversation,
     AiRetry,
@@ -5617,6 +5738,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::SleepTimerIn(_) | Action::SleepTimerAt(_)) => "Start Timer",
         Some(Action::CancelSleepTimer) => "Cancel Timer",
         Some(Action::SearchEmoji) => "Search Emoji",
+        Some(Action::CalculatorHistory) => "Show History",
         Some(Action::QuickAi) => "Open Quick AI",
         Some(Action::SearchAiChats) => "Browse Chats",
         Some(Action::SetUpPermissions) => "Allow All",
@@ -5688,6 +5810,22 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             group: 0,
                             label: "Copy ISO / Alt".to_owned(),
                             keycaps: &["⇧", "↵"],
+                            destructive: false,
+                        });
+                    }
+                    if calc_history_view::is_calculator_card(card) {
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::RootUseAnswer,
+                            group: 0,
+                            label: "Calculate with Answer".to_owned(),
+                            keycaps: &["Tab"],
+                            destructive: false,
+                        });
+                        actions.push(PanelActionItem {
+                            id: PanelActionId::OpenCalcHistory,
+                            group: 1,
+                            label: "Calculator History".to_owned(),
+                            keycaps: &["⌘", "Y"],
                             destructive: false,
                         });
                     }
@@ -6154,6 +6292,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::Schedule => schedule_view::schedule_panel_actions(s),
         LauncherMode::Sleep => sleep_view::sleep_panel_actions(s),
         LauncherMode::Emoji => emoji_view::emoji_panel_actions(s),
+        LauncherMode::CalcHistory => calc_history_view::calc_history_panel_actions(s),
         LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
         #[cfg(target_os = "linux")]
         LauncherMode::Hypr => hypr_view::hypr_panel_actions(s),
@@ -6333,6 +6472,19 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::EmojiSetSkinTone(_)
         | PanelActionId::EmojiResetFrequent) => {
             emoji_view::execute_emoji_action(s, other, tx);
+        }
+        PanelActionId::RootUseAnswer => {
+            use_answer_as_query(s, tx);
+        }
+        PanelActionId::OpenCalcHistory => s.enter_calc_history_mode(Some(tx)),
+        other @ (PanelActionId::CalcCopy
+        | PanelActionId::CalcPaste
+        | PanelActionId::CalcEdit
+        | PanelActionId::CalcContinue
+        | PanelActionId::CalcCopyQuestion
+        | PanelActionId::CalcDelete
+        | PanelActionId::CalcClear) => {
+            calc_history_view::execute_calc_history_action(s, other, tx);
         }
         other @ (PanelActionId::AiCopyAnswer
         | PanelActionId::AiCopyConversation
@@ -6720,6 +6872,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Schedule => schedule_view::render_schedule_view(s, &p),
         LauncherMode::Sleep => sleep_view::render_sleep_view(s, &p),
         LauncherMode::Emoji => emoji_view::render_emoji_view(s, &p),
+        LauncherMode::CalcHistory => calc_history_view::render_calc_history_view(s, &p),
         LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
         #[cfg(target_os = "linux")]
         LauncherMode::Hypr => hypr_view::render_hypr_view(s, &p),
@@ -6806,6 +6959,16 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.ctrl
         && !ev.mods.alt
         && !ev.mods.shift
+        && s.picked == 0
+        && use_answer_as_query(s, tx)
+    {
+        return true;
+    }
+    if ev.key == Key::Tab
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.shift
         && s.prefs.ai.enabled
         && !s.query.text.trim().is_empty()
     {
@@ -6822,6 +6985,10 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if is_cmd_shift_char(ev, 's') {
         s.enter_snippets_mode(Some(tx));
+        return true;
+    }
+    if is_cmd_char(ev, 'y') {
+        s.enter_calc_history_mode(Some(tx));
         return true;
     }
     if ev.key == Key::Enter
@@ -7057,6 +7224,16 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.primary_emoji_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::CalcHistory => {
+                if calc_history_view::handle_calc_history_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.primary_calc_history_action(tx);
                     return true;
                 }
                 false
@@ -8353,6 +8530,7 @@ fn main() {
                     set_scene_query(s, "sleep in 45m", false);
                 }),
                 ("emoji", emoji_view::load_emoji_scene),
+                ("calc-history", calc_history_view::load_calc_history_scene),
                 ("emoji-search", emoji_view::load_emoji_search_scene),
                 ("root-ai-hint", |s| {
                     s.mode = LauncherMode::Root;
@@ -8607,6 +8785,15 @@ fn main() {
             launcher_handle.update(|s, _| {
                 s.register_startup_shortcuts();
             });
+            #[cfg(target_os = "macos")]
+            {
+                let space_handle = launcher_handle.clone();
+                if let Some(observer) = launch_macos_ffi::on_active_space_change(move || {
+                    space_handle.update(|s, tx| s.on_active_space_changed(tx));
+                }) {
+                    LAUNCHER_OBSERVERS.with(|o| o.borrow_mut().push(observer));
+                }
+            }
             #[cfg(target_os = "windows")]
             {
                 use launch_macos_ffi::single_instance::InstanceCommand;
@@ -8891,6 +9078,88 @@ mod tests {
         rt.frame(0.016);
         assert_eq!(board.text().as_deref().map(String::as_str), Some("96.6"));
         assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn calc_copy_records_history_and_history_screen_reuses_it() {
+        let state = test_launcher(apps::sample_apps(), "(12*7)+15%");
+        let board = rune::clipboard::memory();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.use_clipboard(&board);
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        let entries = rt.state.calc.history.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].question, "(12*7)+15%");
+        assert_eq!(entries[0].copy, "96.6");
+
+        // Tab in Calculator History puts the expression back in the search field.
+        rt.update(|s, tx| s.enter_calc_history_mode(Some(tx)));
+        rt.frame(0.032);
+        assert_eq!(rt.state.mode, LauncherMode::CalcHistory);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.048);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert_eq!(rt.state.query.text, "(12*7)+15%");
+        assert!(rt.state.answer.is_some(), "calculator card shows again");
+
+        // Tab on the card continues from the answer.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.064);
+        assert_eq!(rt.state.query.text, "96.6");
+
+        // ⌘Y opens the history; ↵ copies the answer.
+        board.set_text("");
+        rt.key(KeyEvent {
+            key: Key::Command('y'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.08);
+        assert_eq!(rt.state.mode, LauncherMode::CalcHistory);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.096);
+        assert_eq!(board.text().as_deref().map(String::as_str), Some("96.6"));
+    }
+
+    #[test]
+    fn switching_desktops_leaves_a_hidden_launcher_alone() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(!rt.state.me.is_visible());
+        rt.update(|s, _| s.last_active_app_pid = Some(4242));
+        rt.update(|s, tx| s.on_active_space_changed(tx));
+        rt.frame(0.016);
+        assert_eq!(rt.state.last_active_app_pid, Some(4242));
+        assert_eq!(rt.shell_request, None);
+        // That app may live on the old desktop: closing must not bring it back.
+        assert_eq!(rt.state.space_stale_pid, Some(4242));
     }
 
     #[test]

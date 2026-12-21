@@ -1630,6 +1630,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rune",
  "rune-kit",
+ "serde",
  "serde_json",
  "winresource",
 ]
