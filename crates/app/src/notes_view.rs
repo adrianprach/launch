@@ -371,6 +371,19 @@ impl NotesState {
         self.window.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Whether the window is on the desktop (Space) the user is on; `None` when unknown.
+    fn on_active_space(&self) -> Option<bool> {
+        let number = self.window_handle()?.window_number()?;
+        launch_macos_ffi::is_on_active_space(number)
+    }
+
+    /// See `launch_macos_ffi::set_moves_to_active_space`.
+    pub(crate) fn set_moves_to_active_space(&self, moves: bool) {
+        if let Some(number) = self.window_handle().and_then(|h| h.window_number()) {
+            launch_macos_ffi::set_moves_to_active_space(number, moves);
+        }
+    }
+
     /// Remembers the window's current frame (logical points) in the store.
     pub(crate) fn capture_frame(&mut self) {
         let Some(placement) = self.window_handle().and_then(|h| h.placement()) else {
@@ -494,7 +507,8 @@ impl NotesState {
 
 /// Global hotkey handler: show when hidden, hide when shown.
 pub fn toggle_notes(s: &mut NotesState, tx: &mut Tx) {
-    if s.me.is_visible() {
+    // Open on another desktop: bring it here rather than hiding a note the user can't see.
+    if s.me.is_visible() && s.on_active_space() != Some(false) {
         hide_notes(s, tx);
     } else {
         show_notes(s, tx);
@@ -515,6 +529,9 @@ pub fn show_notes(s: &mut NotesState, tx: &mut Tx) {
     let settings = s.settings();
     s.apply_settings(&settings);
     s.restore_frame(tx);
+    // The window lives on one desktop (Space). Let this show move it to the desktop the user
+    // is on; the flag comes off again once it has focus, so it can still be dragged elsewhere.
+    s.set_moves_to_active_space(true);
     s.me.open();
     s.focus_editor(tx);
 }
@@ -525,6 +542,7 @@ pub fn hide_notes(s: &mut NotesState, tx: &mut Tx) {
     let _ = s.lock().flush();
     s.close_popovers();
     let _ = tx;
+    s.set_moves_to_active_space(false);
     s.me.hide();
 }
 
@@ -1915,7 +1933,9 @@ pub(crate) fn build_notes_app() -> App<NotesState> {
         .on_close(notes_on_close)
         .on_quit(notes_on_close)
         .on_focus(|s, focused, _| {
-            if !focused {
+            if focused {
+                s.set_moves_to_active_space(false);
+            } else {
                 s.flush();
             }
         })
