@@ -283,6 +283,25 @@ pub(crate) fn set_shows_in_fullscreen(window_number: u32, shows: bool) -> bool {
     true
 }
 
+pub(crate) fn set_moves_to_active_space(window_number: u32, moves: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = window_for(mtm, window_number) else {
+        return false;
+    };
+    let mut behaviour = window.collectionBehavior();
+    behaviour.set(NSWindowCollectionBehavior::MoveToActiveSpace, moves);
+    window.setCollectionBehavior(behaviour);
+    true
+}
+
+pub(crate) fn is_on_active_space(window_number: u32) -> Option<bool> {
+    let mtm = MainThreadMarker::new()?;
+    let window = window_for(mtm, window_number)?;
+    Some(window.isOnActiveSpace())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Distributed notifications (talking to other apps, e.g. BetterDisplay)
 // ---------------------------------------------------------------------------------------------

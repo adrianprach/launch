@@ -242,6 +242,37 @@ pub fn set_shows_in_fullscreen(window_number: u32, shows: bool) -> bool {
     }
 }
 
+/// Whether showing or activating the window moves it to the Space the user is on
+/// (`MoveToActiveSpace`). Turned on just before a window that lives on one Space is shown, so it
+/// comes to the current desktop instead of macOS switching back to the old one, and off again
+/// once it's in front, so it can still be moved to another desktop. Returns whether the window
+/// was found.
+#[allow(unused_variables)]
+pub fn set_moves_to_active_space(window_number: u32, moves: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_moves_to_active_space(window_number, moves)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Whether the window is on the Space the user is on. `None` when the window isn't found, off
+/// the main thread and on other platforms.
+#[allow(unused_variables)]
+pub fn is_on_active_space(window_number: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_on_active_space(window_number)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// The default output device's volume (0..=1) and mute state. `None` without an output device
 /// or on other platforms. Safe from any thread (CoreAudio is thread-safe).
 #[derive(Clone, Copy, Debug, PartialEq)]
