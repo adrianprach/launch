@@ -54,6 +54,10 @@ mod updates;
 mod url_open;
 #[cfg(target_os = "windows")]
 mod windows_icons;
+// The Spaces screen's client; used by the screen from the next change on.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod yabai;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
