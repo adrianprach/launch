@@ -18,10 +18,14 @@ use rune::{
     row, spacer, text, text_input,
 };
 
+mod arrange;
+
+pub(crate) use arrange::View;
+
 use crate::theme::Palette;
-use crate::yabai::model::{self, Layout, Snapshot, Space, Split, Window};
+use crate::yabai::model::{self, Frame, Layout, Snapshot, Space, Split, Window};
 use crate::yabai::worker::{Outcome, Worker};
-use crate::yabai::{Axis, Cmd, Error, Plan, Unavailable};
+use crate::yabai::{Axis, Cmd, Dir, Error, Plan, Unavailable};
 use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
 
 /// Tile colour slot for the Spaces command.
@@ -84,6 +88,9 @@ pub(crate) struct WinDrag {
     pub at: [f32; 2],
     /// The desktop card under the pointer.
     pub over: Option<u32>,
+    /// Arrange: the tiled window under the pointer on the large map, and where beside it the
+    /// dragged one would go (`None`: swap with it).
+    pub zone: Option<(u32, Option<Dir>)>,
 }
 
 /// Launcher-side state for the Spaces screen (lives in `Launcher::spaces`).
@@ -93,6 +100,16 @@ pub(crate) struct SpacesUi {
     pub(crate) status: Status,
     pub(crate) snap: Option<Snapshot>,
     pub(crate) sel: Sel,
+    /// Overview, or one desktop large to arrange.
+    pub(crate) view: View,
+    /// Arrange: a split line or floating window being moved.
+    pub(crate) gesture: Option<arrange::Gesture>,
+    /// Arrange: where windows were just put, shown until yabai's next answer.
+    preview: HashMap<u32, Frame>,
+    /// Arrange: the large map's rect in window points.
+    big: [f32; 4],
+    /// Arrange: the window under the pointer on the large map.
+    hover_win: Option<u32>,
     /// A short message over the panel (yabai's errors, what an action did) and when it goes.
     pub(crate) toast: Option<(String, Instant)>,
     /// The "go" action waiting for yabai; the launcher hides when it succeeds.
@@ -346,6 +363,7 @@ impl Launcher {
                 self.spaces.snap = Some(snap);
                 self.spaces.sel = next;
                 self.spaces.status = Status::Ready;
+                self.spaces.preview.clear();
             }
             Err(Error::Unavailable(why)) => {
                 self.spaces.status = Status::Unavailable(why);
@@ -594,6 +612,7 @@ impl Launcher {
                     moved: false,
                     at: [x, y],
                     over: None,
+                    zone: None,
                 });
             }
             Phase::Move => {
@@ -794,12 +813,41 @@ pub(crate) fn handle_spaces_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
         s.refresh_spaces();
         return true;
     }
+    if is_cmd_char(ev, 'e') {
+        match s.spaces.view {
+            View::Overview => s.spaces_arrange(s.spaces.sel.space, tx),
+            View::Arrange => s.spaces_leave_arrange(tx),
+        }
+        return true;
+    }
     let mods = ev.mods;
     let plain = !mods.cmd && !mods.ctrl && !mods.alt && !mods.logo;
+    let arrow = match &ev.key {
+        Key::Left => Some(Dir::West),
+        Key::Right => Some(Dir::East),
+        Key::Up => Some(Dir::North),
+        Key::Down => Some(Dir::South),
+        _ => None,
+    };
+    if let Some(dir) = arrow
+        && !mods.cmd
+        && !mods.ctrl
+        && !mods.logo
+        && (mods.shift || mods.alt)
+    {
+        if mods.alt {
+            s.spaces_nudge(dir);
+        } else {
+            s.spaces_swap_toward(dir);
+        }
+        return true;
+    }
     match &ev.key {
         Key::Escape if plain => {
             if s.spaces.confirm.take().is_some() {
                 // Cancels Remove Desktop.
+            } else if s.spaces.gesture.take().is_some() || s.spaces.drag.take().is_some() {
+                // Drops a drag under way.
             } else if !s.spaces.query.text.is_empty() {
                 s.spaces.query.clear();
                 s.spaces.sel = Sel {
@@ -807,9 +855,20 @@ pub(crate) fn handle_spaces_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
                     window: None,
                 };
                 s.refocus_active_input(Some(tx));
+            } else if s.spaces.view == View::Arrange {
+                s.spaces_leave_arrange(tx);
             } else {
                 s.exit_spaces_mode(Some(tx));
             }
+            true
+        }
+        Key::Up | Key::Down
+            if plain
+                && !mods.shift
+                && s.spaces.view == View::Arrange
+                && s.spaces.words().is_empty() =>
+        {
+            s.spaces_step(if ev.key == Key::Up { -1 } else { 1 }, tx);
             true
         }
         Key::Left | Key::Right | Key::Up | Key::Down if plain && !mods.shift => {
@@ -846,6 +905,7 @@ impl Launcher {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SpacesAction {
     Go,
+    Arrange,
     MoveTo(u32),
     ToggleSplit,
     ToggleFloat,
@@ -941,6 +1001,15 @@ pub(crate) fn spaces_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem
                 &["↵"],
                 false,
             );
+            if !space.native_fullscreen && ui.view == View::Overview {
+                push(
+                    SpacesAction::Arrange,
+                    0,
+                    "Arrange Desktop".to_owned(),
+                    &["⌘", "E"],
+                    false,
+                );
+            }
             if !space.native_fullscreen {
                 if space.layout == Layout::Bsp {
                     push(SpacesAction::Rotate, 1, "Rotate".to_owned(), &[], false);
@@ -1014,6 +1083,7 @@ pub(crate) fn execute_spaces_action(s: &mut Launcher, action: SpacesAction, tx: 
     let window = s.spaces.sel.window;
     match action {
         SpacesAction::Go => s.spaces_go(tx),
+        SpacesAction::Arrange => s.spaces_arrange(s.spaces.sel.space, tx),
         SpacesAction::MoveTo(to) => {
             if let Some(id) = window {
                 s.spaces_send_window(id, to);
@@ -1102,9 +1172,21 @@ fn app_icon(s: &Launcher, w: &Window, size: f32, p: &Palette) -> El {
         )
 }
 
+impl SpacesUi {
+    /// Where a window is shown: moved by the gesture under way, or where it was just put,
+    /// else where yabai says it is (global points).
+    fn shown_frame(&self, w: &Window) -> Frame {
+        if let Some(f) = self.gesture.as_ref().and_then(|g| g.frame_of(w)) {
+            return f;
+        }
+        self.preview.get(&w.id).copied().unwrap_or(w.frame)
+    }
+}
+
 /// Where each window sits on a map `w` × `h` points, as `(window, frame on the map)`, back to
 /// front. Stacked desktops fan their windows out so each shows.
 fn map_frames<'a>(
+    ui: &SpacesUi,
     snap: &'a Snapshot,
     space: &Space,
     w: f32,
@@ -1120,7 +1202,7 @@ fn map_frames<'a>(
         .into_iter()
         .enumerate()
         .map(|(k, win)| {
-            let mut f = geom.map_frame(win.frame);
+            let mut f = geom.map_frame(ui.shown_frame(win));
             if space.native_fullscreen {
                 f = model::Frame::new(0.0, 0.0, w, h);
             } else if space.layout == model::Layout::Stack {
@@ -1138,7 +1220,13 @@ fn map_frames<'a>(
 }
 
 /// A desktop's map for the overview: its windows as tiles with their app icons.
-fn render_small_map(s: &Launcher, space: &Space, mw: f32, mh: f32, p: &Palette) -> El {
+fn render_small_map(
+    s: &Launcher,
+    space: &Space,
+    (mw, mh): (f32, f32),
+    icon_max: f32,
+    p: &Palette,
+) -> El {
     let snap = s.spaces.snap.as_ref().expect("a map needs a snapshot");
     let words = s.spaces.words();
     let filtering = !words.is_empty();
@@ -1150,7 +1238,7 @@ fn render_small_map(s: &Launcher, space: &Space, mw: f32, mh: f32, p: &Palette) 
         .clip_rounded(6.0)
         .fill(desk_color(p))
         .border(1.0, if live { p.accent } else { p.border });
-    let frames = map_frames(snap, space, mw, mh);
+    let frames = map_frames(&s.spaces, snap, space, mw, mh);
     if frames.is_empty() {
         return map.center().child(
             text("Empty")
@@ -1166,7 +1254,7 @@ fn render_small_map(s: &Launcher, space: &Space, mw: f32, mh: f32, p: &Palette) 
         let loose = !model::is_tiled(win, space) && !space.native_fullscreen;
         let (x, y) = (f.x + inset, f.y + inset);
         let (w, h) = ((f.w - 2.0 * inset).max(2.0), (f.h - 2.0 * inset).max(2.0));
-        let icon = (20.0f32).min(w - 4.0).min(h - 4.0).max(0.0).floor();
+        let icon = icon_max.min(w - 4.0).min(h - 4.0).max(0.0).floor();
         let border = if selected || hit {
             p.accent
         } else if loose {
@@ -1214,7 +1302,7 @@ fn render_small_map(s: &Launcher, space: &Space, mw: f32, mh: f32, p: &Palette) 
         } else if lifted {
             tile = tile.opacity(0.35);
         }
-        if icon >= 8.0 {
+        if icon >= 7.0 {
             tile = tile.child(app_icon(s, win, icon, p));
         }
         map = map.child(tile);
@@ -1231,42 +1319,79 @@ fn map_size(snap: &Snapshot, space: &Space, width: f32) -> (f32, f32) {
     (width.floor(), (width * aspect).round())
 }
 
-fn caption(s: &Launcher, space: &Space, scale: f32, p: &Palette) -> El {
+/// A desktop caption's height.
+fn caption_h(scale: f32) -> f32 {
+    5.0 + (16.0 * scale).round()
+}
+
+/// A desktop's number, name and "Here" badge; in the overview, an Arrange button on the
+/// hovered or selected desktop.
+fn caption(s: &Launcher, space: &Space, strip: bool, scale: f32, p: &Palette) -> El {
     let live = s.spaces.focused_index() == Some(space.index);
+    let index = space.index;
+    let lh = (16.0 * scale).round();
     let mut line = row()
         .w_full()
+        .h(caption_h(scale))
         .gap(5.0)
         .pt(5.0)
         .px(2.0)
         .center_y()
         .child(
             text(space.index.to_string())
-                .font(TextStyle::new(12.0 * scale, 400.0))
+                .font(TextStyle::new(12.0 * scale, 400.0).lh(lh))
                 .color(p.text_muted),
         )
         .child(
             text(space_name(space))
-                .font(TextStyle::new(12.0 * scale, 500.0))
+                .font(TextStyle::new(12.0 * scale, 500.0).lh(lh))
                 .color(p.text)
                 .truncate()
                 .shrink()
                 .min_w(0.0),
         )
         .child(spacer());
-    if live {
+    let hovered = s.spaces.hovered == Some(index);
+    let selected = s.spaces.sel.space == index;
+    let arrange = !strip
+        && !space.native_fullscreen
+        && s.spaces.words().is_empty()
+        && (hovered || (selected && !live));
+    let badge = |label: &str, bg: Color, fg: Color| {
+        el().px(5.0).radius(4.0).fill(bg).child(
+            text(label.to_owned())
+                .font(TextStyle::new(10.5 * scale, 500.0).lh(lh))
+                .color(fg),
+        )
+    };
+    if arrange {
         line = line.child(
-            el().px(5.0).radius(4.0).fill(p.accent).child(
-                text("Here")
-                    .font(TextStyle::new(10.5 * scale, 500.0).lh(16.0 * scale))
-                    .color(p.accent_text),
-            ),
+            badge("Arrange", p.badge_bg, p.text)
+                .key(format!("space-arrange-{index}"))
+                .role("button")
+                .label(format!("Arrange {}", space_name(space)))
+                .px(6.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.hover)
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |s: &mut Launcher, tx| s.spaces_arrange(index, tx)),
         );
+    } else if live {
+        line = line.child(badge("Here", p.accent, p.accent_text));
     }
     line
 }
 
-/// One desktop in the overview: its map and caption.
-fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette) -> El {
+/// One desktop card: its map and caption. In the overview a click goes there; in Arrange's
+/// strip it picks the desktop to arrange.
+fn render_card(
+    s: &Launcher,
+    space: &Space,
+    width: f32,
+    strip: bool,
+    scale: f32,
+    p: &Palette,
+) -> El {
     let snap = s.spaces.snap.as_ref().expect("a card needs a snapshot");
     let words = s.spaces.words();
     let dim = !words.is_empty()
@@ -1275,8 +1400,13 @@ fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette)
             .windows_on(space.index)
             .iter()
             .any(|w| window_hit(w, &words));
-    let selected = s.spaces.sel.space == space.index && s.spaces.sel.window.is_none();
-    let (mw, mh) = map_size(snap, space, width - 10.0);
+    let selected = if strip {
+        s.spaces.sel.space == space.index
+    } else {
+        s.spaces.sel.space == space.index && s.spaces.sel.window.is_none()
+    };
+    let pad = if strip { 4.0 } else { 5.0 };
+    let size = map_size(snap, space, width - 2.0 * pad);
     let index = space.index;
     // A window dragged over another desktop it can go to.
     let drop = !space.native_fullscreen
@@ -1290,8 +1420,8 @@ fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette)
         .role("button")
         .label(format!("Desktop {index}, {}", space_name(space)))
         .w(width)
-        .padding(5.0)
-        .radius(10.0)
+        .padding(pad)
+        .radius(if strip { 8.0 } else { 10.0 })
         .fill(if selected || drop {
             p.hover
         } else {
@@ -1304,7 +1434,6 @@ fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette)
             s.spaces.cards.insert(index, rect);
             tx.live_only();
         })
-        .on_press_tx(move |s: &mut Launcher, tx| s.spaces_go_to_space(index, tx))
         .on_secondary_press(move |s: &mut Launcher, press, tx| {
             s.spaces.sel = Sel {
                 space: index,
@@ -1319,8 +1448,19 @@ fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette)
                 s.spaces.hovered = None;
             }
         })
-        .child(render_small_map(s, space, mw, mh, p))
-        .child(caption(s, space, scale, p));
+        .child(render_small_map(
+            s,
+            space,
+            size,
+            if strip { 14.0 } else { 20.0 },
+            p,
+        ))
+        .child(caption(s, space, strip, scale, p));
+    card = if strip {
+        card.on_press_tx(move |s: &mut Launcher, tx| s.spaces_pick_for_arrange(index, tx))
+    } else {
+        card.on_press_tx(move |s: &mut Launcher, tx| s.spaces_go_to_space(index, tx))
+    };
     if dim {
         card = card.opacity(0.3);
     }
@@ -1376,7 +1516,7 @@ fn render_overview(s: &Launcher, scale: f32, p: &Palette) -> El {
         for chunk in spaces.chunks(COLUMNS) {
             let mut line = row().gap(gap);
             for space in chunk {
-                line = line.child(render_card(s, space, width, scale, p));
+                line = line.child(render_card(s, space, width, false, scale, p));
             }
             grid = grid.child(line);
         }
@@ -1442,6 +1582,9 @@ fn context_line(s: &Launcher) -> String {
     let Some(snap) = ui.snap.as_ref() else {
         return String::new();
     };
+    if let Some(line) = arrange::gesture_context(ui) {
+        return line;
+    }
     if let Some(space) = ui.confirm.and_then(|i| snap.space(i)) {
         return format!(
             "Remove {}? Its windows move to another desktop. Esc to keep it",
@@ -1563,7 +1706,9 @@ pub(crate) fn render_spaces_view(s: &Launcher, p: &Palette) -> El {
             scale,
             p,
             |s: &mut Launcher, tx| {
-                if s.spaces.query.text.is_empty() {
+                if s.spaces.query.text.is_empty() && s.spaces.view == View::Arrange {
+                    s.spaces_leave_arrange(tx);
+                } else if s.spaces.query.text.is_empty() {
                     s.exit_spaces_mode(Some(tx));
                 } else {
                     s.spaces.query.clear();
@@ -1577,6 +1722,14 @@ pub(crate) fn render_spaces_view(s: &Launcher, p: &Palette) -> El {
     let body = match &s.spaces.status {
         Status::Loading => render_message("Asking yabai…", "", scale, p),
         Status::Unavailable(why) => render_message(why.title(), &why.detail(), scale, p),
+        Status::Ready if s.spaces.view == View::Arrange => col()
+            .key("spaces-arrange")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(14.0)
+            .py(10.0)
+            .child(arrange::render_arrange(s, scale, p)),
         Status::Ready if !s.spaces.words().is_empty() && s.spaces.hits().is_empty() => {
             render_message(
                 "No matching windows",
@@ -1651,6 +1804,16 @@ pub(crate) fn load_spaces_filtered_scene(s: &mut Launcher) {
     s.spaces.query = TextEdit::new("safari");
     s.spaces.query.focused = true;
     s.spaces_query_changed();
+}
+
+/// Arrange on the current desktop, a Terminal window selected.
+pub(crate) fn load_spaces_arrange_scene(s: &mut Launcher) {
+    load_spaces_scene(s);
+    s.spaces.view = View::Arrange;
+    s.spaces.sel = Sel {
+        space: 1,
+        window: Some(808),
+    };
 }
 
 pub(crate) fn load_spaces_off_scene(s: &mut Launcher) {

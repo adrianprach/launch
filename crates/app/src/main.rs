@@ -57,7 +57,6 @@ mod url_open;
 #[cfg(target_os = "windows")]
 mod windows_icons;
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // Sending, arranging and dividers arrive with the next screens.
 mod yabai;
 
 use std::borrow::Cow;
@@ -8600,6 +8599,8 @@ fn main() {
                 ("spaces-filtered", spaces_view::load_spaces_filtered_scene),
                 #[cfg(target_os = "macos")]
                 ("spaces-off", spaces_view::load_spaces_off_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces-arrange", spaces_view::load_spaces_arrange_scene),
                 ("dictionary", dictionary_view::load_dictionary_scene),
                 ("define", |s| {
                     // Answer-card preview (not the full Dictionary screen).
@@ -13158,6 +13159,234 @@ mod tests {
         assert!(spaces_view::take_recorded().is_empty());
         let (_, items) = spaces_view::spaces_panel_actions(&rt.state);
         assert!(!items.iter().any(|i| i.label == "Remove Desktop"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_arrange_resizes_places_swaps_and_moves_windows() {
+        use crate::yabai::layout;
+        use crate::yabai::{Cmd, Dir, Edge, Plan};
+        let press = |rt: &mut Runtime<Launcher>, t: &mut f64, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let cmd = |_: char| Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let toast = |rt: &Runtime<Launcher>| rt.state.spaces.toast.as_ref().map(|t| t.0.clone());
+        // Drags from (x, y) by (dx, dy) in a few steps.
+        let drag =
+            |rt: &mut Runtime<Launcher>, t: &mut f64, (x, y): (f32, f32), dx: f32, dy: f32| {
+                rt.pointer_down(x, y);
+                *t += 0.016;
+                rt.frame(*t);
+                for k in 1..=5 {
+                    let f = k as f32 / 5.0;
+                    rt.pointer_move(x + dx * f, y + dy * f);
+                    *t += 0.016;
+                    rt.frame(*t);
+                }
+                rt.pointer_up(x + dx, y + dy);
+                *t += 0.016;
+                rt.frame(*t);
+            };
+        let _ = spaces_view::take_recorded();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+        open_spaces(&mut rt, &mut t);
+
+        // ⌘E arranges the selected desktop; Esc goes back to the overview.
+        press(&mut rt, &mut t, Key::Command('e'), cmd('e'));
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Arrange);
+        assert!(rt.find("arr-map").is_some());
+        assert!(rt.find("arr-strip").is_some());
+        assert!(rt.find("arr-row-801").is_some(), "the side list");
+
+        // Dragging the vertical split line resizes Zed by its right edge.
+        let snap = rt.state.spaces.snap.clone().unwrap();
+        let lines = layout::dividers(&snap, 1).expect("lines on desktop 1");
+        let k = lines
+            .iter()
+            .position(|l| l.vertical)
+            .expect("a vertical line");
+        let handle = rt.find(&format!("arr-div-{k}")).expect("its handle");
+        rt.pointer_down(handle.0, handle.1);
+        rt.frame(t + 0.016);
+        rt.pointer_move(handle.0 + 20.0, handle.1);
+        rt.frame(t + 0.032);
+        rt.pointer_move(handle.0 + 40.0, handle.1);
+        t += 0.048;
+        rt.frame(t);
+        assert!(
+            rt.state.spaces.gesture.is_some(),
+            "the line follows the pointer"
+        );
+        rt.pointer_up(handle.0 + 40.0, handle.1);
+        t += 0.016;
+        rt.frame(t);
+        match spaces_view::take_recorded().as_slice() {
+            [
+                Plan::One(Cmd::Resize {
+                    window: 801,
+                    edge: Edge::Right,
+                    delta,
+                }),
+            ] => assert!(*delta > 40, "map points are scaled to the display: {delta}"),
+            other => panic!("expected a resize, got {other:?}"),
+        }
+        // The windows stay where they were let go until yabai answers.
+        assert!(rt.state.spaces.gesture.is_none());
+
+        // Dropping Zed near the right edge of the lower Terminal places it right of it.
+        let rect = |rt: &Runtime<Launcher>, key: &str| rt.presented(key).expect(key).0;
+        let zed = rt.find("arr-win-801").unwrap();
+        let [x, y, w, h] = rect(&rt, "arr-win-815");
+        drag(
+            &mut rt,
+            &mut t,
+            zed,
+            x + w * 0.95 - zed.0,
+            y + h * 0.5 - zed.1,
+        );
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::Place {
+                window: 801,
+                target: 815,
+                dir: Dir::East
+            }]
+        );
+        assert_eq!(rt.shell_request, None, "a drag doesn't go to the window");
+        // …and in its middle swaps them.
+        let zed = rt.find("arr-win-801").unwrap();
+        let mid = rt.find("arr-win-815").unwrap();
+        drag(&mut rt, &mut t, zed, mid.0 - zed.0, mid.1 - zed.1);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::Swap(801, 815))]
+        );
+
+        // Shift+arrow swaps with the neighbour; Option+arrow moves the line beside it.
+        rt.update(|s, _| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 1,
+                window: Some(801),
+            }
+        });
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        press(&mut rt, &mut t, Key::Right, shift);
+        assert!(matches!(
+            spaces_view::take_recorded().as_slice(),
+            [Plan::One(Cmd::Swap(801, 808 | 815))]
+        ));
+        press(&mut rt, &mut t, Key::Right, alt);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::Resize {
+                window: 801,
+                edge: Edge::Right,
+                delta: 60
+            })]
+        );
+        press(&mut rt, &mut t, Key::Up, alt);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("Nothing to resize in that direction")
+        );
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // ↓ steps through the windows; a desktop in the strip is picked, not gone to.
+        press(&mut rt, &mut t, Key::Down, Mods::default());
+        assert_ne!(rt.state.spaces.sel.window, Some(801));
+        let web = rt.find("space-card-2").expect("desktop 2 in the strip");
+        pointer_click(&mut rt, web.0, web.1 + 30.0);
+        assert_eq!(rt.state.spaces.sel.space, 2);
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Arrange);
+        assert_eq!(rt.shell_request, None);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Floating Notes: drag to move it, its corner to resize it.
+        t += 0.016;
+        rt.frame(t);
+        let notes = rt.find("arr-win-836").expect("floating Notes");
+        drag(&mut rt, &mut t, notes, -30.0, -20.0);
+        match spaces_view::take_recorded().as_slice() {
+            [Plan::One(Cmd::MoveTo { window: 836, x, y })] => {
+                assert!(*x < 540 && *y < 600, "moved up and left: {x}, {y}");
+            }
+            other => panic!("expected a move, got {other:?}"),
+        }
+        let corner = rt.find("arr-corner-836").expect("its corner");
+        drag(&mut rt, &mut t, corner, 25.0, 15.0);
+        match spaces_view::take_recorded().as_slice() {
+            [Plan::One(Cmd::SizeTo { window: 836, w, h })] => {
+                assert!(*w > 440 && *h > 330, "grew: {w} × {h}");
+            }
+            other => panic!("expected a resize, got {other:?}"),
+        }
+
+        // Layout and desktop buttons in the side panel.
+        let (bx, by) = rt.find("arr-layout-stacked").expect("Stacked");
+        pointer_click(&mut rt, bx, by);
+        let (bx, by) = rt.find("arr-op-balance").expect("Balance");
+        pointer_click(&mut rt, bx, by);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![
+                Plan::One(Cmd::SetLayout(2, crate::yabai::model::Layout::Stack)),
+                Plan::One(Cmd::Balance(2))
+            ]
+        );
+
+        // Esc goes back; full-screen desktops can't be arranged.
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Overview);
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+        rt.update(|s, _| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 5,
+                window: None,
+            }
+        });
+        press(&mut rt, &mut t, Key::Command('e'), cmd('e'));
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Overview);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("yabai can’t rearrange a full-screen desktop")
+        );
+
+        // The Arrange button on the selected desktop's card.
+        rt.update(|s, _| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 3,
+                window: None,
+            }
+        });
+        t += 0.016;
+        rt.frame(t);
+        let (ax, ay) = rt.find("space-arrange-3").expect("Arrange on desktop 3");
+        pointer_click(&mut rt, ax, ay);
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Arrange);
+        assert_eq!(rt.state.spaces.sel.space, 3);
+        assert_eq!(rt.shell_request, None);
+        assert!(spaces_view::take_recorded().is_empty());
     }
 
     #[cfg(target_os = "macos")]
