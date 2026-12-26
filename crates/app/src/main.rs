@@ -13067,9 +13067,10 @@ mod tests {
         assert_eq!(web.keycaps, &["⌃", "2"]);
         assert!(labels.contains(&"Close Window"));
 
-        // Dragging Safari onto desktop 3's card sends it there (and doesn't go to it).
+        // Dragging Safari onto desktop 3's name sends it there (and doesn't go to it).
         let (x, y) = rt.find("space-win-822").expect("Safari");
-        let (cx, cy) = rt.find("space-card-3").expect("desktop 3");
+        let [kx, ky, kw, kh] = rt.presented("space-card-3").expect("desktop 3").0;
+        let (cx, cy) = (kx + kw / 2.0, ky + kh - 8.0);
         rt.pointer_down(x, y);
         t += 0.016;
         rt.frame(t);
@@ -13096,6 +13097,64 @@ mod tests {
                 space: 3
             })]
         );
+
+        // Onto another desktop's window: near its edge puts it beside, its middle swaps.
+        let drag_to = |rt: &mut Runtime<Launcher>, t: &mut f64, (tx, ty): (f32, f32)| {
+            rt.pointer_down(x, y);
+            *t += 0.016;
+            rt.frame(*t);
+            for k in 1..=5 {
+                let f = k as f32 / 5.0;
+                rt.pointer_move(x + (tx - x) * f, y + (ty - y) * f);
+                *t += 0.016;
+                rt.frame(*t);
+            }
+            rt.pointer_up(tx, ty);
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let [mx, my, mw, mh] = rt.presented("space-map-3").expect("desktop 3's map").0;
+        // Mail is the right half of desktop 3: drop near its right edge.
+        rt.pointer_down(x, y);
+        rt.frame(t + 0.016);
+        rt.pointer_move(mx + mw * 0.9, my + mh * 0.5);
+        rt.frame(t + 0.032);
+        rt.pointer_move(mx + mw * 0.97, my + mh * 0.5);
+        t += 0.048;
+        rt.frame(t);
+        assert!(
+            rt.find("space-zone-3").is_some(),
+            "the drop zone shows on desktop 3"
+        );
+        rt.pointer_up(mx + mw * 0.97, my + mh * 0.5);
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::Place {
+                window: 822,
+                target: 850,
+                dir: crate::yabai::Dir::East
+            }]
+        );
+        assert_eq!(toast(&rt).as_deref(), Some("Safari moved to chat"));
+        // Messages is the left half: its middle swaps.
+        drag_to(&mut rt, &mut t, (mx + mw * 0.25, my + mh * 0.5));
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::Swap(822, 843))]
+        );
+        // An empty desktop has nothing to land on: the window just goes there.
+        let [ex, ey, ew, eh] = rt.presented("space-map-4").expect("desktop 4's map").0;
+        drag_to(&mut rt, &mut t, (ex + ew / 2.0, ey + eh / 2.0));
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::SendToSpace {
+                window: 822,
+                space: 4
+            })]
+        );
+        assert_eq!(rt.shell_request, None);
 
         // Dropping on a full-screen desktop is refused.
         let (fx, fy) = rt.find("space-card-5").expect("full screen");

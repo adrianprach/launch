@@ -121,6 +121,8 @@ pub(crate) struct SpacesUi {
     pub(crate) drag: Option<WinDrag>,
     /// Each desktop card's rect in window points, for dropping windows on them.
     cards: HashMap<u32, [f32; 4]>,
+    /// Each card's map rect in window points, for dropping a window onto another.
+    maps: HashMap<u32, [f32; 4]>,
     /// The panel's origin in window points (overlays are placed inside it).
     origin: [f32; 2],
     /// What to say once yabai has done an action, by its id.
@@ -253,6 +255,43 @@ impl SpacesUi {
                 x >= *cx && x < cx + w && y >= *cy && y < cy + h && self.space(**i).is_some()
             })
             .map(|(i, _)| *i)
+    }
+
+    /// Dragging window `id` to window point (`x`, `y`) over a desktop card's map: the tiled
+    /// window under the pointer there, and which side of it the dragged one would go (`None`:
+    /// swap with it). Works across desktops.
+    fn card_zone(&self, id: u32, x: f32, y: f32) -> Option<(u32, Option<Dir>)> {
+        let snap = self.snap.as_ref()?;
+        let w = snap.window(id)?;
+        let from = snap.space(w.space)?;
+        if from.native_fullscreen || w.native_fullscreen {
+            return None;
+        }
+        let (index, [mx, my, mw, mh]) = self
+            .maps
+            .iter()
+            .find(|(i, [mx, my, mw, mh])| {
+                x >= *mx && x < mx + mw && y >= *my && y < my + mh && self.space(**i).is_some()
+            })
+            .map(|(i, r)| (*i, *r))?;
+        let space = snap.space(index)?;
+        // On its own desktop only a tiled window is placed; from elsewhere any window can be.
+        if space.index == w.space && !model::is_tiled(w, space) {
+            return None;
+        }
+        let display = snap.display_of(space)?;
+        let geom = crate::yabai::layout::MapGeom::new(display.frame, mw, mh);
+        let (gx, gy) = geom.global_point(x - mx, y - my);
+        let target = snap
+            .windows_on(index)
+            .into_iter()
+            .rev()
+            .filter(|t| t.id != id && model::is_tiled(t, space))
+            .find(|t| t.frame.contains(gx, gy))?;
+        Some((
+            target.id,
+            crate::yabai::layout::drop_zone(target.frame, gx, gy),
+        ))
     }
 }
 
@@ -487,6 +526,36 @@ impl Launcher {
         );
     }
 
+    /// Puts window `id` beside `target` (`dir`), or swaps the two (`None`); `target` may be on
+    /// another desktop, which the window then moves to.
+    pub(crate) fn spaces_place(&mut self, id: u32, target: u32, dir: Option<Dir>) {
+        let Some(snap) = self.spaces.snap.as_ref() else {
+            return;
+        };
+        let (Some(w), Some(t)) = (snap.window(id), snap.window(target)) else {
+            return;
+        };
+        if w.native_fullscreen || snap.space(w.space).is_some_and(|s| s.native_fullscreen) {
+            self.spaces
+                .show_toast("Leave full screen first to move this window");
+            return;
+        }
+        let message = (w.space != t.space)
+            .then(|| snap.space(t.space))
+            .flatten()
+            .map(|to| format!("{} moved to {}", w.app, space_name(to)));
+        let plan = match dir {
+            Some(dir) => Plan::Place {
+                window: id,
+                target,
+                dir,
+            },
+            None => Cmd::Swap(id, target).into(),
+        };
+        self.spaces.confirm = None;
+        self.send_spaces_then(plan, message);
+    }
+
     /// A desktop's own action (rotate, flip, balance, layout), refused on full-screen ones.
     fn spaces_desktop_cmd(&mut self, cmd: impl FnOnce(u32) -> Cmd) {
         let Some(space) = self.spaces.selected_space() else {
@@ -635,16 +704,19 @@ impl Launcher {
                 }
                 g.at = [x, y];
                 g.over = over;
+                let zone = self.spaces.card_zone(id, x, y);
+                if let Some(g) = self.spaces.drag.as_mut() {
+                    g.zone = zone;
+                }
             }
             Phase::Up => {
                 let g = self.spaces.drag.take();
-                if d.cancelled() {
+                if d.cancelled() || !g.is_some_and(|g| g.moved) {
                     return;
                 }
-                if let Some(to) = g
-                    .filter(|g| g.moved)
-                    .and_then(|_| self.spaces.card_at(x, y))
-                {
+                if let Some((target, dir)) = self.spaces.card_zone(id, x, y) {
+                    self.spaces_place(id, target, dir);
+                } else if let Some(to) = self.spaces.card_at(x, y) {
                     self.spaces_send_window(id, to);
                 }
             }
@@ -1232,12 +1304,18 @@ fn render_small_map(
     let filtering = !words.is_empty();
     let whole_desk = filtering && space_hit(space, &words);
     let live = s.spaces.focused_index() == Some(space.index);
+    let index = space.index;
     let mut map = el()
+        .key(format!("space-map-{index}"))
         .size(mw, mh)
         .radius(6.0)
         .clip_rounded(6.0)
         .fill(desk_color(p))
-        .border(1.0, if live { p.accent } else { p.border });
+        .border(1.0, if live { p.accent } else { p.border })
+        .on_layout_tx(move |s: &mut Launcher, rect, tx| {
+            s.spaces.maps.insert(index, rect);
+            tx.live_only();
+        });
     let frames = map_frames(&s.spaces, snap, space, mw, mh);
     if frames.is_empty() {
         return map.center().child(
@@ -1306,6 +1384,25 @@ fn render_small_map(
             tile = tile.child(app_icon(s, win, icon, p));
         }
         map = map.child(tile);
+    }
+    // Where a dragged window would land on this desktop.
+    if let Some((target, dir)) = s.spaces.drag.filter(|g| g.moved).and_then(|g| g.zone)
+        && let Some(t) = snap.window(target).filter(|t| t.space == space.index)
+        && let Some(display) = snap.display_of(space)
+    {
+        let geom = crate::yabai::layout::MapGeom::new(display.frame, mw, mh);
+        let zf = geom.map_frame(crate::yabai::layout::zone_frame(
+            s.spaces.shown_frame(t),
+            dir,
+        ));
+        map = map.child(
+            el().key(format!("space-zone-{}", space.index))
+                .absolute(zf.x + 1.0, zf.y + 1.0)
+                .size((zf.w - 2.0).max(2.0), (zf.h - 2.0).max(2.0))
+                .radius(3.0)
+                .border(1.5, p.accent)
+                .fill(p.accent.alpha(0.35)),
+        );
     }
     map
 }
@@ -1585,6 +1682,9 @@ fn context_line(s: &Launcher) -> String {
     if let Some(line) = arrange::gesture_context(ui) {
         return line;
     }
+    if let Some(line) = drag_context(ui) {
+        return line;
+    }
     if let Some(space) = ui.confirm.and_then(|i| snap.space(i)) {
         return format!(
             "Remove {}? Its windows move to another desktop. Esc to keep it",
@@ -1617,6 +1717,40 @@ fn context_line(s: &Launcher) -> String {
     } else {
         format!("{} · {}", space_name(space), apps.join(", "))
     }
+}
+
+/// The footer while a window is dragged: what letting go would do.
+fn drag_context(ui: &SpacesUi) -> Option<String> {
+    let g = ui.drag.filter(|g| g.moved)?;
+    let snap = ui.snap.as_ref()?;
+    let w = snap.window(g.window)?;
+    if let Some((target, dir)) = g.zone {
+        let t = snap.window(target)?;
+        let side = match dir {
+            Some(Dir::West) => "left of",
+            Some(Dir::East) => "right of",
+            Some(Dir::North) => "above",
+            Some(Dir::South) => "below",
+            None => "",
+        };
+        let line = if dir.is_some() {
+            format!("Put {} {side} {}", w.app, t.app)
+        } else {
+            format!("Swap {} with {}", w.app, t.app)
+        };
+        return Some(match snap.space(t.space).filter(|s| s.index != w.space) {
+            Some(to) => format!("{line} on {}", space_name(to)),
+            None => line,
+        });
+    }
+    let to = snap.space(g.over?)?;
+    if to.index == w.space {
+        return None;
+    }
+    if to.native_fullscreen {
+        return Some("yabai can’t move windows into a full-screen space".to_owned());
+    }
+    Some(format!("Move {} to {}", w.app, space_name(to)))
 }
 
 fn primary_label(s: &Launcher) -> &'static str {

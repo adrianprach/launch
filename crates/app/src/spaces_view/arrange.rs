@@ -293,8 +293,9 @@ impl Launcher {
             Phase::Move => {
                 let zone = self.arrange_zone(id, x, y);
                 self.spaces_drag(id, d, tx);
+                // Over the large map its zone wins; elsewhere a desktop card's (if any).
                 if let Some(g) = self.spaces.drag.as_mut() {
-                    g.zone = if g.moved { zone } else { None };
+                    g.zone = if g.moved { zone.or(g.zone) } else { None };
                 }
             }
             Phase::Up if !d.cancelled() => {
@@ -785,7 +786,7 @@ fn render_big_map(
 
     // Where a dragged tiled window would go.
     if let Some((target, dir)) = s.spaces.drag.filter(|g| g.moved).and_then(|g| g.zone)
-        && let Some(t) = snap.window(target)
+        && let Some(t) = snap.window(target).filter(|t| t.space == space.index)
     {
         let zf = geom.map_frame(layout::zone_frame(s.spaces.shown_frame(t), dir));
         let label = dir.map_or("Swap", Dir::place_label);
