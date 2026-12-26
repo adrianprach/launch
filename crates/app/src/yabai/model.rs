@@ -570,7 +570,7 @@ pub(crate) fn sample() -> Snapshot {
                     836,
                     "Notes",
                     "Spaces feature ideas",
-                    Frame::new(860.0, 380.0, 520.0, 460.0),
+                    Frame::new(540.0, 600.0, 440.0, 330.0),
                 ),
             ],
         ),

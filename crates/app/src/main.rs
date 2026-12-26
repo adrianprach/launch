@@ -47,6 +47,8 @@ mod single_instance;
 mod sleep_schedule;
 mod sleep_view;
 mod snippets_view;
+#[cfg(target_os = "macos")]
+mod spaces_view;
 mod system_cmd;
 mod theme;
 mod tray_glyph;
@@ -54,9 +56,8 @@ mod updates;
 mod url_open;
 #[cfg(target_os = "windows")]
 mod windows_icons;
-// The Spaces screen's client; used by the screen from the next change on.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
+#[allow(dead_code)] // Sending, arranging and dividers arrive with the next screens.
 mod yabai;
 
 use std::borrow::Cow;
@@ -245,6 +246,14 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         subtitle: "Listening ports, port forwards & connections",
         glyph: icons::Glyph::Globe,
         tile_idx: ports_view::PORTS_TILE,
+    },
+    #[cfg(target_os = "macos")]
+    BuiltinCommandMeta {
+        id: spaces_view::COMMAND_ID,
+        title: "Spaces",
+        subtitle: "Desktops and their windows, powered by yabai",
+        glyph: icons::Glyph::Spaces,
+        tile_idx: spaces_view::SPACES_TILE,
     },
     BuiltinCommandMeta {
         id: "builtin:define-word",
@@ -550,6 +559,8 @@ pub(crate) enum LauncherMode {
     QuickAi,
     #[cfg(target_os = "linux")]
     Hypr,
+    #[cfg(target_os = "macos")]
+    Spaces,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -652,6 +663,8 @@ pub struct Launcher {
     hypr_rounding: Cell<Option<f32>>,
     #[cfg(target_os = "linux")]
     pub(crate) hypr: hypr_view::HyprUi,
+    #[cfg(target_os = "macos")]
+    pub(crate) spaces: spaces_view::SpacesUi,
     #[cfg(target_os = "linux")]
     pub(crate) hypr_events: Option<Arc<hyprland::events::Revisions>>,
     #[cfg(target_os = "linux")]
@@ -985,6 +998,20 @@ fn builtin_command_items_with(
                 ],
                 Action::OpenPorts,
                 "P",
+            ),
+            #[cfg(target_os = "macos")]
+            spaces_view::COMMAND_ID => (
+                vec![
+                    "spaces".to_owned(),
+                    "yabai".to_owned(),
+                    "mission control".to_owned(),
+                    "desktops".to_owned(),
+                    "windows".to_owned(),
+                    "switch window".to_owned(),
+                    "tiling".to_owned(),
+                ],
+                Action::Spaces,
+                "S",
             ),
             "builtin:define-word" => (
                 vec![
@@ -1703,6 +1730,8 @@ impl Launcher {
             hypr_rounding: Cell::new(None),
             #[cfg(target_os = "linux")]
             hypr: hypr_view::HyprUi::default(),
+            #[cfg(target_os = "macos")]
+            spaces: spaces_view::SpacesUi::default(),
             #[cfg(target_os = "linux")]
             hypr_events: None,
             #[cfg(target_os = "linux")]
@@ -1807,6 +1836,12 @@ impl Launcher {
         };
         self.space_stale_pid = front.or(self.last_active_app_pid);
         if !self.me.is_visible() || self.picking_file || self.dragging_out {
+            return;
+        }
+        // Spaces stays open and shows the desktops as they are now, unless it is the one
+        // switching desktop (then it hides as usual).
+        #[cfg(target_os = "macos")]
+        if self.mode == LauncherMode::Spaces && !self.spaces_desktop_changed() {
             return;
         }
         self.keyword_expander.set_suppressed(false);
@@ -2172,6 +2207,13 @@ impl Launcher {
                     tx.focus_when_shown("hypr-query", false);
                 }
             }
+            #[cfg(target_os = "macos")]
+            LauncherMode::Spaces => {
+                self.spaces.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("spaces-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -2208,6 +2250,10 @@ impl Launcher {
             } else if self.mode == LauncherMode::Ports {
                 self.resume_ports_scan(tx.as_deref_mut());
             } else {
+                #[cfg(target_os = "macos")]
+                if self.mode == LauncherMode::Spaces {
+                    self.resume_spaces();
+                }
                 #[cfg(target_os = "linux")]
                 if self.mode == LauncherMode::Hypr {
                     self.resume_hypr();
@@ -2279,6 +2325,8 @@ impl Launcher {
         self.ai.reset_view();
         #[cfg(target_os = "linux")]
         self.hypr.reset();
+        #[cfg(target_os = "macos")]
+        self.spaces.reset();
         self.query.clear();
         self.search.cancel();
         self.clear_all_field_focus();
@@ -2481,6 +2529,11 @@ impl Launcher {
             LauncherMode::Ports => {
                 self.ports.query.focused = true;
                 Some("ports-query")
+            }
+            #[cfg(target_os = "macos")]
+            LauncherMode::Spaces => {
+                self.spaces.query.focused = true;
+                Some("spaces-query")
             }
             LauncherMode::Dictionary => {
                 self.dict.query.focused = true;
@@ -2950,6 +3003,10 @@ impl Launcher {
         #[cfg(target_os = "linux")]
         {
             self.hypr.query.focused = false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.spaces.query.focused = false;
         }
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
@@ -3924,6 +3981,8 @@ impl Launcher {
         self.dict.set_waker(waker.clone());
         self.schedule.set_waker(waker.clone());
         self.ports.set_waker(waker.clone());
+        #[cfg(target_os = "macos")]
+        self.spaces.set_waker(waker.clone());
         self.procs.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
@@ -4697,6 +4756,8 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
     s.ai.cancel_stream();
     #[cfg(target_os = "linux")]
     s.hypr.reset();
+    #[cfg(target_os = "macos")]
+    s.spaces.reset();
     let reset_mode = matches!(
         s.mode,
         LauncherMode::Processes
@@ -4712,7 +4773,11 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
         {
             s.mode == LauncherMode::Hypr
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            s.mode == LauncherMode::Spaces
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             false
         }
@@ -4918,6 +4983,11 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::OpenPorts) => {
             s.record_recent(&item.id.0);
             s.enter_ports_mode(Some(tx));
+        }
+        #[cfg(target_os = "macos")]
+        Some(Action::Spaces) => {
+            s.record_recent(&item.id.0);
+            s.enter_spaces_mode(Some(tx));
         }
         Some(Action::Define) => {
             s.record_recent(&item.id.0);
@@ -5680,6 +5750,8 @@ enum PanelActionId {
     AiOpenSettings,
     #[cfg(target_os = "linux")]
     Hypr(usize),
+    #[cfg(target_os = "macos")]
+    Spaces(spaces_view::SpacesAction),
 }
 
 #[derive(Clone, Debug)]
@@ -5736,6 +5808,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::KillProcess) => "Choose App",
         Some(Action::SystemMonitor) => "Open Monitor",
         Some(Action::OpenPorts) => "Show Ports",
+        Some(Action::Spaces) => "Open Spaces",
         Some(Action::Define) => "Define Word",
         Some(Action::MySchedule) => "My Schedule",
         Some(Action::SleepSchedule) => "Open Schedule",
@@ -6300,6 +6373,8 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
         #[cfg(target_os = "linux")]
         LauncherMode::Hypr => hypr_view::hypr_panel_actions(s),
+        #[cfg(target_os = "macos")]
+        LauncherMode::Spaces => spaces_view::spaces_panel_actions(s),
     }
 }
 
@@ -6505,6 +6580,10 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         #[cfg(target_os = "linux")]
         PanelActionId::Hypr(i) => {
             hypr_view::execute_hypr_action(s, i, tx);
+        }
+        #[cfg(target_os = "macos")]
+        PanelActionId::Spaces(action) => {
+            spaces_view::execute_spaces_action(s, action, tx);
         }
     }
 }
@@ -6880,6 +6959,8 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
         #[cfg(target_os = "linux")]
         LauncherMode::Hypr => hypr_view::render_hypr_view(s, &p),
+        #[cfg(target_os = "macos")]
+        LauncherMode::Spaces => spaces_view::render_spaces_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -7262,6 +7343,17 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.primary_hypr_action(tx);
+                    return true;
+                }
+                false
+            }
+            #[cfg(target_os = "macos")]
+            LauncherMode::Spaces => {
+                if spaces_view::handle_spaces_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.spaces_go(tx);
                     return true;
                 }
                 false
@@ -8282,6 +8374,11 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
+                #[cfg(target_os = "macos")]
+                if s.poll_spaces(tx) {
+                    tx.instant();
+                    changed = true;
+                }
                 changed
             }),
             scenes: &[
@@ -8497,6 +8594,12 @@ fn main() {
                 ("kill-process", process_view::load_kill_process_scene),
                 ("system-monitor", process_view::load_system_monitor_scene),
                 ("open-ports", ports_view::load_ports_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces", spaces_view::load_spaces_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces-filtered", spaces_view::load_spaces_filtered_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces-off", spaces_view::load_spaces_off_scene),
                 ("dictionary", dictionary_view::load_dictionary_scene),
                 ("define", |s| {
                     // Answer-card preview (not the full Dictionary screen).
@@ -12744,6 +12847,167 @@ mod tests {
             rt.state.close_focus_policy,
             CloseFocusPolicy::RestorePrevious
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_spaces(rt: &mut Runtime<Launcher>, t: &mut f64) {
+        rt.shell_request = None;
+        rt.update(|s, _| {
+            s.query = TextEdit::new("mission control");
+            s.recompute_filter_sync();
+        });
+        *t += 0.016;
+        rt.frame(*t);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        *t += 0.016;
+        rt.frame(*t);
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_overview_goes_to_windows_and_desktops() {
+        use crate::yabai::{Cmd, Plan};
+        let press = |rt: &mut Runtime<Launcher>, t: &mut f64, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let _ = spaces_view::take_recorded();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+
+        // Opens on the sample desktops with the current one selected.
+        open_spaces(&mut rt, &mut t);
+        assert!(rt.find("space-card-1").is_some());
+        assert!(rt.find("space-card-7").is_some(), "second display");
+        assert_eq!(rt.state.spaces.sel.space, 1);
+
+        // A click on an app focuses that window and hides.
+        let (x, y) = rt.find("space-win-822").expect("Safari on desktop 2");
+        pointer_click(&mut rt, x, y);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::FocusWindow(822))]
+        );
+
+        // → then ↵ goes to the next desktop.
+        open_spaces(&mut rt, &mut t);
+        press(&mut rt, &mut t, Key::Right, Mods::default());
+        assert_eq!(rt.state.spaces.sel.space, 2);
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::FocusSpace(2))]
+        );
+
+        // ↓ moves down a row (to the second display); ↵ on the current desktop only hides.
+        open_spaces(&mut rt, &mut t);
+        press(&mut rt, &mut t, Key::Down, Mods::default());
+        assert_eq!(rt.state.spaces.sel.space, 6);
+        press(&mut rt, &mut t, Key::Up, Mods::default());
+        assert_eq!(rt.state.spaces.sel.space, 1);
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Tab steps through the desktop's windows; ↵ focuses the selected one.
+        open_spaces(&mut rt, &mut t);
+        press(&mut rt, &mut t, Key::Tab, Mods::default());
+        let first = rt.state.spaces.sel.window.expect("a window on desktop 1");
+        press(&mut rt, &mut t, Key::Tab, Mods::default());
+        assert_ne!(rt.state.spaces.sel.window, Some(first));
+        press(
+            &mut rt,
+            &mut t,
+            Key::Tab,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(rt.state.spaces.sel.window, Some(first));
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::FocusWindow(first))]
+        );
+
+        // Typing filters; arrows step between matches; Esc clears, then leaves.
+        open_spaces(&mut rt, &mut t);
+        rt.update(|s, _| {
+            s.spaces.query = TextEdit::new("safari");
+            s.spaces_query_changed();
+        });
+        t += 0.016;
+        rt.frame(t);
+        let hits = rt.state.spaces.hits();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(rt.state.spaces.sel, hits[0]);
+        press(&mut rt, &mut t, Key::Down, Mods::default());
+        assert_eq!(rt.state.spaces.sel, hits[1]);
+        press(&mut rt, &mut t, Key::Up, Mods::default());
+        press(&mut rt, &mut t, Key::Up, Mods::default());
+        assert_eq!(rt.state.spaces.sel, hits[2], "wraps around");
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert!(rt.state.spaces.query.text.is_empty());
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // ⌘K opens the actions; Esc closes them and stays.
+        open_spaces(&mut rt, &mut t);
+        press(
+            &mut rt,
+            &mut t,
+            Key::Command('k'),
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        assert!(rt.state.is_action_panel_open());
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert!(!rt.state.is_action_panel_open());
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_not_running_offers_try_again() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.update(|s, _| spaces_view::load_spaces_off_scene(s));
+        rt.frame(0.016);
+        assert!(rt.find("space-card-1").is_none());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert_eq!(rt.shell_request, None, "stays open");
+        assert!(rt.find("space-card-1").is_some(), "tried again");
     }
 
     #[cfg(target_os = "linux")]

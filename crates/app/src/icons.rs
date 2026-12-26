@@ -62,11 +62,13 @@ pub enum Glyph {
     Keyboard, // Hyprland key bindings & keyboard layouts
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Lock, // Linux Lock Screen
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Spaces, // Spaces (yabai desktops)
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 48] = [
+    const ALL: [Glyph; 49] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -115,6 +117,7 @@ impl Glyph {
         Glyph::Window,
         Glyph::Keyboard,
         Glyph::Lock,
+        Glyph::Spaces,
     ];
 }
 
@@ -534,6 +537,19 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
              M 7 9.8 H 8.2 M 11.4 9.8 H 12.6 M 15.8 9.8 H 17 \
              M 7 12.8 H 8.2 M 11.4 12.8 H 12.6 M 15.8 12.8 H 17 \
              M 8.5 15.6 H 15.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Spaces => shape.stroke_svg(
+            "M 4.8 4.5 H 10.2 C 10.9 4.5 11.2 4.8 11.2 5.5 V 10.5 C 11.2 11.2 10.9 11.5 10.2 11.5 \
+             H 4.8 C 4.1 11.5 3.8 11.2 3.8 10.5 V 5.5 C 3.8 4.8 4.1 4.5 4.8 4.5 Z \
+             M 13.8 4.5 H 19.2 C 19.9 4.5 20.2 4.8 20.2 5.5 V 10.5 C 20.2 11.2 19.9 11.5 19.2 11.5 \
+             H 13.8 C 13.1 11.5 12.8 11.2 12.8 10.5 V 5.5 C 12.8 4.8 13.1 4.5 13.8 4.5 Z \
+             M 4.8 13.5 H 10.2 C 10.9 13.5 11.2 13.8 11.2 14.5 V 18.5 C 11.2 19.2 10.9 19.5 10.2 19.5 \
+             H 4.8 C 4.1 19.5 3.8 19.2 3.8 18.5 V 14.5 C 3.8 13.8 4.1 13.5 4.8 13.5 Z \
+             M 13.8 13.5 H 19.2 C 19.9 13.5 20.2 13.8 20.2 14.5 V 18.5 C 20.2 19.2 19.9 19.5 19.2 19.5 \
+             H 13.8 C 13.1 19.5 12.8 19.2 12.8 18.5 V 14.5 C 12.8 13.8 13.1 13.5 13.8 13.5 Z",
             stroke_w,
             LineCap::Round,
             color,
