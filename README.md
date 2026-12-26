@@ -24,6 +24,7 @@ Hit `Option+Space` and start typing.
 - **Quicklinks**: saved URL templates and `!bang` web searches.
 - **Notes**: a floating sticky note on a hotkey.
 - **System Monitor / Kill Process / Open Ports**: see what's using CPU and memory, quit apps, and find and stop whatever is listening on a port.
+- **Spaces** (with [yabai](https://github.com/koekeishiya/yabai)): your desktops and their windows at a glance, grouped by display. Go to a window or a desktop, send windows between desktops with `Ctrl+1`–`9` or by dragging, and rearrange a desktop's tiling: drag windows beside or onto each other, drag split lines, and rotate, flip or balance.
 - **Caffeinate**: keep the Mac awake for a while.
 - **Virtual notch**: status, toasts, volume and brightness, and a now-playing card for Music, Spotify and YouTube Music in a browser, drawn around the camera notch.
 
@@ -47,6 +48,12 @@ They're recorded headless with sample data and framed with [fframes](https://git
 ### Permissions
 
 Pasting into other apps and snippet keyword expansion need **Accessibility**, and keyword expansion also needs **Input Monitoring**. My Schedule can read your **Calendar**. Run **Set Up Permissions** from the launcher (or open Settings → Permissions) and click **Allow All**: Launch asks for everything at once and shows each one's status, so you only have to switch Launch on in each list. If a permission stops working after an update, remove Launch from that list in **System Settings → Privacy & Security** and add it again.
+
+### Spaces and yabai
+
+Spaces needs [yabai](https://github.com/koekeishiya/yabai) installed and running (`brew install koekeishiya/formulae/yabai`, then `yabai --start-service`). Launch talks to it over yabai's own local socket (`/tmp/yabai_$USER.socket`). It never runs the `yabai` command and needs no extra permission. The maps are drawn from window positions with app icons, so no Screen Recording either.
+
+With SIP on, going to another desktop needs yabai 7.1.19 or later, and moving windows between desktops needs 7.1.25 or later. New Desktop and Remove Desktop need yabai's scripting addition; without it Launch shows yabai's reason. Full-screen apps' desktops can't be rearranged or receive windows.
 
 ## Install
 
@@ -197,7 +204,7 @@ Pushing a `v*` tag runs the release workflow. It signs when these repo secrets a
 | `ai` | Quick AI: streaming OpenAI-compatible client, API key storage, chat history |
 | `clipboard`, `snippets`, `notes`, `quicklinks` | one crate per feature, no UI |
 | `macos-ffi` | the only crate allowed `unsafe`, kept to a short, audited list of system calls |
-| `app` | the UI, Settings window, notch and menu-bar icon |
+| `app` | the UI, Settings window, notch and menu-bar icon, and the yabai socket client behind Spaces (macOS) |
 
 Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` covers notch hover tracking, screen/Space notifications, output volume, read-only CPU/memory and socket counters, Dictionary Services, read-only EventKit, and Accessibility tab titles. Each `unsafe` block carries a `// SAFETY:` comment; [AGENTS.md](AGENTS.md) lists everything that's allowed and why.
 
