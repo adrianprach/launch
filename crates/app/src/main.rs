@@ -12989,6 +12989,179 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn spaces_sends_windows_between_desktops_and_runs_actions() {
+        use crate::yabai::{Cmd, Plan};
+        use spaces_view::SpacesAction;
+        let press = |rt: &mut Runtime<Launcher>, t: &mut f64, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let toast = |rt: &Runtime<Launcher>| rt.state.spaces.toast.as_ref().map(|t| t.0.clone());
+        let _ = spaces_view::take_recorded();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+        open_spaces(&mut rt, &mut t);
+
+        // ⌃3 needs a window.
+        press(&mut rt, &mut t, Key::Text("3".into()), ctrl);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("Select a window first with Tab")
+        );
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Tab picks one; ⌃3 sends it to "chat" and says so.
+        press(&mut rt, &mut t, Key::Tab, Mods::default());
+        let id = rt.state.spaces.sel.window.expect("a window");
+        let app = rt
+            .state
+            .spaces
+            .snap
+            .as_ref()
+            .unwrap()
+            .window(id)
+            .unwrap()
+            .app
+            .clone();
+        press(&mut rt, &mut t, Key::Text("3".into()), ctrl);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::SendToSpace {
+                window: id,
+                space: 3
+            })]
+        );
+        assert_eq!(toast(&rt), Some(format!("{app} moved to chat")));
+        assert_eq!(rt.state.mode, LauncherMode::Spaces, "stays open");
+
+        // Not into a full-screen desktop, and not to its own desktop.
+        press(&mut rt, &mut t, Key::Text("5".into()), ctrl);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("yabai can’t move windows into a full-screen space")
+        );
+        press(&mut rt, &mut t, Key::Text("1".into()), ctrl);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // ⌘K on a window offers Move to each other desktop with its ⌃ digit.
+        let (_, items) = spaces_view::spaces_panel_actions(&rt.state);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Move to web"));
+        assert!(!labels.contains(&"Move to Full screen"));
+        assert!(!labels.contains(&"Move to code"));
+        let web = items.iter().find(|i| i.label == "Move to web").unwrap();
+        assert_eq!(web.keycaps, &["⌃", "2"]);
+        assert!(labels.contains(&"Close Window"));
+
+        // Dragging Safari onto desktop 3's card sends it there (and doesn't go to it).
+        let (x, y) = rt.find("space-win-822").expect("Safari");
+        let (cx, cy) = rt.find("space-card-3").expect("desktop 3");
+        rt.pointer_down(x, y);
+        t += 0.016;
+        rt.frame(t);
+        for k in 1..=6 {
+            let f = k as f32 / 6.0;
+            rt.pointer_move(x + (cx - x) * f, y + (cy - y) * f);
+            t += 0.016;
+            rt.frame(t);
+        }
+        assert!(
+            rt.find("spaces-ghost").is_some(),
+            "a ghost follows the pointer"
+        );
+        assert_eq!(rt.state.spaces.sel.window, Some(822));
+        rt.pointer_up(cx, cy);
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.find("spaces-ghost").is_none());
+        assert_eq!(rt.shell_request, None, "a drag doesn't go to the window");
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::SendToSpace {
+                window: 822,
+                space: 3
+            })]
+        );
+
+        // Dropping on a full-screen desktop is refused.
+        let (fx, fy) = rt.find("space-card-5").expect("full screen");
+        rt.pointer_down(x, y);
+        rt.frame(t + 0.016);
+        rt.pointer_move(fx, fy);
+        rt.frame(t + 0.032);
+        rt.pointer_move(fx + 1.0, fy);
+        rt.frame(t + 0.048);
+        rt.pointer_up(fx + 1.0, fy);
+        t += 0.064;
+        rt.frame(t);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Desktop actions run on the selected desktop.
+        rt.update(|s, tx| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 2,
+                window: None,
+            };
+            spaces_view::execute_spaces_action(s, SpacesAction::Rotate, tx);
+            spaces_view::execute_spaces_action(
+                s,
+                SpacesAction::Layout(crate::yabai::model::Layout::Stack),
+                tx,
+            );
+        });
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![
+                Plan::One(Cmd::Rotate(2)),
+                Plan::One(Cmd::SetLayout(2, crate::yabai::model::Layout::Stack))
+            ]
+        );
+
+        // Remove Desktop asks first: Esc keeps it, ↵ removes it.
+        rt.update(|s, tx| spaces_view::execute_spaces_action(s, SpacesAction::RemoveDesktop, tx));
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.spaces.confirm, Some(2));
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert_eq!(rt.state.spaces.confirm, None);
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+        assert!(spaces_view::take_recorded().is_empty());
+        rt.update(|s, tx| spaces_view::execute_spaces_action(s, SpacesAction::RemoveDesktop, tx));
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::DestroySpace(2))]
+        );
+        assert_eq!(rt.shell_request, None);
+
+        // Full-screen desktops can't be rearranged or removed.
+        rt.update(|s, tx| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 5,
+                window: None,
+            };
+            spaces_view::execute_spaces_action(s, SpacesAction::Balance, tx);
+        });
+        assert!(spaces_view::take_recorded().is_empty());
+        let (_, items) = spaces_view::spaces_panel_actions(&rt.state);
+        assert!(!items.iter().any(|i| i.label == "Remove Desktop"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn spaces_not_running_offers_try_again() {
         let state = test_launcher(apps::sample_apps(), "");
         let mut rt = Runtime::new(

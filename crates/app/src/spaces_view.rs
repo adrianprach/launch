@@ -14,14 +14,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rune::{
-    Color, Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text, text_input,
+    Color, Cursor, Drag, El, Key, KeyEvent, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    row, spacer, text, text_input,
 };
 
 use crate::theme::Palette;
-use crate::yabai::model::{self, Snapshot, Space, Window};
+use crate::yabai::model::{self, Layout, Snapshot, Space, Split, Window};
 use crate::yabai::worker::{Outcome, Worker};
-use crate::yabai::{Cmd, Error, Plan, Unavailable};
+use crate::yabai::{Axis, Cmd, Error, Plan, Unavailable};
 use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
 
 /// Tile colour slot for the Spaces command.
@@ -31,6 +31,21 @@ pub(crate) const SPACES_TILE: usize = 5;
 const COLUMNS: usize = 5;
 /// How long a toast stays.
 const TOAST_FOR: Duration = Duration::from_millis(2600);
+/// How far the pointer travels before pressing on a window becomes dragging it.
+const DRAG_START: f32 = 5.0;
+
+/// ⌃1 … ⌃9, the keycaps for "Move to" desktops 1–9.
+const CTRL_DIGITS: [&[&str]; 9] = [
+    &["⌃", "1"],
+    &["⌃", "2"],
+    &["⌃", "3"],
+    &["⌃", "4"],
+    &["⌃", "5"],
+    &["⌃", "6"],
+    &["⌃", "7"],
+    &["⌃", "8"],
+    &["⌃", "9"],
+];
 
 thread_local! {
     static RECORDED: RefCell<Vec<Plan>> = const { RefCell::new(Vec::new()) };
@@ -59,6 +74,18 @@ pub(crate) struct Sel {
     pub window: Option<u32>,
 }
 
+/// A window being dragged onto another desktop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WinDrag {
+    pub window: u32,
+    /// Past [`DRAG_START`]: a drag rather than a click.
+    pub moved: bool,
+    /// The pointer, in window points.
+    pub at: [f32; 2],
+    /// The desktop card under the pointer.
+    pub over: Option<u32>,
+}
+
 /// Launcher-side state for the Spaces screen (lives in `Launcher::spaces`).
 #[derive(Default)]
 pub(crate) struct SpacesUi {
@@ -72,6 +99,15 @@ pub(crate) struct SpacesUi {
     going: Option<u64>,
     /// The desktop under the pointer.
     hovered: Option<u32>,
+    /// A desktop waiting for ↵ to be removed.
+    pub(crate) confirm: Option<u32>,
+    pub(crate) drag: Option<WinDrag>,
+    /// Each desktop card's rect in window points, for dropping windows on them.
+    cards: HashMap<u32, [f32; 4]>,
+    /// The panel's origin in window points (overlays are placed inside it).
+    origin: [f32; 2],
+    /// What to say once yabai has done an action, by its id.
+    after: HashMap<u64, String>,
     /// Display names, by yabai's display index.
     display_names: HashMap<u32, String>,
     /// App bundles for icons, by pid.
@@ -190,6 +226,16 @@ impl SpacesUi {
 
     pub(crate) fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now() + TOAST_FOR));
+    }
+
+    /// The desktop card under a window point.
+    fn card_at(&self, x: f32, y: f32) -> Option<u32> {
+        self.cards
+            .iter()
+            .find(|(i, [cx, cy, w, h])| {
+                x >= *cx && x < cx + w && y >= *cy && y < cy + h && self.space(**i).is_some()
+            })
+            .map(|(i, _)| *i)
     }
 }
 
@@ -350,11 +396,16 @@ impl Launcher {
                 self.spaces.going = None;
                 crate::reset_and_close_launching(self, tx);
             }
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(message) = self.spaces.after.remove(&id) {
+                    self.spaces.show_toast(message);
+                }
+            }
             Err(e) => {
                 if going {
                     self.spaces.going = None;
                 }
+                self.spaces.after.remove(&id);
                 self.spaces.show_toast(e.message());
             }
         }
@@ -370,9 +421,97 @@ impl Launcher {
         }
     }
 
+    /// Sends `plan`, and says `done` once yabai has done it.
+    fn send_spaces_then(&mut self, plan: Plan, done: Option<String>) {
+        match (self.send_spaces(plan), done) {
+            (Some(id), Some(message)) => {
+                self.spaces.after.insert(id, message);
+            }
+            (None, Some(message)) => self.spaces.show_toast(message),
+            (_, None) => {}
+        }
+    }
+
+    /// Sends window `id` to desktop `to`, or says why it can't go.
+    pub(crate) fn spaces_send_window(&mut self, id: u32, to: u32) {
+        let Some(snap) = self.spaces.snap.as_ref() else {
+            return;
+        };
+        let Some(w) = snap.window(id) else {
+            return;
+        };
+        let Some(target) = snap.space(to) else {
+            self.spaces.show_toast(format!("There's no desktop {to}"));
+            return;
+        };
+        if w.space == to {
+            return;
+        }
+        if target.native_fullscreen {
+            self.spaces
+                .show_toast("yabai can’t move windows into a full-screen space");
+            return;
+        }
+        if w.native_fullscreen || snap.space(w.space).is_some_and(|s| s.native_fullscreen) {
+            self.spaces
+                .show_toast("Leave full screen first to move this window");
+            return;
+        }
+        let message = format!("{} moved to {}", w.app, space_name(target));
+        self.spaces.confirm = None;
+        self.send_spaces_then(
+            Cmd::SendToSpace {
+                window: id,
+                space: to,
+            }
+            .into(),
+            Some(message),
+        );
+    }
+
+    /// A desktop's own action (rotate, flip, balance, layout), refused on full-screen ones.
+    fn spaces_desktop_cmd(&mut self, cmd: impl FnOnce(u32) -> Cmd) {
+        let Some(space) = self.spaces.selected_space() else {
+            return;
+        };
+        if space.native_fullscreen {
+            self.spaces
+                .show_toast("yabai can’t rearrange a full-screen desktop");
+            return;
+        }
+        let plan = cmd(space.index).into();
+        self.send_spaces_then(plan, None);
+    }
+
+    /// Remove Desktop: asks first, and keeps one desktop on each display.
+    fn spaces_ask_remove(&mut self) {
+        let Some(snap) = self.spaces.snap.as_ref() else {
+            return;
+        };
+        let Some(space) = self.spaces.selected_space() else {
+            return;
+        };
+        let others = snap
+            .spaces
+            .iter()
+            .filter(|s| s.display == space.display && s.index != space.index)
+            .filter(|s| !s.native_fullscreen)
+            .count();
+        if others == 0 {
+            self.spaces
+                .show_toast("Each display keeps at least one desktop");
+            return;
+        }
+        self.spaces.confirm = Some(space.index);
+    }
+
     /// ↵: focus the selected window (switching desktop), or go to the selected desktop; then
-    /// hide. Not running: try again.
+    /// hide. Not running: try again. Confirming: remove the desktop.
     pub(crate) fn spaces_go(&mut self, tx: &mut Tx) {
+        if let Some(index) = self.spaces.confirm.take() {
+            self.send_spaces_then(Cmd::DestroySpace(index).into(), None);
+            return;
+        }
         if matches!(self.spaces.status, Status::Unavailable(_)) {
             self.spaces.status = Status::Loading;
             self.refresh_spaces();
@@ -437,8 +576,61 @@ impl Launcher {
 }
 
 impl SpacesUi {
-    /// Placeholder for confirmations added with desktop actions.
-    fn confirm_clear(&mut self) {}
+    /// Moving on cancels a pending Remove Desktop.
+    fn confirm_clear(&mut self) {
+        self.confirm = None;
+    }
+}
+
+impl Launcher {
+    /// A window tile's drag: past a few points it lifts, a ghost follows the pointer and the
+    /// card under it lights up; letting go over another desktop sends the window there.
+    fn spaces_drag(&mut self, id: u32, d: &mut Drag, _tx: &mut Tx) {
+        let [x, y] = d.window_point();
+        match d.phase {
+            Phase::Down => {
+                self.spaces.drag = Some(WinDrag {
+                    window: id,
+                    moved: false,
+                    at: [x, y],
+                    over: None,
+                });
+            }
+            Phase::Move => {
+                let over = self.spaces.card_at(x, y);
+                let Some(g) = self.spaces.drag.as_mut() else {
+                    return;
+                };
+                if !g.moved {
+                    if d.dx.hypot(d.dy) < DRAG_START {
+                        return;
+                    }
+                    g.moved = true;
+                    if let Some(space) = self.spaces.snap.as_ref().and_then(|n| n.window(id)) {
+                        self.spaces.sel = Sel {
+                            space: space.space,
+                            window: Some(id),
+                        };
+                    }
+                    self.spaces.confirm = None;
+                }
+                g.at = [x, y];
+                g.over = over;
+            }
+            Phase::Up => {
+                let g = self.spaces.drag.take();
+                if d.cancelled() {
+                    return;
+                }
+                if let Some(to) = g
+                    .filter(|g| g.moved)
+                    .and_then(|_| self.spaces.card_at(x, y))
+                {
+                    self.spaces_send_window(id, to);
+                }
+            }
+        }
+    }
 }
 
 /// Display names from the system, matched to yabai's displays by their origin.
@@ -571,7 +763,28 @@ impl Launcher {
     }
 }
 
+/// ⌃1 … ⌃9: the desktop number.
+fn ctrl_digit(ev: &KeyEvent) -> Option<u32> {
+    let m = ev.mods;
+    if !m.ctrl || m.cmd || m.alt || m.logo {
+        return None;
+    }
+    let c = match &ev.key {
+        Key::Command(c) => *c,
+        Key::Text(t) if t.chars().count() == 1 => t.chars().next()?,
+        _ => return None,
+    };
+    c.to_digit(10).filter(|n| (1..=9).contains(n))
+}
+
 pub(crate) fn handle_spaces_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(n) = ctrl_digit(ev) {
+        match s.spaces.sel.window {
+            Some(id) => s.spaces_send_window(id, n),
+            None => s.spaces.show_toast("Select a window first with Tab"),
+        }
+        return true;
+    }
     if is_cmd_char(ev, 'k') {
         s.toggle_action_panel(tx);
         return true;
@@ -585,7 +798,9 @@ pub(crate) fn handle_spaces_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
     let plain = !mods.cmd && !mods.ctrl && !mods.alt && !mods.logo;
     match &ev.key {
         Key::Escape if plain => {
-            if !s.spaces.query.text.is_empty() {
+            if s.spaces.confirm.take().is_some() {
+                // Cancels Remove Desktop.
+            } else if !s.spaces.query.text.is_empty() {
                 s.spaces.query.clear();
                 s.spaces.sel = Sel {
                     space: s.spaces.focused_index().unwrap_or(s.spaces.sel.space),
@@ -612,6 +827,7 @@ pub(crate) fn handle_spaces_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
 impl Launcher {
     /// Typing: select the first match, or the current desktop when the query is cleared.
     pub(crate) fn spaces_query_changed(&mut self) {
+        self.spaces.confirm = None;
         let hits = self.spaces.hits();
         if let Some(first) = hits.first() {
             self.spaces.sel = *first;
@@ -630,59 +846,200 @@ impl Launcher {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SpacesAction {
     Go,
+    MoveTo(u32),
+    ToggleSplit,
+    ToggleFloat,
+    CloseWindow,
+    Rotate,
+    Mirror(Axis),
+    Balance,
+    Layout(Layout),
+    NewDesktop,
+    RemoveDesktop,
     Reload,
 }
 
+/// The layouts in the order they are offered.
+const LAYOUTS: [Layout; 3] = [Layout::Bsp, Layout::Stack, Layout::Float];
+
 pub(crate) fn spaces_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
     let mut actions = Vec::new();
-    let item = |action: SpacesAction,
-                group: u8,
-                label: String,
-                keycaps: &'static [&'static str],
-                destructive: bool| PanelActionItem {
-        id: PanelActionId::Spaces(action),
-        group,
-        label,
-        keycaps,
-        destructive,
+    let mut push = |action: SpacesAction,
+                    group: u8,
+                    label: String,
+                    keycaps: &'static [&'static str],
+                    destructive: bool| {
+        actions.push(PanelActionItem {
+            id: PanelActionId::Spaces(action),
+            group,
+            label,
+            keycaps,
+            destructive,
+        })
     };
-    let title = match (s.spaces.selected_window(), s.spaces.selected_space()) {
-        (Some(w), _) => {
-            actions.push(item(
+    let ui = &s.spaces;
+    let snap = ui.snap.as_ref();
+    let title = match (ui.selected_window(), ui.selected_space(), snap) {
+        (Some(w), space, Some(snap)) => {
+            push(
                 SpacesAction::Go,
                 0,
                 "Go to Window".to_owned(),
                 &["↵"],
                 false,
-            ));
+            );
+            let full = space.is_some_and(|s| s.native_fullscreen) || w.native_fullscreen;
+            if let Some(space) = space.filter(|s| s.layout == Layout::Bsp && !full) {
+                if model::is_tiled(w, space) && w.split != Split::None {
+                    push(
+                        SpacesAction::ToggleSplit,
+                        1,
+                        "Change Split Direction".to_owned(),
+                        &[],
+                        false,
+                    );
+                }
+                let label = if w.floating {
+                    "Tile Window"
+                } else {
+                    "Float Window"
+                };
+                push(SpacesAction::ToggleFloat, 1, label.to_owned(), &[], false);
+            }
+            if !full {
+                for other in &snap.spaces {
+                    if other.index == w.space || other.native_fullscreen {
+                        continue;
+                    }
+                    let keycaps = CTRL_DIGITS
+                        .get(other.index.wrapping_sub(1) as usize)
+                        .copied()
+                        .unwrap_or(&[]);
+                    push(
+                        SpacesAction::MoveTo(other.index),
+                        2,
+                        format!("Move to {}", space_name(other)),
+                        keycaps,
+                        false,
+                    );
+                }
+            }
+            push(
+                SpacesAction::CloseWindow,
+                3,
+                "Close Window".to_owned(),
+                &[],
+                true,
+            );
             format!("{} — {}", w.app, w.label())
         }
-        (None, Some(space)) => {
-            actions.push(item(
+        (None, Some(space), Some(_)) => {
+            push(
                 SpacesAction::Go,
                 0,
                 "Go to Desktop".to_owned(),
                 &["↵"],
                 false,
-            ));
+            );
+            if !space.native_fullscreen {
+                if space.layout == Layout::Bsp {
+                    push(SpacesAction::Rotate, 1, "Rotate".to_owned(), &[], false);
+                    push(
+                        SpacesAction::Mirror(Axis::Y),
+                        1,
+                        "Flip Left and Right".to_owned(),
+                        &[],
+                        false,
+                    );
+                    push(
+                        SpacesAction::Mirror(Axis::X),
+                        1,
+                        "Flip Top and Bottom".to_owned(),
+                        &[],
+                        false,
+                    );
+                    push(
+                        SpacesAction::Balance,
+                        1,
+                        "Balance Sizes".to_owned(),
+                        &[],
+                        false,
+                    );
+                }
+                for layout in LAYOUTS {
+                    if layout != space.layout {
+                        push(
+                            SpacesAction::Layout(layout),
+                            1,
+                            format!("Use {} Layout", layout.label()),
+                            &[],
+                            false,
+                        );
+                    }
+                }
+            }
+            push(
+                SpacesAction::NewDesktop,
+                2,
+                "New Desktop".to_owned(),
+                &[],
+                false,
+            );
+            if !space.native_fullscreen {
+                push(
+                    SpacesAction::RemoveDesktop,
+                    2,
+                    "Remove Desktop".to_owned(),
+                    &[],
+                    true,
+                );
+            }
             space_name(space)
         }
-        (None, None) => "Spaces".to_owned(),
+        _ => "Spaces".to_owned(),
     };
-    actions.push(item(
+    push(
         SpacesAction::Reload,
-        3,
+        4,
         "Reload".to_owned(),
         &["⌘", "R"],
         false,
-    ));
+    );
     (title, actions)
 }
 
 pub(crate) fn execute_spaces_action(s: &mut Launcher, action: SpacesAction, tx: &mut Tx) {
     s.close_action_panel(Some(tx));
+    s.spaces.confirm = None;
+    let window = s.spaces.sel.window;
     match action {
         SpacesAction::Go => s.spaces_go(tx),
+        SpacesAction::MoveTo(to) => {
+            if let Some(id) = window {
+                s.spaces_send_window(id, to);
+            }
+        }
+        SpacesAction::ToggleSplit => {
+            if let Some(id) = window {
+                s.send_spaces_then(Cmd::ToggleSplit(id).into(), None);
+            }
+        }
+        SpacesAction::ToggleFloat => {
+            if let Some(id) = window {
+                s.send_spaces_then(Cmd::ToggleFloat(id).into(), None);
+            }
+        }
+        SpacesAction::CloseWindow => {
+            if let Some(id) = window {
+                s.send_spaces_then(Cmd::Close(id).into(), None);
+            }
+        }
+        SpacesAction::Rotate => s.spaces_desktop_cmd(Cmd::Rotate),
+        SpacesAction::Mirror(axis) => s.spaces_desktop_cmd(|n| Cmd::Mirror(n, axis)),
+        SpacesAction::Balance => s.spaces_desktop_cmd(Cmd::Balance),
+        SpacesAction::Layout(layout) => s.spaces_desktop_cmd(|n| Cmd::SetLayout(n, layout)),
+        SpacesAction::NewDesktop => s.send_spaces_then(Cmd::CreateSpace.into(), None),
+        SpacesAction::RemoveDesktop => s.spaces_ask_remove(),
         SpacesAction::Reload => {
             s.spaces.toast = None;
             s.refresh_spaces();
@@ -832,6 +1189,7 @@ fn render_small_map(s: &Launcher, space: &Space, mw: f32, mh: f32, p: &Palette) 
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .on_press_tx(move |s: &mut Launcher, tx| s.spaces_go_to_window(id, tx))
+            .on_drag(move |s: &mut Launcher, d, tx| s.spaces_drag(id, d, tx))
             .on_secondary_press(move |s: &mut Launcher, press, tx| {
                 if let Some(space) = s
                     .spaces
@@ -850,8 +1208,11 @@ fn render_small_map(s: &Launcher, space: &Space, mw: f32, mh: f32, p: &Palette) 
         if loose {
             tile = tile.shadow(2.0, 6.0, Color::BLACK.alpha(0.35));
         }
+        let lifted = s.spaces.drag.is_some_and(|g| g.moved && g.window == id);
         if dim {
             tile = tile.opacity(0.22);
+        } else if lifted {
+            tile = tile.opacity(0.35);
         }
         if icon >= 8.0 {
             tile = tile.child(app_icon(s, win, icon, p));
@@ -917,6 +1278,13 @@ fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette)
     let selected = s.spaces.sel.space == space.index && s.spaces.sel.window.is_none();
     let (mw, mh) = map_size(snap, space, width - 10.0);
     let index = space.index;
+    // A window dragged over another desktop it can go to.
+    let drop = !space.native_fullscreen
+        && s.spaces.drag.is_some_and(|g| {
+            g.moved
+                && g.over == Some(index)
+                && snap.window(g.window).is_some_and(|w| w.space != index)
+        });
     let mut card = col()
         .key(format!("space-card-{index}"))
         .role("button")
@@ -924,13 +1292,18 @@ fn render_card(s: &Launcher, space: &Space, width: f32, scale: f32, p: &Palette)
         .w(width)
         .padding(5.0)
         .radius(10.0)
-        .fill(if selected {
+        .fill(if selected || drop {
             p.hover
         } else {
             Color::TRANSPARENT
         })
+        .border(2.0, if drop { p.accent } else { Color::TRANSPARENT })
         .hover(p.row_hover(selected))
         .preserve_focus_on_press(true)
+        .on_layout_tx(move |s: &mut Launcher, rect, tx| {
+            s.spaces.cards.insert(index, rect);
+            tx.live_only();
+        })
         .on_press_tx(move |s: &mut Launcher, tx| s.spaces_go_to_space(index, tx))
         .on_secondary_press(move |s: &mut Launcher, press, tx| {
             s.spaces.sel = Sel {
@@ -1069,6 +1442,12 @@ fn context_line(s: &Launcher) -> String {
     let Some(snap) = ui.snap.as_ref() else {
         return String::new();
     };
+    if let Some(space) = ui.confirm.and_then(|i| snap.space(i)) {
+        return format!(
+            "Remove {}? Its windows move to another desktop. Esc to keep it",
+            space_name(space)
+        );
+    }
     let window = ui.selected_window();
     if !ui.words().is_empty() {
         let n = ui.hits().len();
@@ -1098,12 +1477,37 @@ fn context_line(s: &Launcher) -> String {
 }
 
 fn primary_label(s: &Launcher) -> &'static str {
+    if s.spaces.confirm.is_some() {
+        return "Remove Desktop";
+    }
     match s.spaces.status {
         Status::Unavailable(_) => "Try Again",
         Status::Loading => "Go to Desktop",
         Status::Ready if s.spaces.sel.window.is_some() => "Go to Window",
         Status::Ready => "Go to Desktop",
     }
+}
+
+/// What follows the pointer while a window is dragged: its icon and app name.
+fn render_ghost(s: &Launcher, w: &Window, at: [f32; 2], scale: f32, p: &Palette) -> El {
+    let [ox, oy] = s.spaces.origin;
+    row()
+        .key("spaces-ghost")
+        .pin(Some(at[0] - ox + 12.0), Some(at[1] - oy + 10.0), None, None)
+        .gap(6.0)
+        .px(8.0)
+        .py(5.0)
+        .radius(8.0)
+        .center_y()
+        .fill(p.badge_bg)
+        .border(1.0, p.accent)
+        .shadow(6.0, 16.0, Color::BLACK.alpha(0.35))
+        .child(app_icon(s, w, (18.0 * scale).round(), p))
+        .child(
+            text(w.app.clone())
+                .font(TextStyle::new(12.0 * scale, 500.0))
+                .color(p.text),
+        )
 }
 
 fn render_toast(message: &str, scale: f32, p: &Palette) -> El {
@@ -1210,10 +1614,21 @@ pub(crate) fn render_spaces_view(s: &Launcher, p: &Palette) -> El {
         .clip_rounded(12.0)
         .fill(p.bg)
         .border(1.0, p.border)
+        .on_layout_tx(|s: &mut Launcher, [x, y, _, _], tx| {
+            s.spaces.origin = [x, y];
+            tx.live_only();
+        })
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))
         .child(body)
         .child(footer);
+    let ghost = s.spaces.drag.filter(|g| g.moved).and_then(|g| {
+        let w = s.spaces.snap.as_ref()?.window(g.window)?;
+        Some(render_ghost(s, w, g.at, scale, p))
+    });
+    if let Some(ghost) = ghost {
+        panel = panel.child(ghost);
+    }
     if let Some((message, _)) = &s.spaces.toast {
         panel = panel.child(render_toast(message, scale, p));
     }
