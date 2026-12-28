@@ -62,11 +62,25 @@ pub enum Glyph {
     Keyboard, // Hyprland key bindings & keyboard layouts
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Lock, // Linux Lock Screen
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Spaces, // Spaces (yabai desktops)
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Rotate, // Spaces Arrange: rotate
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    FlipH, // Spaces Arrange: flip left and right
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    FlipV, // Spaces Arrange: flip top and bottom
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Balance, // Spaces Arrange: balance sizes
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Split, // Spaces Arrange: change split direction
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Float, // Spaces Arrange: float or tile a window
 }
 
 impl Glyph {
     #[cfg(test)]
-    const ALL: [Glyph; 48] = [
+    const ALL: [Glyph; 55] = [
         Glyph::Gear,
         Glyph::Palette,
         Glyph::Clipboard,
@@ -115,6 +129,13 @@ impl Glyph {
         Glyph::Window,
         Glyph::Keyboard,
         Glyph::Lock,
+        Glyph::Spaces,
+        Glyph::Rotate,
+        Glyph::FlipH,
+        Glyph::FlipV,
+        Glyph::Balance,
+        Glyph::Split,
+        Glyph::Float,
     ];
 }
 
@@ -538,10 +559,59 @@ fn glyph_shape(glyph: Glyph, size: f32, color: Color) -> Shape {
             LineCap::Round,
             color,
         ),
+        Glyph::Spaces => shape.stroke_svg(
+            "M 4.8 4.5 H 10.2 C 10.9 4.5 11.2 4.8 11.2 5.5 V 10.5 C 11.2 11.2 10.9 11.5 10.2 11.5 \
+             H 4.8 C 4.1 11.5 3.8 11.2 3.8 10.5 V 5.5 C 3.8 4.8 4.1 4.5 4.8 4.5 Z \
+             M 13.8 4.5 H 19.2 C 19.9 4.5 20.2 4.8 20.2 5.5 V 10.5 C 20.2 11.2 19.9 11.5 19.2 11.5 \
+             H 13.8 C 13.1 11.5 12.8 11.2 12.8 10.5 V 5.5 C 12.8 4.8 13.1 4.5 13.8 4.5 Z \
+             M 4.8 13.5 H 10.2 C 10.9 13.5 11.2 13.8 11.2 14.5 V 18.5 C 11.2 19.2 10.9 19.5 10.2 19.5 \
+             H 4.8 C 4.1 19.5 3.8 19.2 3.8 18.5 V 14.5 C 3.8 13.8 4.1 13.5 4.8 13.5 Z \
+             M 13.8 13.5 H 19.2 C 19.9 13.5 20.2 13.8 20.2 14.5 V 18.5 C 20.2 19.2 19.9 19.5 19.2 19.5 \
+             H 13.8 C 13.1 19.5 12.8 19.2 12.8 18.5 V 14.5 C 12.8 13.8 13.1 13.5 13.8 13.5 Z",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
         Glyph::Lock => shape.stroke_svg(
             "M 6.5 11 H 17.5 C 18.4 11 19 11.6 19 12.5 V 18.5 C 19 19.4 18.4 20 17.5 20 H 6.5 \
              C 5.6 20 5 19.4 5 18.5 V 12.5 C 5 11.6 5.6 11 6.5 11 Z \
              M 8.5 11 V 8 A 3.5 3.5 0 0 1 15.5 8 V 11",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Rotate => shape.stroke_svg(
+            "M 19.5 12 A 7.5 7.5 0 1 1 17.1 6.45 M 19.5 3.75 V 8.25 H 15",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::FlipH => shape.stroke_svg(
+            "M 12 3 V 21 M 8.25 7.5 L 3.75 12 L 8.25 16.5 M 15.75 7.5 L 20.25 12 L 15.75 16.5",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::FlipV => shape.stroke_svg(
+            "M 3 12 H 21 M 7.5 8.25 L 12 3.75 L 16.5 8.25 M 7.5 15.75 L 12 20.25 L 16.5 15.75",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Balance => shape.stroke_svg(
+            "M 3.75 3.75 H 20.25 V 20.25 H 3.75 Z M 12 3.75 V 20.25 M 3.75 12 H 20.25",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Split => shape.stroke_svg(
+            "M 3.75 3.75 H 20.25 V 20.25 H 3.75 Z M 12 3.75 V 20.25",
+            stroke_w,
+            LineCap::Round,
+            color,
+        ),
+        Glyph::Float => shape.stroke_svg(
+            "M 3.75 3.75 H 15.75 V 15.75 H 3.75 Z M 9 20.25 H 20.25 V 9",
             stroke_w,
             LineCap::Round,
             color,

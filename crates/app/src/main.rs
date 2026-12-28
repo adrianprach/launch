@@ -47,6 +47,8 @@ mod single_instance;
 mod sleep_schedule;
 mod sleep_view;
 mod snippets_view;
+#[cfg(target_os = "macos")]
+mod spaces_view;
 mod system_cmd;
 mod theme;
 mod tray_glyph;
@@ -54,6 +56,8 @@ mod updates;
 mod url_open;
 #[cfg(target_os = "windows")]
 mod windows_icons;
+#[cfg(target_os = "macos")]
+mod yabai;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -137,6 +141,8 @@ pub(crate) struct BuiltinCommandMeta {
     pub glyph: icons::Glyph,
     pub tile_idx: usize,
 }
+
+const RESCAN_APPS_ID: &str = "builtin:rescan-apps";
 
 pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
@@ -242,6 +248,14 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Globe,
         tile_idx: ports_view::PORTS_TILE,
     },
+    #[cfg(target_os = "macos")]
+    BuiltinCommandMeta {
+        id: spaces_view::COMMAND_ID,
+        title: "Spaces",
+        subtitle: "Desktops and their windows, powered by yabai",
+        glyph: icons::Glyph::Spaces,
+        tile_idx: spaces_view::SPACES_TILE,
+    },
     BuiltinCommandMeta {
         id: "builtin:define-word",
         title: "Define Word",
@@ -322,6 +336,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         },
         glyph: icons::Glyph::Shield,
         tile_idx: 4,
+    },
+    BuiltinCommandMeta {
+        id: RESCAN_APPS_ID,
+        title: "Rescan Applications",
+        subtitle: "Find newly installed apps",
+        glyph: icons::Glyph::Restart,
+        tile_idx: 0,
     },
     BuiltinCommandMeta {
         id: "builtin:cycle-theme",
@@ -546,6 +567,8 @@ pub(crate) enum LauncherMode {
     QuickAi,
     #[cfg(target_os = "linux")]
     Hypr,
+    #[cfg(target_os = "macos")]
+    Spaces,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -648,6 +671,8 @@ pub struct Launcher {
     hypr_rounding: Cell<Option<f32>>,
     #[cfg(target_os = "linux")]
     pub(crate) hypr: hypr_view::HyprUi,
+    #[cfg(target_os = "macos")]
+    pub(crate) spaces: spaces_view::SpacesUi,
     #[cfg(target_os = "linux")]
     pub(crate) hypr_events: Option<Arc<hyprland::events::Revisions>>,
     #[cfg(target_os = "linux")]
@@ -982,6 +1007,20 @@ fn builtin_command_items_with(
                 Action::OpenPorts,
                 "P",
             ),
+            #[cfg(target_os = "macos")]
+            spaces_view::COMMAND_ID => (
+                vec![
+                    "spaces".to_owned(),
+                    "yabai".to_owned(),
+                    "mission control".to_owned(),
+                    "desktops".to_owned(),
+                    "windows".to_owned(),
+                    "switch window".to_owned(),
+                    "tiling".to_owned(),
+                ],
+                Action::Spaces,
+                "S",
+            ),
             "builtin:define-word" => (
                 vec![
                     "define".to_owned(),
@@ -1126,6 +1165,19 @@ fn builtin_command_items_with(
                 ],
                 Action::SetUpPermissions,
                 "P",
+            ),
+            RESCAN_APPS_ID => (
+                vec![
+                    "rescan".to_owned(),
+                    "rescan apps".to_owned(),
+                    "refresh apps".to_owned(),
+                    "reload apps".to_owned(),
+                    "reindex".to_owned(),
+                    "applications".to_owned(),
+                    "find apps".to_owned(),
+                ],
+                Action::RescanApps,
+                "R",
             ),
             "builtin:cycle-theme" => (
                 vec![
@@ -1423,6 +1475,14 @@ fn snippet_search_items(store: &Arc<Mutex<SnippetStore>>) -> Vec<SearchItem> {
         .collect()
 }
 
+/// The Rescan command says how many apps the last scan found, so a rescan shows its result.
+fn rescan_subtitle(app_count: usize) -> String {
+    match app_count {
+        1 => "1 app found · look again for newly installed apps".to_owned(),
+        n => format!("{n} apps found · look again for newly installed apps"),
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn merge_items(
     apps: &[SearchItem],
@@ -1436,13 +1496,16 @@ fn merge_items(
 ) -> (usize, Arc<Vec<SearchItem>>) {
     let app_count = apps.len();
     let mut combined = apps.to_vec();
-    combined.extend(builtin_command_items_with(
-        data_dir,
-        prefs,
-        caffeine,
-        now_secs,
-        hypr_config_errors,
-    ));
+    combined.extend(
+        builtin_command_items_with(data_dir, prefs, caffeine, now_secs, hypr_config_errors)
+            .into_iter()
+            .map(|mut item| {
+                if item.id.0 == RESCAN_APPS_ID {
+                    item.subtitle = rescan_subtitle(app_count);
+                }
+                item
+            }),
+    );
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
     combined.extend(updates::update_command_items(prefs));
@@ -1699,6 +1762,8 @@ impl Launcher {
             hypr_rounding: Cell::new(None),
             #[cfg(target_os = "linux")]
             hypr: hypr_view::HyprUi::default(),
+            #[cfg(target_os = "macos")]
+            spaces: spaces_view::SpacesUi::default(),
             #[cfg(target_os = "linux")]
             hypr_events: None,
             #[cfg(target_os = "linux")]
@@ -1803,6 +1868,12 @@ impl Launcher {
         };
         self.space_stale_pid = front.or(self.last_active_app_pid);
         if !self.me.is_visible() || self.picking_file || self.dragging_out {
+            return;
+        }
+        // Spaces stays open and shows the desktops as they are now, unless it is the one
+        // switching desktop (then it hides as usual).
+        #[cfg(target_os = "macos")]
+        if self.mode == LauncherMode::Spaces && !self.spaces_desktop_changed() {
             return;
         }
         self.keyword_expander.set_suppressed(false);
@@ -2168,6 +2239,13 @@ impl Launcher {
                     tx.focus_when_shown("hypr-query", false);
                 }
             }
+            #[cfg(target_os = "macos")]
+            LauncherMode::Spaces => {
+                self.spaces.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("spaces-query", false);
+                }
+            }
             LauncherMode::Snippets => match &mut self.snippet_subview {
                 SnippetSubview::Browse => {
                     self.snippet_query.focused = true;
@@ -2204,6 +2282,10 @@ impl Launcher {
             } else if self.mode == LauncherMode::Ports {
                 self.resume_ports_scan(tx.as_deref_mut());
             } else {
+                #[cfg(target_os = "macos")]
+                if self.mode == LauncherMode::Spaces {
+                    self.resume_spaces();
+                }
                 #[cfg(target_os = "linux")]
                 if self.mode == LauncherMode::Hypr {
                     self.resume_hypr();
@@ -2275,6 +2357,8 @@ impl Launcher {
         self.ai.reset_view();
         #[cfg(target_os = "linux")]
         self.hypr.reset();
+        #[cfg(target_os = "macos")]
+        self.spaces.reset();
         self.query.clear();
         self.search.cancel();
         self.clear_all_field_focus();
@@ -2477,6 +2561,11 @@ impl Launcher {
             LauncherMode::Ports => {
                 self.ports.query.focused = true;
                 Some("ports-query")
+            }
+            #[cfg(target_os = "macos")]
+            LauncherMode::Spaces => {
+                self.spaces.query.focused = true;
+                Some("spaces-query")
             }
             LauncherMode::Dictionary => {
                 self.dict.query.focused = true;
@@ -2730,6 +2819,7 @@ impl Launcher {
             "builtin:cycle-theme" => {
                 self.cycle_theme(tx);
             }
+            RESCAN_APPS_ID => self.rescan_apps(),
             "builtin:toggle-caffeinate" => {
                 self.toggle_caffeinate(tx);
             }
@@ -2946,6 +3036,10 @@ impl Launcher {
         #[cfg(target_os = "linux")]
         {
             self.hypr.query.focused = false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.spaces.query.focused = false;
         }
         self.action_panel.query.focused = false;
         match &mut self.snippet_subview {
@@ -3920,6 +4014,8 @@ impl Launcher {
         self.dict.set_waker(waker.clone());
         self.schedule.set_waker(waker.clone());
         self.ports.set_waker(waker.clone());
+        #[cfg(target_os = "macos")]
+        self.spaces.set_waker(waker.clone());
         self.procs.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
@@ -4693,6 +4789,8 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
     s.ai.cancel_stream();
     #[cfg(target_os = "linux")]
     s.hypr.reset();
+    #[cfg(target_os = "macos")]
+    s.spaces.reset();
     let reset_mode = matches!(
         s.mode,
         LauncherMode::Processes
@@ -4708,7 +4806,11 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
         {
             s.mode == LauncherMode::Hypr
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            s.mode == LauncherMode::Spaces
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             false
         }
@@ -4800,6 +4902,13 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::SetTheme(theme)) => {
             s.record_recent(&item.id.0);
             s.apply_theme(theme.clone(), tx);
+            s.query.clear();
+            s.recompute_filter_sync();
+            s.sync_window_size(tx);
+        }
+        Some(Action::RescanApps) => {
+            s.record_recent(&item.id.0);
+            s.rescan_apps();
             s.query.clear();
             s.recompute_filter_sync();
             s.sync_window_size(tx);
@@ -4914,6 +5023,11 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::OpenPorts) => {
             s.record_recent(&item.id.0);
             s.enter_ports_mode(Some(tx));
+        }
+        #[cfg(target_os = "macos")]
+        Some(Action::Spaces) => {
+            s.record_recent(&item.id.0);
+            s.enter_spaces_mode(Some(tx));
         }
         Some(Action::Define) => {
             s.record_recent(&item.id.0);
@@ -5676,6 +5790,8 @@ enum PanelActionId {
     AiOpenSettings,
     #[cfg(target_os = "linux")]
     Hypr(usize),
+    #[cfg(target_os = "macos")]
+    Spaces(spaces_view::SpacesAction),
 }
 
 #[derive(Clone, Debug)]
@@ -5710,6 +5826,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::OpenPath(_)) => "Open Application",
         Some(Action::SetTheme(_)) => "Apply Theme",
         Some(Action::CycleTheme) => "Cycle Theme",
+        Some(Action::RescanApps) => "Rescan Applications",
         Some(Action::OpenClipboardHistory) => "Open Clipboard",
         Some(Action::OpenSnippets) => "Open Snippets",
         Some(Action::CreateSnippet) => "New Snippet",
@@ -5732,6 +5849,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::KillProcess) => "Choose App",
         Some(Action::SystemMonitor) => "Open Monitor",
         Some(Action::OpenPorts) => "Show Ports",
+        Some(Action::Spaces) => "Open Spaces",
         Some(Action::Define) => "Define Word",
         Some(Action::MySchedule) => "My Schedule",
         Some(Action::SleepSchedule) => "Open Schedule",
@@ -6296,6 +6414,8 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::QuickAi => ai_view::ai_panel_actions(s),
         #[cfg(target_os = "linux")]
         LauncherMode::Hypr => hypr_view::hypr_panel_actions(s),
+        #[cfg(target_os = "macos")]
+        LauncherMode::Spaces => spaces_view::spaces_panel_actions(s),
     }
 }
 
@@ -6501,6 +6621,10 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         #[cfg(target_os = "linux")]
         PanelActionId::Hypr(i) => {
             hypr_view::execute_hypr_action(s, i, tx);
+        }
+        #[cfg(target_os = "macos")]
+        PanelActionId::Spaces(action) => {
+            spaces_view::execute_spaces_action(s, action, tx);
         }
     }
 }
@@ -6876,6 +7000,8 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::QuickAi => ai_view::render_ai_view(s, &p),
         #[cfg(target_os = "linux")]
         LauncherMode::Hypr => hypr_view::render_hypr_view(s, &p),
+        #[cfg(target_os = "macos")]
+        LauncherMode::Spaces => spaces_view::render_spaces_view(s, &p),
         LauncherMode::Root => render_root_launcher_view(s, &p),
     };
 
@@ -7258,6 +7384,17 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.primary_hypr_action(tx);
+                    return true;
+                }
+                false
+            }
+            #[cfg(target_os = "macos")]
+            LauncherMode::Spaces => {
+                if spaces_view::handle_spaces_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.spaces_go(tx);
                     return true;
                 }
                 false
@@ -8278,6 +8415,11 @@ fn main() {
                     tx.instant();
                     changed = true;
                 }
+                #[cfg(target_os = "macos")]
+                if s.poll_spaces(tx) {
+                    tx.instant();
+                    changed = true;
+                }
                 changed
             }),
             scenes: &[
@@ -8493,6 +8635,14 @@ fn main() {
                 ("kill-process", process_view::load_kill_process_scene),
                 ("system-monitor", process_view::load_system_monitor_scene),
                 ("open-ports", ports_view::load_ports_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces", spaces_view::load_spaces_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces-filtered", spaces_view::load_spaces_filtered_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces-off", spaces_view::load_spaces_off_scene),
+                #[cfg(target_os = "macos")]
+                ("spaces-arrange", spaces_view::load_spaces_arrange_scene),
                 ("dictionary", dictionary_view::load_dictionary_scene),
                 ("define", |s| {
                     // Answer-card preview (not the full Dictionary screen).
@@ -10228,6 +10378,30 @@ mod tests {
         state.query = TextEdit::new("next week");
         state.recompute_filter_sync();
         assert!(state.answer.is_none());
+    }
+
+    #[test]
+    fn rescan_command_is_searchable_and_reports_the_new_app_count() {
+        let mut state = test_launcher(apps::sample_apps(), "rescan");
+        let sample_count = state.app_count;
+        let picked = &state.items[state.filtered[0]];
+        assert_eq!(picked.id.0, RESCAN_APPS_ID);
+        assert_eq!(picked.actions.first(), Some(&Action::RescanApps));
+        assert_eq!(picked.subtitle, rescan_subtitle(sample_count));
+
+        // Rescanning an empty folder drops the sample apps and the subtitle says so.
+        let dir = std::env::temp_dir().join(format!("launch-app-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.prefs.app_search_paths = vec![dir.clone()];
+        state.rescan_apps();
+        assert_eq!(state.app_count, 0);
+        let rescan = state
+            .items
+            .iter()
+            .find(|item| item.id.0 == RESCAN_APPS_ID)
+            .unwrap();
+        assert_eq!(rescan.subtitle, rescan_subtitle(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12740,6 +12914,627 @@ mod tests {
             rt.state.close_focus_policy,
             CloseFocusPolicy::RestorePrevious
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_spaces(rt: &mut Runtime<Launcher>, t: &mut f64) {
+        rt.shell_request = None;
+        rt.update(|s, _| {
+            s.query = TextEdit::new("mission control");
+            s.recompute_filter_sync();
+        });
+        *t += 0.016;
+        rt.frame(*t);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        *t += 0.016;
+        rt.frame(*t);
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_overview_goes_to_windows_and_desktops() {
+        use crate::yabai::{Cmd, Plan};
+        let press = |rt: &mut Runtime<Launcher>, t: &mut f64, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let _ = spaces_view::take_recorded();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+
+        // Opens on the sample desktops with the current one selected.
+        open_spaces(&mut rt, &mut t);
+        assert!(rt.find("space-card-1").is_some());
+        assert!(rt.find("space-card-7").is_some(), "second display");
+        assert_eq!(rt.state.spaces.sel.space, 1);
+
+        // A click on an app focuses that window and hides.
+        let (x, y) = rt.find("space-win-822").expect("Safari on desktop 2");
+        pointer_click(&mut rt, x, y);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::FocusWindow(822))]
+        );
+
+        // → then ↵ goes to the next desktop.
+        open_spaces(&mut rt, &mut t);
+        press(&mut rt, &mut t, Key::Right, Mods::default());
+        assert_eq!(rt.state.spaces.sel.space, 2);
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::FocusSpace(2))]
+        );
+
+        // ↓ moves down a row (to the second display); ↵ on the current desktop only hides.
+        open_spaces(&mut rt, &mut t);
+        press(&mut rt, &mut t, Key::Down, Mods::default());
+        assert_eq!(rt.state.spaces.sel.space, 6);
+        press(&mut rt, &mut t, Key::Up, Mods::default());
+        assert_eq!(rt.state.spaces.sel.space, 1);
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Tab steps through the desktop's windows; ↵ focuses the selected one.
+        open_spaces(&mut rt, &mut t);
+        press(&mut rt, &mut t, Key::Tab, Mods::default());
+        let first = rt.state.spaces.sel.window.expect("a window on desktop 1");
+        press(&mut rt, &mut t, Key::Tab, Mods::default());
+        assert_ne!(rt.state.spaces.sel.window, Some(first));
+        press(
+            &mut rt,
+            &mut t,
+            Key::Tab,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(rt.state.spaces.sel.window, Some(first));
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::FocusWindow(first))]
+        );
+
+        // Typing filters; arrows step between matches; Esc clears, then leaves.
+        open_spaces(&mut rt, &mut t);
+        rt.update(|s, _| {
+            s.spaces.query = TextEdit::new("safari");
+            s.spaces_query_changed();
+        });
+        t += 0.016;
+        rt.frame(t);
+        let hits = rt.state.spaces.hits();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(rt.state.spaces.sel, hits[0]);
+        press(&mut rt, &mut t, Key::Down, Mods::default());
+        assert_eq!(rt.state.spaces.sel, hits[1]);
+        press(&mut rt, &mut t, Key::Up, Mods::default());
+        press(&mut rt, &mut t, Key::Up, Mods::default());
+        assert_eq!(rt.state.spaces.sel, hits[2], "wraps around");
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert!(rt.state.spaces.query.text.is_empty());
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // ⌘K opens the actions; Esc closes them and stays.
+        open_spaces(&mut rt, &mut t);
+        press(
+            &mut rt,
+            &mut t,
+            Key::Command('k'),
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        );
+        assert!(rt.state.is_action_panel_open());
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert!(!rt.state.is_action_panel_open());
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_sends_windows_between_desktops_and_runs_actions() {
+        use crate::yabai::{Cmd, Plan};
+        use spaces_view::SpacesAction;
+        let press = |rt: &mut Runtime<Launcher>, t: &mut f64, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let toast = |rt: &Runtime<Launcher>| rt.state.spaces.toast.as_ref().map(|t| t.0.clone());
+        let _ = spaces_view::take_recorded();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+        open_spaces(&mut rt, &mut t);
+
+        // ⌃3 needs a window.
+        press(&mut rt, &mut t, Key::Text("3".into()), ctrl);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("Select a window first with Tab")
+        );
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Tab picks one; ⌃3 sends it to "chat" and says so.
+        press(&mut rt, &mut t, Key::Tab, Mods::default());
+        let id = rt.state.spaces.sel.window.expect("a window");
+        let app = rt
+            .state
+            .spaces
+            .snap
+            .as_ref()
+            .unwrap()
+            .window(id)
+            .unwrap()
+            .app
+            .clone();
+        press(&mut rt, &mut t, Key::Text("3".into()), ctrl);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::SendToSpace {
+                window: id,
+                space: 3
+            })]
+        );
+        assert_eq!(toast(&rt), Some(format!("{app} moved to chat")));
+        assert_eq!(rt.state.mode, LauncherMode::Spaces, "stays open");
+
+        // Not into a full-screen desktop, and not to its own desktop.
+        press(&mut rt, &mut t, Key::Text("5".into()), ctrl);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("yabai can’t move windows into a full-screen space")
+        );
+        press(&mut rt, &mut t, Key::Text("1".into()), ctrl);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // ⌘K on a window offers Move to each other desktop with its ⌃ digit.
+        let (_, items) = spaces_view::spaces_panel_actions(&rt.state);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Move to web"));
+        assert!(!labels.contains(&"Move to Full screen"));
+        assert!(!labels.contains(&"Move to code"));
+        let web = items.iter().find(|i| i.label == "Move to web").unwrap();
+        assert_eq!(web.keycaps, &["⌃", "2"]);
+        assert!(labels.contains(&"Close Window"));
+
+        // Dragging Safari onto desktop 3's name sends it there (and doesn't go to it).
+        let (x, y) = rt.find("space-win-822").expect("Safari");
+        let [kx, ky, kw, kh] = rt.presented("space-card-3").expect("desktop 3").0;
+        let (cx, cy) = (kx + kw / 2.0, ky + kh - 8.0);
+        rt.pointer_down(x, y);
+        t += 0.016;
+        rt.frame(t);
+        for k in 1..=6 {
+            let f = k as f32 / 6.0;
+            rt.pointer_move(x + (cx - x) * f, y + (cy - y) * f);
+            t += 0.016;
+            rt.frame(t);
+        }
+        assert!(
+            rt.find("spaces-ghost").is_some(),
+            "a ghost follows the pointer"
+        );
+        assert_eq!(rt.state.spaces.sel.window, Some(822));
+        rt.pointer_up(cx, cy);
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.find("spaces-ghost").is_none());
+        assert_eq!(rt.shell_request, None, "a drag doesn't go to the window");
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::SendToSpace {
+                window: 822,
+                space: 3
+            })]
+        );
+
+        // Onto another desktop's window: near its edge puts it beside, its middle swaps.
+        let drag_to = |rt: &mut Runtime<Launcher>, t: &mut f64, (tx, ty): (f32, f32)| {
+            rt.pointer_down(x, y);
+            *t += 0.016;
+            rt.frame(*t);
+            for k in 1..=5 {
+                let f = k as f32 / 5.0;
+                rt.pointer_move(x + (tx - x) * f, y + (ty - y) * f);
+                *t += 0.016;
+                rt.frame(*t);
+            }
+            rt.pointer_up(tx, ty);
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let [mx, my, mw, mh] = rt.presented("space-map-3").expect("desktop 3's map").0;
+        // Mail is the right half of desktop 3: drop near its right edge.
+        rt.pointer_down(x, y);
+        rt.frame(t + 0.016);
+        rt.pointer_move(mx + mw * 0.9, my + mh * 0.5);
+        rt.frame(t + 0.032);
+        rt.pointer_move(mx + mw * 0.97, my + mh * 0.5);
+        t += 0.048;
+        rt.frame(t);
+        assert!(
+            rt.find("space-zone-3").is_some(),
+            "the drop zone shows on desktop 3"
+        );
+        rt.pointer_up(mx + mw * 0.97, my + mh * 0.5);
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::Place {
+                window: 822,
+                target: 850,
+                dir: crate::yabai::Dir::East
+            }]
+        );
+        assert_eq!(toast(&rt).as_deref(), Some("Safari moved to chat"));
+        // Messages is the left half: its middle swaps.
+        drag_to(&mut rt, &mut t, (mx + mw * 0.25, my + mh * 0.5));
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::Swap(822, 843))]
+        );
+        // An empty desktop has nothing to land on: the window just goes there.
+        let [ex, ey, ew, eh] = rt.presented("space-map-4").expect("desktop 4's map").0;
+        drag_to(&mut rt, &mut t, (ex + ew / 2.0, ey + eh / 2.0));
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::SendToSpace {
+                window: 822,
+                space: 4
+            })]
+        );
+        assert_eq!(rt.shell_request, None);
+
+        // Dropping on a full-screen desktop is refused.
+        let (fx, fy) = rt.find("space-card-5").expect("full screen");
+        rt.pointer_down(x, y);
+        rt.frame(t + 0.016);
+        rt.pointer_move(fx, fy);
+        rt.frame(t + 0.032);
+        rt.pointer_move(fx + 1.0, fy);
+        rt.frame(t + 0.048);
+        rt.pointer_up(fx + 1.0, fy);
+        t += 0.064;
+        rt.frame(t);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Desktop actions run on the selected desktop.
+        rt.update(|s, tx| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 2,
+                window: None,
+            };
+            spaces_view::execute_spaces_action(s, SpacesAction::Rotate, tx);
+            spaces_view::execute_spaces_action(
+                s,
+                SpacesAction::Layout(crate::yabai::model::Layout::Stack),
+                tx,
+            );
+        });
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![
+                Plan::One(Cmd::Rotate(2)),
+                Plan::One(Cmd::SetLayout(2, crate::yabai::model::Layout::Stack))
+            ]
+        );
+
+        // Remove Desktop asks first: Esc keeps it, ↵ removes it.
+        rt.update(|s, tx| spaces_view::execute_spaces_action(s, SpacesAction::RemoveDesktop, tx));
+        t += 0.016;
+        rt.frame(t);
+        assert_eq!(rt.state.spaces.confirm, Some(2));
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert_eq!(rt.state.spaces.confirm, None);
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+        assert!(spaces_view::take_recorded().is_empty());
+        rt.update(|s, tx| spaces_view::execute_spaces_action(s, SpacesAction::RemoveDesktop, tx));
+        press(&mut rt, &mut t, Key::Enter, Mods::default());
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::DestroySpace(2))]
+        );
+        assert_eq!(rt.shell_request, None);
+
+        // Full-screen desktops can't be rearranged or removed.
+        rt.update(|s, tx| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 5,
+                window: None,
+            };
+            spaces_view::execute_spaces_action(s, SpacesAction::Balance, tx);
+        });
+        assert!(spaces_view::take_recorded().is_empty());
+        let (_, items) = spaces_view::spaces_panel_actions(&rt.state);
+        assert!(!items.iter().any(|i| i.label == "Remove Desktop"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_arrange_resizes_places_swaps_and_moves_windows() {
+        use crate::yabai::layout;
+        use crate::yabai::{Cmd, Dir, Edge, Plan};
+        let press = |rt: &mut Runtime<Launcher>, t: &mut f64, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            *t += 0.016;
+            rt.frame(*t);
+        };
+        let cmd = |_: char| Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let toast = |rt: &Runtime<Launcher>| rt.state.spaces.toast.as_ref().map(|t| t.0.clone());
+        // Drags from (x, y) by (dx, dy) in a few steps.
+        let drag =
+            |rt: &mut Runtime<Launcher>, t: &mut f64, (x, y): (f32, f32), dx: f32, dy: f32| {
+                rt.pointer_down(x, y);
+                *t += 0.016;
+                rt.frame(*t);
+                for k in 1..=5 {
+                    let f = k as f32 / 5.0;
+                    rt.pointer_move(x + dx * f, y + dy * f);
+                    *t += 0.016;
+                    rt.frame(*t);
+                }
+                rt.pointer_up(x + dx, y + dy);
+                *t += 0.016;
+                rt.frame(*t);
+            };
+        let _ = spaces_view::take_recorded();
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+        open_spaces(&mut rt, &mut t);
+
+        // ⌘E arranges the selected desktop; Esc goes back to the overview.
+        press(&mut rt, &mut t, Key::Command('e'), cmd('e'));
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Arrange);
+        assert!(rt.find("arr-map").is_some());
+        assert!(rt.find("arr-strip").is_some());
+        assert!(rt.find("arr-row-801").is_some(), "the side list");
+
+        // Dragging the vertical split line resizes Zed by its right edge.
+        let snap = rt.state.spaces.snap.clone().unwrap();
+        let lines = layout::dividers(&snap, 1).expect("lines on desktop 1");
+        let k = lines
+            .iter()
+            .position(|l| l.vertical)
+            .expect("a vertical line");
+        let handle = rt.find(&format!("arr-div-{k}")).expect("its handle");
+        rt.pointer_down(handle.0, handle.1);
+        rt.frame(t + 0.016);
+        rt.pointer_move(handle.0 + 20.0, handle.1);
+        rt.frame(t + 0.032);
+        rt.pointer_move(handle.0 + 40.0, handle.1);
+        t += 0.048;
+        rt.frame(t);
+        assert!(
+            rt.state.spaces.gesture.is_some(),
+            "the line follows the pointer"
+        );
+        rt.pointer_up(handle.0 + 40.0, handle.1);
+        t += 0.016;
+        rt.frame(t);
+        match spaces_view::take_recorded().as_slice() {
+            [
+                Plan::One(Cmd::Resize {
+                    window: 801,
+                    edge: Edge::Right,
+                    delta,
+                }),
+            ] => assert!(*delta > 40, "map points are scaled to the display: {delta}"),
+            other => panic!("expected a resize, got {other:?}"),
+        }
+        // The windows stay where they were let go until yabai answers.
+        assert!(rt.state.spaces.gesture.is_none());
+
+        // Dropping Zed near the right edge of the lower Terminal places it right of it.
+        let rect = |rt: &Runtime<Launcher>, key: &str| rt.presented(key).expect(key).0;
+        let zed = rt.find("arr-win-801").unwrap();
+        let [x, y, w, h] = rect(&rt, "arr-win-815");
+        drag(
+            &mut rt,
+            &mut t,
+            zed,
+            x + w * 0.95 - zed.0,
+            y + h * 0.5 - zed.1,
+        );
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::Place {
+                window: 801,
+                target: 815,
+                dir: Dir::East
+            }]
+        );
+        assert_eq!(rt.shell_request, None, "a drag doesn't go to the window");
+        // …and in its middle swaps them.
+        let zed = rt.find("arr-win-801").unwrap();
+        let mid = rt.find("arr-win-815").unwrap();
+        drag(&mut rt, &mut t, zed, mid.0 - zed.0, mid.1 - zed.1);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::Swap(801, 815))]
+        );
+
+        // Shift+arrow swaps with the neighbour; Option+arrow moves the line beside it.
+        rt.update(|s, _| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 1,
+                window: Some(801),
+            }
+        });
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        press(&mut rt, &mut t, Key::Right, shift);
+        assert!(matches!(
+            spaces_view::take_recorded().as_slice(),
+            [Plan::One(Cmd::Swap(801, 808 | 815))]
+        ));
+        press(&mut rt, &mut t, Key::Right, alt);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![Plan::One(Cmd::Resize {
+                window: 801,
+                edge: Edge::Right,
+                delta: 60
+            })]
+        );
+        press(&mut rt, &mut t, Key::Up, alt);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("Nothing to resize in that direction")
+        );
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // ↓ steps through the windows; a desktop in the strip is picked, not gone to.
+        press(&mut rt, &mut t, Key::Down, Mods::default());
+        assert_ne!(rt.state.spaces.sel.window, Some(801));
+        let web = rt.find("space-card-2").expect("desktop 2 in the strip");
+        pointer_click(&mut rt, web.0, web.1 + 30.0);
+        assert_eq!(rt.state.spaces.sel.space, 2);
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Arrange);
+        assert_eq!(rt.shell_request, None);
+        assert!(spaces_view::take_recorded().is_empty());
+
+        // Floating Notes: drag to move it, its corner to resize it.
+        t += 0.016;
+        rt.frame(t);
+        let notes = rt.find("arr-win-836").expect("floating Notes");
+        drag(&mut rt, &mut t, notes, -30.0, -20.0);
+        match spaces_view::take_recorded().as_slice() {
+            [Plan::One(Cmd::MoveTo { window: 836, x, y })] => {
+                assert!(*x < 540 && *y < 600, "moved up and left: {x}, {y}");
+            }
+            other => panic!("expected a move, got {other:?}"),
+        }
+        let corner = rt.find("arr-corner-836").expect("its corner");
+        drag(&mut rt, &mut t, corner, 25.0, 15.0);
+        match spaces_view::take_recorded().as_slice() {
+            [Plan::One(Cmd::SizeTo { window: 836, w, h })] => {
+                assert!(*w > 440 && *h > 330, "grew: {w} × {h}");
+            }
+            other => panic!("expected a resize, got {other:?}"),
+        }
+
+        // Layout and desktop buttons in the side panel.
+        let (bx, by) = rt.find("arr-layout-stacked").expect("Stacked");
+        pointer_click(&mut rt, bx, by);
+        let (bx, by) = rt.find("arr-op-balance").expect("Balance");
+        pointer_click(&mut rt, bx, by);
+        assert_eq!(
+            spaces_view::take_recorded(),
+            vec![
+                Plan::One(Cmd::SetLayout(2, crate::yabai::model::Layout::Stack)),
+                Plan::One(Cmd::Balance(2))
+            ]
+        );
+
+        // Esc goes back; full-screen desktops can't be arranged.
+        press(&mut rt, &mut t, Key::Escape, Mods::default());
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Overview);
+        assert_eq!(rt.state.mode, LauncherMode::Spaces);
+        rt.update(|s, _| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 5,
+                window: None,
+            }
+        });
+        press(&mut rt, &mut t, Key::Command('e'), cmd('e'));
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Overview);
+        assert_eq!(
+            toast(&rt).as_deref(),
+            Some("yabai can’t rearrange a full-screen desktop")
+        );
+
+        // The Arrange button on the selected desktop's card.
+        rt.update(|s, _| {
+            s.spaces.sel = spaces_view::Sel {
+                space: 3,
+                window: None,
+            }
+        });
+        t += 0.016;
+        rt.frame(t);
+        let (ax, ay) = rt.find("space-arrange-3").expect("Arrange on desktop 3");
+        pointer_click(&mut rt, ax, ay);
+        assert_eq!(rt.state.spaces.view, spaces_view::View::Arrange);
+        assert_eq!(rt.state.spaces.sel.space, 3);
+        assert_eq!(rt.shell_request, None);
+        assert!(spaces_view::take_recorded().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spaces_not_running_offers_try_again() {
+        let state = test_launcher(apps::sample_apps(), "");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.update(|s, _| spaces_view::load_spaces_off_scene(s));
+        rt.frame(0.016);
+        assert!(rt.find("space-card-1").is_none());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.032);
+        assert_eq!(rt.shell_request, None, "stays open");
+        assert!(rt.find("space-card-1").is_some(), "tried again");
     }
 
     #[cfg(target_os = "linux")]

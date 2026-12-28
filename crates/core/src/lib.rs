@@ -368,6 +368,8 @@ pub enum Action {
     SystemMonitor,
     /// Show listening ports, port forwards and connections.
     OpenPorts,
+    /// Open Spaces (macOS, yabai): desktops and their windows.
+    Spaces,
     /// Open the dictionary screen.
     Define,
     /// Open My Schedule (Calendar.app events for the next week).
@@ -390,6 +392,8 @@ pub enum Action {
     SearchAiChats,
     /// Ask for every macOS permission Launch needs and open Settings → Permissions.
     SetUpPermissions,
+    /// Look for newly installed or removed apps again.
+    RescanApps,
     SystemCommand(SystemCommand),
     Hypr(HyprCommand),
 }
