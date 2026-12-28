@@ -142,6 +142,8 @@ pub(crate) struct BuiltinCommandMeta {
     pub tile_idx: usize,
 }
 
+const RESCAN_APPS_ID: &str = "builtin:rescan-apps";
+
 pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "builtin:clipboard",
@@ -334,6 +336,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         },
         glyph: icons::Glyph::Shield,
         tile_idx: 4,
+    },
+    BuiltinCommandMeta {
+        id: RESCAN_APPS_ID,
+        title: "Rescan Applications",
+        subtitle: "Find newly installed apps",
+        glyph: icons::Glyph::Restart,
+        tile_idx: 0,
     },
     BuiltinCommandMeta {
         id: "builtin:cycle-theme",
@@ -1157,6 +1166,19 @@ fn builtin_command_items_with(
                 Action::SetUpPermissions,
                 "P",
             ),
+            RESCAN_APPS_ID => (
+                vec![
+                    "rescan".to_owned(),
+                    "rescan apps".to_owned(),
+                    "refresh apps".to_owned(),
+                    "reload apps".to_owned(),
+                    "reindex".to_owned(),
+                    "applications".to_owned(),
+                    "find apps".to_owned(),
+                ],
+                Action::RescanApps,
+                "R",
+            ),
             "builtin:cycle-theme" => (
                 vec![
                     "cycle theme".to_owned(),
@@ -1453,6 +1475,14 @@ fn snippet_search_items(store: &Arc<Mutex<SnippetStore>>) -> Vec<SearchItem> {
         .collect()
 }
 
+/// The Rescan command says how many apps the last scan found, so a rescan shows its result.
+fn rescan_subtitle(app_count: usize) -> String {
+    match app_count {
+        1 => "1 app found · look again for newly installed apps".to_owned(),
+        n => format!("{n} apps found · look again for newly installed apps"),
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn merge_items(
     apps: &[SearchItem],
@@ -1466,13 +1496,16 @@ fn merge_items(
 ) -> (usize, Arc<Vec<SearchItem>>) {
     let app_count = apps.len();
     let mut combined = apps.to_vec();
-    combined.extend(builtin_command_items_with(
-        data_dir,
-        prefs,
-        caffeine,
-        now_secs,
-        hypr_config_errors,
-    ));
+    combined.extend(
+        builtin_command_items_with(data_dir, prefs, caffeine, now_secs, hypr_config_errors)
+            .into_iter()
+            .map(|mut item| {
+                if item.id.0 == RESCAN_APPS_ID {
+                    item.subtitle = rescan_subtitle(app_count);
+                }
+                item
+            }),
+    );
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
     combined.extend(updates::update_command_items(prefs));
@@ -2786,6 +2819,7 @@ impl Launcher {
             "builtin:cycle-theme" => {
                 self.cycle_theme(tx);
             }
+            RESCAN_APPS_ID => self.rescan_apps(),
             "builtin:toggle-caffeinate" => {
                 self.toggle_caffeinate(tx);
             }
@@ -4872,6 +4906,13 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.recompute_filter_sync();
             s.sync_window_size(tx);
         }
+        Some(Action::RescanApps) => {
+            s.record_recent(&item.id.0);
+            s.rescan_apps();
+            s.query.clear();
+            s.recompute_filter_sync();
+            s.sync_window_size(tx);
+        }
         Some(Action::CycleTheme) => {
             s.record_recent(&item.id.0);
             s.cycle_theme(tx);
@@ -5785,6 +5826,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::OpenPath(_)) => "Open Application",
         Some(Action::SetTheme(_)) => "Apply Theme",
         Some(Action::CycleTheme) => "Cycle Theme",
+        Some(Action::RescanApps) => "Rescan Applications",
         Some(Action::OpenClipboardHistory) => "Open Clipboard",
         Some(Action::OpenSnippets) => "Open Snippets",
         Some(Action::CreateSnippet) => "New Snippet",
@@ -10336,6 +10378,30 @@ mod tests {
         state.query = TextEdit::new("next week");
         state.recompute_filter_sync();
         assert!(state.answer.is_none());
+    }
+
+    #[test]
+    fn rescan_command_is_searchable_and_reports_the_new_app_count() {
+        let mut state = test_launcher(apps::sample_apps(), "rescan");
+        let sample_count = state.app_count;
+        let picked = &state.items[state.filtered[0]];
+        assert_eq!(picked.id.0, RESCAN_APPS_ID);
+        assert_eq!(picked.actions.first(), Some(&Action::RescanApps));
+        assert_eq!(picked.subtitle, rescan_subtitle(sample_count));
+
+        // Rescanning an empty folder drops the sample apps and the subtitle says so.
+        let dir = std::env::temp_dir().join(format!("launch-app-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        state.prefs.app_search_paths = vec![dir.clone()];
+        state.rescan_apps();
+        assert_eq!(state.app_count, 0);
+        let rescan = state
+            .items
+            .iter()
+            .find(|item| item.id.0 == RESCAN_APPS_ID)
+            .unwrap();
+        assert_eq!(rescan.subtitle, rescan_subtitle(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

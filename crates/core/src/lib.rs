@@ -392,6 +392,8 @@ pub enum Action {
     SearchAiChats,
     /// Ask for every macOS permission Launch needs and open Settings → Permissions.
     SetUpPermissions,
+    /// Look for newly installed or removed apps again.
+    RescanApps,
     SystemCommand(SystemCommand),
     Hypr(HyprCommand),
 }
