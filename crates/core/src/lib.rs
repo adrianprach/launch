@@ -337,6 +337,7 @@ pub enum Action {
     CopyText(String),
     RevealInFinder(PathBuf),
     OpenSettings,
+    QuitLaunch,
     ImportFromRaycast,
     SetTheme(ThemeRef),
     CycleTheme,

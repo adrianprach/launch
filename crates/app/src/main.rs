@@ -327,6 +327,13 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         tile_idx: 0,
     },
     BuiltinCommandMeta {
+        id: "builtin:quit-launch",
+        title: "Quit Launch",
+        subtitle: "Exit the launcher and release its shortcuts",
+        glyph: icons::Glyph::Power,
+        tile_idx: 0,
+    },
+    BuiltinCommandMeta {
         id: "builtin:setup-permissions",
         title: "Set Up Permissions",
         subtitle: if cfg!(target_os = "macos") {
@@ -1151,6 +1158,11 @@ fn builtin_command_items_with(
                 ],
                 Action::OpenSettings,
                 "G",
+            ),
+            "builtin:quit-launch" => (
+                vec!["quit".to_owned(), "exit".to_owned()],
+                Action::QuitLaunch,
+                "Q",
             ),
             "builtin:setup-permissions" => (
                 vec![
@@ -2795,6 +2807,7 @@ impl Launcher {
                 self.settings.open();
                 self.settings.focus();
             }
+            "builtin:quit-launch" => tx.quit(),
             "builtin:setup-permissions" => self.open_permissions_setup(),
             "builtin:import-raycast" => {
                 self.settings.update(|st, _| {
@@ -4938,6 +4951,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             let paste = snippet_paste_on_enter(s, alt);
             s.execute_snippet_by_id(&id, tx, paste);
         }
+        Some(Action::QuitLaunch) => tx.quit(),
         Some(Action::OpenSettings) => {
             s.record_recent(&item.id.0);
             s.settings.open();
@@ -5832,6 +5846,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::CreateSnippet) => "New Snippet",
         Some(Action::RunSnippet(_)) => "Copy Snippet",
         Some(Action::OpenSettings) => "Open Settings",
+        Some(Action::QuitLaunch) => "Quit Launch",
         Some(Action::ImportFromRaycast) => "Import",
         Some(Action::OpenNotes) => "Open Notes",
         Some(Action::CreateNote) => "New Note",
@@ -10378,6 +10393,38 @@ mod tests {
         state.query = TextEdit::new("next week");
         state.recompute_filter_sync();
         assert!(state.answer.is_none());
+    }
+
+    #[test]
+    fn quit_launch_requests_app_exit_from_search_and_shortcut() {
+        let mut state = test_launcher(apps::sample_apps(), "");
+        let id = "builtin:quit-launch";
+        state.prefs.commands.entry(id.into()).or_default().alias = "bye".into();
+        for query in ["quit", "exit", "quit launch", "bye"] {
+            state.query = TextEdit::new(query);
+            state.recompute_filter_sync();
+            assert_eq!(state.picked_app_item().unwrap().id.0, id, "{query}");
+        }
+
+        assert_eq!(root_primary_action_label(&state), "Quit Launch");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.update(|s, tx| execute_picked(s, tx, false));
+        assert_eq!(rt.shell_request.take(), Some(Shell::Quit));
+        rt.update(|s, tx| s.trigger_command_by_shortcut(id, tx));
+        assert_eq!(rt.shell_request.take(), Some(Shell::Quit));
+
+        rt.update(|s, tx| {
+            s.prefs.commands.get_mut(id).unwrap().enabled = false;
+            s.refresh_items_from_prefs();
+            s.trigger_command_by_shortcut(id, tx);
+        });
+        assert!(rt.shell_request.is_none());
+        assert!(rt.state.items.iter().all(|item| item.id.0 != id));
     }
 
     #[test]
