@@ -648,6 +648,7 @@ pub struct Launcher {
     items: Arc<Vec<SearchItem>>,
     app_count: usize,
     filtered: Vec<usize>,
+    pinned_count: usize,
     answer: Option<AnswerCard>,
     filter_version: u64,
     picked: usize,
@@ -1725,11 +1726,8 @@ impl Launcher {
             &prefs,
             0,
         );
-        let initial_filtered = if prefs.show_suggestions {
-            recents.rank_indices(&items, app_count)
-        } else {
-            Vec::new()
-        };
+        let (initial_filtered, pinned_count) =
+            recents.home_indices(&items, app_count, prefs.show_suggestions);
         let initial_clip_indices = {
             let store = clipboard_store.lock().unwrap_or_else(|e| e.into_inner());
             (0..store.items().len()).collect()
@@ -1751,6 +1749,7 @@ impl Launcher {
             items,
             app_count,
             filtered: initial_filtered,
+            pinned_count,
             answer: None,
             filter_version: 1,
             picked: 0,
@@ -2137,8 +2136,46 @@ impl Launcher {
 
     fn record_recent(&mut self, item_id: &str) {
         self.recents.record_use(item_id, now_unix_secs());
+        self.save_recents();
+    }
+
+    fn save_recents(&self) {
         if self.persist_prefs {
             let _ = save_recents(&self.data_dir, &self.recents);
+        }
+    }
+
+    /// Only catalogue rows survive a restart. Query-specific actions (e.g. "sleep in 5m")
+    /// can also be built-ins, but have no entry in the catalogue.
+    fn picked_pin_target(&self) -> Option<&str> {
+        let index = self
+            .picked
+            .checked_sub(self.answer_slots() + self.list_prefix_len())?;
+        let item = self.items.get(*self.filtered.get(index)?)?;
+        matches!(
+            item.kind,
+            ItemKind::App | ItemKind::Builtin | ItemKind::SystemCommand
+        )
+        .then_some(item.id.0.as_str())
+    }
+
+    fn toggle_root_pin(&mut self, tx: &mut Tx) {
+        let Some(id) = self.picked_pin_target().map(str::to_owned) else {
+            return;
+        };
+        let pins = &mut self.recents.pinned;
+        if pins.contains(&id) {
+            pins.retain(|pin| pin != &id);
+        } else {
+            pins.push(id.clone());
+        }
+        self.save_recents();
+        if self.query.text.trim().is_empty() {
+            self.recompute_filter_sync();
+            self.select_root_item_by_id(&id);
+            if let Some(key) = self.current_scroll_key() {
+                tx.scroll_into_view(key);
+            }
         }
     }
 
@@ -4197,22 +4234,21 @@ impl Launcher {
         self.refresh_caff_top();
         self.refresh_hypr_top();
         self.refresh_web_rows();
-        self.filtered = if self.query.text.trim().is_empty() {
-            if self.prefs.show_suggestions {
-                self.recents.rank_indices(&self.items, self.app_count)
-            } else {
-                Vec::new()
-            }
+        if self.query.text.trim().is_empty() {
+            (self.filtered, self.pinned_count) =
+                self.recents
+                    .home_indices(&self.items, self.app_count, self.prefs.show_suggestions);
         } else {
+            self.pinned_count = 0;
             let aliases = self.all_aliases();
-            apps::filter_items_with_options(
+            self.filtered = apps::filter_items_with_options(
                 &mut matcher,
                 &self.items,
                 &self.query.text,
                 self.prefs.search_sensitivity,
                 &aliases,
-            )
-        };
+            );
+        }
         self.filter_version = self.filter_version.wrapping_add(1);
         self.picked = 0;
     }
@@ -4225,6 +4261,7 @@ impl Launcher {
     }
 
     pub(crate) fn request_filter(&mut self) {
+        self.pinned_count = 0;
         let q = self.query.text.clone();
         if !self.use_latest || q.trim().is_empty() {
             self.search.cancel();
@@ -4291,13 +4328,12 @@ impl Launcher {
         self.answer_slots() + self.list_len()
     }
 
-    /// Rows in the root list: Caffeinate natural-language row, Hyprland workspace row, `!bang` rows, filtered items, then the web fallback.
+    fn list_prefix_len(&self) -> usize {
+        usize::from(self.caff_top.is_some()) + usize::from(self.has_hypr_top()) + self.web_top.len()
+    }
+
     pub(crate) fn list_len(&self) -> usize {
-        usize::from(self.caff_top.is_some())
-            + usize::from(self.has_hypr_top())
-            + self.web_top.len()
-            + self.filtered.len()
-            + self.web_bottom.len()
+        self.list_prefix_len() + self.filtered.len() + self.web_bottom.len()
     }
 
     pub(crate) fn list_item(&self, i: usize) -> Option<&SearchItem> {
@@ -4326,10 +4362,7 @@ impl Launcher {
 
     /// Tile colour slot for row `i`: the item's catalogue index, so colours stay put.
     fn list_tile_idx(&self, i: usize) -> usize {
-        let prefix = usize::from(self.caff_top.is_some())
-            + usize::from(self.has_hypr_top())
-            + self.web_top.len();
-        i.checked_sub(prefix)
+        i.checked_sub(self.list_prefix_len())
             .and_then(|j| self.filtered.get(j).copied())
             .unwrap_or(i)
     }
@@ -5714,6 +5747,7 @@ enum PanelActionId {
     },
     RootRevealInFinder(PathBuf),
     RootCopyPath(PathBuf),
+    RootTogglePin,
     CycleTheme,
     OpenClipboardHistory,
     OpenSnippets,
@@ -6177,6 +6211,26 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                         });
                     }
                 }
+                if let Some(id) = s.picked_pin_target() {
+                    let pinned = s.recents.pinned.iter().any(|pin| pin == id);
+                    let pos = actions.partition_point(|action| action.group == 0);
+                    actions.insert(
+                        pos,
+                        PanelActionItem {
+                            id: PanelActionId::RootTogglePin,
+                            group: 1,
+                            label: if pinned { "Unpin" } else { "Pin" }.to_owned(),
+                            keycaps: if !cfg!(target_os = "macos")
+                                && s.prefs.nav_style == NavStyle::Vim
+                            {
+                                &[]
+                            } else {
+                                &["⌘", "P"]
+                            },
+                            destructive: false,
+                        },
+                    );
+                }
                 (item.title.clone(), actions)
             } else {
                 actions.push(PanelActionItem {
@@ -6472,6 +6526,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         PanelActionId::RootExecutePicked { alt } => {
             execute_picked(s, tx, alt);
         }
+        PanelActionId::RootTogglePin => s.toggle_root_pin(tx),
         PanelActionId::RootRevealInFinder(path) => {
             let _ = tx.reveal_path(&path);
             reset_and_close_launching(s, tx);
@@ -7085,6 +7140,16 @@ fn render_width_handle(right: bool) -> El {
     })
 }
 
+fn handle_root_pin_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !is_cmd_char(ev, 'p') || s.picked_pin_target().is_none() {
+        return false;
+    }
+    if !tx.key_repeat() {
+        execute_panel_action(s, PanelActionId::RootTogglePin, tx);
+    }
+    true
+}
+
 fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if is_cmd_char(ev, 'k') {
         s.toggle_action_panel(tx);
@@ -7098,7 +7163,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         move_selection(s, -1, tx);
         return true;
     }
-    if quicklinks_view::handle_root_quicklink_key(s, ev, tx) {
+    if handle_root_pin_key(s, ev, tx) || quicklinks_view::handle_root_quicklink_key(s, ev, tx) {
         return true;
     }
     if ev.key == Key::Tab
@@ -7228,7 +7293,9 @@ impl Launcher {
                 self.close_action_panel(Some(tx));
                 return true;
             }
-            return false;
+            return self.mode == LauncherMode::Root
+                && self.ql.prompt.is_none()
+                && handle_root_pin_key(self, ev, tx);
         }
 
         if self.mode == LauncherMode::Clipboard
@@ -7551,6 +7618,24 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
 
     let answer_slot = s.answer_slots();
     let active_theme = s.prefs.theme.clone();
+    // Keep section headers in the scrolling list, outside the selectable item indices.
+    let pins = if minimal { 0 } else { s.pinned_count };
+    let headers = usize::from(pins > 0) + usize::from(pins > 0 && pins < s.list_len());
+    enum ResultRow {
+        Header(&'static str),
+        Item(usize),
+    }
+    let result_row = move |i: usize| {
+        if pins == 0 {
+            ResultRow::Item(i)
+        } else if i == 0 {
+            ResultRow::Header("Pinned")
+        } else if i == pins + 1 {
+            ResultRow::Header("Suggestions")
+        } else {
+            ResultRow::Item(i - 1 - usize::from(i > pins))
+        }
+    };
     let app_list = if s.list_len() > 0 {
         Some(
             col()
@@ -7567,12 +7652,19 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                         .label("Search results")
                         .growth(GrowthSpec::default())
                         .virtual_rows(
-                            s.list_len(),
+                            s.list_len() + headers,
                             row_h,
-                            |s: &Launcher, i| {
-                                Cow::Borrowed(s.list_item(i).map_or("", |it| it.id.0.as_str()))
+                            move |s: &Launcher, i| {
+                                Cow::Borrowed(match result_row(i) {
+                                    ResultRow::Header(title) => title,
+                                    ResultRow::Item(idx) => s.list_item(idx).map_or("", |it| it.id.0.as_str()),
+                                })
                             },
                             move |s: &Launcher, i| {
+                                let i = match result_row(i) {
+                                    ResultRow::Header(title) => return render_section_header(title, scale, &p),
+                                    ResultRow::Item(idx) => idx,
+                                };
                                 let item_idx = s.list_tile_idx(i);
                                 let Some(item) = s.list_item(i) else {
                                     return el();
@@ -7647,7 +7739,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                                 )
                             },
                         )
-                        .virtual_rows_version(s.filter_version),
+                        .virtual_rows_version((s.filter_version, pins)),
                 ),
         )
     } else if s.answer.is_none() {
@@ -7736,7 +7828,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                 ),
         );
     }
-    if s.list_len() > 0 && !minimal {
+    if s.list_len() > 0 && !minimal && pins == 0 {
         let section_title = if s.query.text.trim().is_empty() {
             "Suggestions"
         } else if !s.filtered.is_empty()
@@ -7778,7 +7870,9 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         (None, 0) if s.query.text.trim().is_empty() && !s.prefs.show_suggestions => {
             "Ready".to_owned()
         }
-        (None, n) if s.query.text.trim().is_empty() => format!("{n} applications"),
+        (None, n) if s.query.text.trim().is_empty() && s.pinned_count == 0 => {
+            format!("{n} applications")
+        }
         (None, 1) => "1 result".to_owned(),
         (None, n) => format!("{n} results"),
     };
@@ -10457,6 +10551,82 @@ mod tests {
             .unwrap();
         assert_eq!(rescan.subtitle, rescan_subtitle(0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_from_search_and_unpin_from_home_actions() {
+        let state = test_launcher(apps::sample_apps(), "clipboard");
+        let matches = state.filtered.clone();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.frame(0.0);
+        let mut t = 0.0;
+        let mut press = |rt: &mut Runtime<Launcher>, key: Key| {
+            let cmd = matches!(key, Key::Command(_));
+            rt.key(KeyEvent {
+                key,
+                mods: Mods {
+                    cmd,
+                    ..Mods::default()
+                },
+            });
+            t += 0.016;
+            rt.frame(t);
+            // Let outgoing rows finish animating before checking the presented headers.
+            t += 0.3;
+            rt.frame(t);
+        };
+
+        press(&mut rt, Key::Command('p'));
+        assert_eq!(rt.state.filtered, matches);
+        assert_eq!(rt.state.recents.pinned, ["builtin:clipboard"]);
+        assert!(rt.presented("Pinned").is_none());
+        press(&mut rt, Key::Command('a'));
+        press(&mut rt, Key::Backspace);
+        assert_eq!(rt.state.picked_pin_target(), Some("builtin:clipboard"));
+        assert!(rt.presented("Pinned").is_some());
+        assert!(rt.presented("Suggestions").is_some());
+
+        // Navigation skips the section header, and pinning an app keeps it selected.
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.state.picked_pin_target(), Some("sample:Safari"));
+        press(&mut rt, Key::Command('p'));
+        assert_eq!(rt.state.picked_pin_target(), Some("sample:Safari"));
+        assert_eq!(rt.state.list_len(), rt.state.app_count + 1);
+        rt.update(|s, _| {
+            s.prefs.show_suggestions = false;
+            s.recompute_filter_sync();
+        });
+        press(&mut rt, Key::Command('k'));
+        assert_eq!(rt.state.list_len(), 2);
+        assert!(rt.presented("Suggestions").is_none());
+        press(&mut rt, Key::Text("unpin".into()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.recents.pinned, ["sample:Safari"]);
+        press(&mut rt, Key::Command('k'));
+        press(&mut rt, Key::Command('p'));
+        assert!(!rt.state.action_panel.open);
+        assert!(rt.state.filtered.is_empty());
+        assert!(rt.presented("Pinned").is_none());
+    }
+
+    #[test]
+    fn transient_actions_and_answers_cannot_be_pinned() {
+        for query in ["2+2", "caffeinate 45m"] {
+            let state = test_launcher(apps::sample_apps(), query);
+            assert!(state.picked_pin_target().is_none());
+            assert!(
+                !build_panel_actions(&state)
+                    .1
+                    .iter()
+                    .any(|a| matches!(a.id, PanelActionId::RootTogglePin))
+            );
+        }
     }
 
     #[test]

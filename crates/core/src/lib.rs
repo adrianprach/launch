@@ -1638,6 +1638,9 @@ pub struct RecentEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentsStore {
     pub entries: Vec<RecentEntry>,
+    /// In pin order, independent of the usage history and its size limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
 }
 
 impl RecentsStore {
@@ -1664,9 +1667,42 @@ impl RecentsStore {
     }
 
     pub fn rank_indices(&self, items: &[SearchItem], app_count: usize) -> Vec<usize> {
+        self.home_indices(items, app_count, true).0
+    }
+
+    /// Empty-query rows and the number of visible pins at the front of the list.
+    pub fn home_indices(
+        &self,
+        items: &[SearchItem],
+        app_count: usize,
+        show_suggestions: bool,
+    ) -> (Vec<usize>, usize) {
+        if !show_suggestions && self.pinned.is_empty() {
+            return (Vec::new(), 0);
+        }
         let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             id_to_idx.entry(item.id.0.as_str()).or_insert(idx);
+        }
+
+        let mut included = vec![false; items.len()];
+        let limit = app_count.min(items.len());
+        let mut out = Vec::with_capacity(if show_suggestions {
+            limit + self.entries.len()
+        } else {
+            self.pinned.len()
+        });
+        for id in &self.pinned {
+            if let Some(&idx) = id_to_idx.get(id.as_str())
+                && !included[idx]
+            {
+                included[idx] = true;
+                out.push(idx);
+            }
+        }
+        let pinned_count = out.len();
+        if !show_suggestions {
+            return (out, pinned_count);
         }
 
         let mut sorted_entries: Vec<&RecentEntry> = self.entries.iter().collect();
@@ -1675,10 +1711,6 @@ impl RecentsStore {
                 .cmp(&a.last_used_secs)
                 .then_with(|| b.count.cmp(&a.count))
         });
-
-        let mut included = vec![false; items.len()];
-        let limit = app_count.min(items.len());
-        let mut out = Vec::with_capacity(limit.saturating_add(sorted_entries.len()));
 
         for entry in sorted_entries {
             if let Some(&idx) = id_to_idx.get(entry.id.as_str())
@@ -1696,7 +1728,7 @@ impl RecentsStore {
             }
         }
 
-        out
+        (out, pinned_count)
     }
 }
 
@@ -2295,6 +2327,37 @@ mod prefs_tests {
         assert_eq!(loaded.clipboard_max_items, 500);
         assert_eq!(loaded.pop_to_root_secs, 86_400);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pins_survive_history_eviction_and_skip_missing_items() {
+        let dir = temp_dir("pinned");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("recents.json"),
+            r#"{"entries":[{"id":"app.a","count":2,"last_used_secs":10}]}"#,
+        )
+        .unwrap();
+        let mut store = load_recents(&dir);
+        assert_eq!(store.entries[0].count, 2);
+        assert!(store.pinned.is_empty());
+        store.pinned = vec!["cmd".into(), "missing".into(), "app.b".into(), "cmd".into()];
+        for i in 0..=RecentsStore::MAX_ENTRIES {
+            store.record_use(&format!("other.{i}"), i as i64);
+        }
+        store.record_use("app.b", 100);
+        store.record_use("app.a", 200);
+        save_recents(&dir, &store).unwrap();
+        let loaded = load_recents(&dir);
+        assert_eq!(loaded, store);
+        let items = [
+            make_item("app.a", ItemKind::App),
+            make_item("app.b", ItemKind::App),
+            make_item("cmd", ItemKind::Builtin),
+        ];
+        assert_eq!(loaded.home_indices(&items, 2, true), (vec![2, 1, 0], 2));
+        assert_eq!(loaded.home_indices(&items, 2, false), (vec![2, 1], 2));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
