@@ -1,13 +1,13 @@
 //! Settings → Sleep Schedule: bedtime routines that quit browsers and other apps, pause music
 //! and put the computer to sleep, with a countdown on the notch first.
 
+use super::text_input;
 use launch_core::{
     KNOWN_BROWSERS, MAX_SLEEP_ROUTINES, RoutineAction, SleepRoutine, next_routine_id,
     parse_routine_time, sanitized_sleep_routines,
 };
 use rune::{
     Color, El, Family, Latest, TextEdit, TextStyle, Tx, Waker, col, edit_access, el, row, text,
-    text_input,
 };
 
 use super::{

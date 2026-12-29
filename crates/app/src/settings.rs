@@ -17,7 +17,7 @@ use launch_snippets::{
 use rune::tok;
 use rune::{
     Align, AppHandle, Color, Cx, El, Image, ImageCache, ScrollSpec, Shortcut, Side, SurfaceFit,
-    TextEdit, TextStyle, Tx, col, edit_access, el, row, spacer, text, text_input,
+    TextEdit, TextStyle, Tx, col, edit_access, el, row, spacer, text,
 };
 
 use crate::Launcher;
@@ -846,7 +846,27 @@ pub struct SettingsState {
     pub ai_ui: AiSettingsUi,
 }
 
+// A composing field gets first refusal before the window's Cmd-W fallback.
+fn text_input(edit: &TextEdit, style: TextStyle) -> El {
+    let field = rune::text_input(edit, style);
+    #[cfg(any(target_os = "macos", test))]
+    if edit.preedit().is_some() {
+        return field.on_input_key(|_: &mut SettingsState, ev, _| crate::is_cmd_char(ev, 'w'));
+    }
+    field
+}
+
 impl SettingsState {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn handle_window_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        // Rune delivers physical shortcuts to the focused recorder before this fallback.
+        if !crate::is_cmd_char(ev, 'w') || self.ui.open_dropdown.is_some() {
+            return false;
+        }
+        tx.close_window();
+        true
+    }
+
     pub(crate) fn refresh_permissions(&mut self) {
         self.post_access_granted = crate::paste_access();
         self.input_access_granted = crate::keystroke_access();
@@ -5936,6 +5956,51 @@ mod tests {
                 .config()
                 .clone()
         }
+    }
+
+    #[test]
+    fn cmd_w_closes_only_settings_and_respects_composition_and_dropdowns() {
+        let mut h = Harness::new("close-settings");
+        h.rt.on_key = Some(SettingsState::handle_window_key);
+        let cmd_w = || rune::KeyEvent {
+            key: rune::Key::Command('w'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let (x, y) = h.rt.find("shortcut-launcher").unwrap();
+        h.rt.pointer_down(x, y);
+        h.rt.pointer_up(x, y);
+        h.frame();
+        assert!(h.rt.state.launcher_recorder.recording);
+        h.rt.key_with(cmd_w(), PhysicalKeyCode::KeyW, Some('w'));
+        h.frame();
+        assert!(h.rt.shell_request.is_none());
+
+        h.click("dropdown-pop-to-root");
+        h.rt.key(cmd_w());
+        h.frame();
+        assert!(h.rt.shell_request.is_none());
+        assert_eq!(
+            h.rt.state.ui.open_dropdown,
+            Some(SettingsDropdown::PopToRoot)
+        );
+        h.click("menu-pop-to-root-opt-1");
+
+        h.rt.update(|_, tx| tx.focus("settings-search", false));
+        h.frame();
+        h.rt.ime(rune::Ime::Preedit("ni".into(), None, Vec::new()));
+        h.frame();
+        assert!(h.rt.state.ui.sidebar_query.preedit().is_some());
+        h.rt.key(cmd_w());
+        h.frame();
+        assert!(h.rt.shell_request.is_none());
+        h.rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+        h.frame();
+        h.rt.key(cmd_w());
+        h.frame();
+        assert_eq!(h.rt.shell_request, Some(rune::Shell::Close));
     }
 
     #[test]
