@@ -696,6 +696,8 @@ pub struct Launcher {
     seen_clipboard_revision: u64,
     pub(crate) clipboard_filter: ClipboardFilter,
     pub(crate) clipboard_filter_open: bool,
+    /// A global shortcut opens Clipboard History without a parent page.
+    clipboard_from_shortcut: bool,
     /// In-app Quick Look: the clipboard item fills the whole panel (⌘L).
     pub(crate) clip_zoom: bool,
     pub(crate) clipboard_filtered: Vec<usize>,
@@ -1783,6 +1785,7 @@ impl Launcher {
             seen_clipboard_revision: seen_clip_rev,
             clipboard_filter: ClipboardFilter::All,
             clipboard_filter_open: false,
+            clipboard_from_shortcut: false,
             clip_zoom: false,
             clipboard_filtered: initial_clip_indices,
             clipboard_filter_version: 1,
@@ -1885,6 +1888,7 @@ impl Launcher {
 
     /// Runs on the main thread right after `Host::close` orders out the launcher panel.
     pub(crate) fn on_launcher_closed(&mut self) {
+        self.clipboard_from_shortcut = false;
         let policy = std::mem::take(&mut self.close_focus_policy);
         if cfg!(test) || rune::is_headless() {
             return;
@@ -2770,13 +2774,7 @@ impl Launcher {
         }
         self.capture_active_app();
         match command_id {
-            "builtin:clipboard" => {
-                self.recheck_theme_on_show();
-                self.last_hidden_at = None;
-                self.enter_clipboard_mode(Some(tx));
-                self.place_launcher();
-                self.open_me(tx);
-            }
+            "builtin:clipboard" => self.show_clipboard_from_shortcut(tx),
             "builtin:snippets" => {
                 self.recheck_theme_on_show();
                 self.last_hidden_at = None;
@@ -2952,7 +2950,17 @@ impl Launcher {
         self.sync_keyword_expander();
     }
 
+    fn show_clipboard_from_shortcut(&mut self, tx: &mut Tx) {
+        self.recheck_theme_on_show();
+        self.last_hidden_at = None;
+        self.enter_clipboard_mode(Some(tx));
+        self.clipboard_from_shortcut = true;
+        self.place_launcher();
+        self.open_me(tx);
+    }
+
     pub(crate) fn enter_clipboard_mode(&mut self, tx: Option<&mut Tx>) {
+        self.clipboard_from_shortcut = false;
         self.mode = LauncherMode::Clipboard;
         self.action_panel.close();
         self.clip_zoom = false;
@@ -4546,11 +4554,7 @@ pub(crate) fn open_clipboard_launcher(s: &mut Launcher, tx: &mut Tx) {
         tx.close_window();
     } else {
         s.capture_active_app();
-        s.recheck_theme_on_show();
-        s.last_hidden_at = None;
-        s.enter_clipboard_mode(Some(tx));
-        s.place_launcher();
-        s.open_me(tx);
+        s.show_clipboard_from_shortcut(tx);
     }
 }
 
@@ -5410,6 +5414,8 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
             s.clipboard_query.clear();
             s.recompute_clipboard_filter();
             s.refocus_active_input(Some(tx));
+        } else if s.clipboard_from_shortcut {
+            reset_and_close(s, tx);
         } else {
             s.exit_clipboard_mode(Some(tx));
         }
@@ -8198,6 +8204,8 @@ fn main() {
         let root_items = catalog.items;
 
         let settings_spec = AppSpec::<SettingsState> {
+            #[cfg(target_os = "macos")]
+            on_key: Some(SettingsState::handle_window_key),
             setup: Some(|st, waker| {
                 st.ai_ui.set_waker(waker.clone());
                 st.ui.sleep_ai.set_waker(waker.clone());
@@ -11016,6 +11024,54 @@ mod tests {
     }
 
     use launch_core::test_support::TempDir as LocalTempDir;
+
+    #[test]
+    fn clipboard_shortcut_esc_clears_search_then_dismisses() {
+        let mut rt = Runtime::new(
+            test_launcher(apps::sample_apps(), ""),
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.update(open_clipboard_launcher);
+        rt.update(|s, _| {
+            s.clipboard_query = TextEdit::new("rust");
+            s.recompute_clipboard_filter();
+        });
+        rt.frame(0.0);
+        let escape = || KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        rt.key(escape());
+        rt.frame(0.016);
+        assert!(rt.state.clipboard_query.text.is_empty());
+        assert_eq!(rt.state.mode, LauncherMode::Clipboard);
+        assert!(rt.shell_request.is_none());
+
+        rt.key(escape());
+        rt.frame(0.032);
+        assert_eq!(rt.shell_request.take(), Some(Shell::Close));
+        assert_eq!(
+            rt.state.close_focus_policy,
+            CloseFocusPolicy::RestorePrevious
+        );
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+
+        // A normal reopen can resume the page before the pop-to-root timeout.
+        rt.update(|s, tx| {
+            s.trigger_command_by_shortcut("builtin:clipboard", tx);
+            s.on_launcher_closed();
+            s.prepare_reopen_at(Instant::now(), Some(tx));
+        });
+        rt.frame(0.048);
+        assert_eq!(rt.state.mode, LauncherMode::Clipboard);
+        rt.key(escape());
+        rt.frame(0.064);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert!(rt.shell_request.is_none());
+    }
 
     #[test]
     fn esc_works_without_input_focus_across_modes_and_popovers() {

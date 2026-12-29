@@ -1,8 +1,9 @@
 //! Settings → Advanced → Place Nicknames: the user's own names for world-clock places
 //! (`pp` for Phnom Penh), used by `time in pp`, `10pm at pp` and `pp 10pm`.
 
+use super::text_input;
 use launch_core::{MAX_PLACE_NICKNAMES, PlaceNickname, sanitized_place_nicknames};
-use rune::{El, TextEdit, TextStyle, edit_access, row, text, text_input};
+use rune::{El, TextEdit, TextStyle, edit_access, row, text};
 
 use super::{
     SettingsState, compact_input_box, group_with, secondary_button, settings_card,

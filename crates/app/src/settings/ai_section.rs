@@ -4,8 +4,9 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
+use super::text_input;
 use launch_core::{AiPreset, AiProviderPreset, AiSettings, MAX_AI_PRESETS, default_ai_presets};
-use rune::{El, Latest, TextEdit, TextStyle, Waker, col, edit_access, row, text, text_input};
+use rune::{El, Latest, TextEdit, TextStyle, Waker, col, edit_access, row, text};
 
 use super::{
     RETENTION_OPTIONS, SettingsDropdown, SettingsState, abbreviate_home, compact_input_box,
