@@ -1899,7 +1899,7 @@ pub(crate) fn render_spaces_view(s: &Launcher, p: &Palette) -> El {
         .h_full()
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(p.bg)
+        .fill(p.panel)
         .border(1.0, p.border)
         .on_layout_tx(|s: &mut Launcher, [x, y, _, _], tx| {
             s.spaces.origin = [x, y];

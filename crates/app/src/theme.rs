@@ -6,7 +6,9 @@ use launch_core::theme_file::{
     DerivedNotchPalette, DerivedPalette, GhosttyTheme, GhosttyThemeSpec, Rgb,
     parse_ghostty_config_theme,
 };
-use launch_core::{IconTheme, NotchColorVariant, ThemeRef, ThemeSource, UserPrefs};
+use launch_core::{
+    IconTheme, MIN_PANEL_OPACITY, NotchColorVariant, ThemeRef, ThemeSource, UserPrefs,
+};
 
 use crate::desktop_theme::{self, DesktopEnv, DesktopTheme, Fingerprint};
 use rune::color::srgb_decode;
@@ -20,6 +22,10 @@ const ADVENTURE_CONF: &str = include_str!("../themes/Adventure.conf");
 const GRAPHITE_CONF: &str = include_str!("../themes/Graphite.conf");
 const LIGHT_CONF: &str = include_str!("../themes/Light.conf");
 const NIGHT_CITY_CONF: &str = include_str!("../themes/NightCity.conf");
+const ROSE_PINE_CONF: &str = include_str!("../themes/RosePine.conf");
+const CATPPUCCIN_MOCHA_CONF: &str = include_str!("../themes/CatppuccinMocha.conf");
+const HYPR_AURORA_CONF: &str = include_str!("../themes/HyprAurora.conf");
+const ORCHIS_DARK_CONF: &str = include_str!("../themes/OrchisDark.conf");
 
 pub(crate) const MAX_THEME_FILE_BYTES: u64 = 512 * 1024;
 
@@ -33,6 +39,10 @@ const GHOSTTY_APP_THEMES_DIR: &str = "/usr/share/ghostty/themes";
 pub struct Palette {
     pub dark: bool,
     pub bg: Color,
+    /// The launcher panel's own background and its bottom bar: `bg` and `surface` at the
+    /// chosen opacity. Everything drawn over the panel's content stays opaque.
+    pub panel: Color,
+    pub panel_bar: Color,
     pub text: Color,
     pub surface: Color,
     pub hover: Color,
@@ -149,6 +159,8 @@ impl Palette {
         Self {
             dark: d.dark,
             bg: rgb_to_color(d.bg),
+            panel: rgb_to_color(d.bg),
+            panel_bar: rgb_to_color(d.surface),
             text: rgb_to_color(d.text),
             surface: rgb_to_color(d.surface),
             hover: rgb_to_color(d.hover),
@@ -168,6 +180,14 @@ impl Palette {
             icon_theme: d.icon_theme,
             derived: d,
         }
+    }
+
+    /// With the launcher panel at `percent` opacity.
+    fn with_panel_opacity(mut self, percent: u8) -> Self {
+        let alpha = f32::from(percent.clamp(MIN_PANEL_OPACITY, 100)) / 100.0;
+        self.panel.a = alpha;
+        self.panel_bar.a = alpha;
+        self
     }
 
     #[allow(dead_code)]
@@ -305,32 +325,38 @@ pub struct ThemeEntry {
     pub path: Option<PathBuf>,
 }
 
+struct DesktopSources {
+    fingerprint: Fingerprint,
+    sources: Vec<desktop_theme::Source>,
+}
+
 thread_local! {
     /// Desktop sources found last time, with what that depended on: the theme list is built on
     /// every Settings render while Themes shows and on each launcher catalog rebuild.
-    static DESKTOP_SOURCES: std::cell::RefCell<Option<(Fingerprint, Vec<desktop_theme::Source>)>> =
+    static DESKTOP_SOURCES: std::cell::RefCell<Option<DesktopSources>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// The desktop sources that have colours now, re-detected only when their files change.
 fn available_desktop_sources(paths: &ThemePaths, env: &DesktopEnv) -> Vec<desktop_theme::Source> {
-    let print = desktop_theme::fingerprint(env, None);
     DESKTOP_SOURCES.with_borrow_mut(|cache| {
-        if let Some((seen, sources)) = cache.as_ref()
-            && *seen == print
+        if let Some(cached) = cache.as_ref()
+            && cached.fingerprint.is_current(env, None)
         {
-            return sources.clone();
+            return cached.sources.clone();
         }
-        let sources: Vec<_> = desktop_theme::available(env, &ghostty_lookup(paths))
-            .into_iter()
-            .map(|(source, _)| source)
-            .collect();
-        *cache = Some((print, sources.clone()));
+        let (found, read) =
+            desktop_theme::record_reads(|| desktop_theme::available(env, &ghostty_lookup(paths)));
+        let sources: Vec<_> = found.into_iter().map(|(source, _)| source).collect();
+        *cache = Some(DesktopSources {
+            fingerprint: Fingerprint::new(env, &read, None),
+            sources: sources.clone(),
+        });
         sources
     })
 }
 
-/// Lists the 5 bundled themes first, followed by alphabetically sorted custom theme files
+/// Lists the bundled themes first, followed by alphabetically sorted custom theme files
 /// from `<data_dir>/themes` (stripping `.conf` if present and deduplicating case-insensitively).
 pub fn list_available_themes(data_dir: &Path) -> Vec<ThemeEntry> {
     let mut entries = Vec::with_capacity(ThemeRef::BUNDLED.len() + 1);
@@ -463,11 +489,13 @@ struct ThemeCacheKey {
     theme: ThemeRef,
     theme_source: ThemeSource,
     match_system_appearance: bool,
+    match_desktop_theme: bool,
     theme_dark: ThemeRef,
     theme_light: ThemeRef,
     accent_slot: u8,
     icon_theme: IconTheme,
     hyprland_accent: bool,
+    panel_opacity: Option<u8>,
     data_dir: PathBuf,
 }
 
@@ -477,11 +505,13 @@ impl ThemeCacheKey {
             theme: prefs.theme.clone(),
             theme_source: prefs.theme_source,
             match_system_appearance: prefs.match_system_appearance,
+            match_desktop_theme: prefs.match_desktop_theme,
             theme_dark: prefs.theme_dark.clone(),
             theme_light: prefs.theme_light.clone(),
             accent_slot: prefs.accent_slot.clamp(1, 6),
             icon_theme: prefs.icon_theme,
             hyprland_accent: prefs.hyprland_accent,
+            panel_opacity: prefs.panel_opacity,
             data_dir: data_dir.to_path_buf(),
         }
     }
@@ -561,8 +591,12 @@ impl ThemeCache {
 
         if ThemeRef::new(self.requested_name.as_str()).is_desktop() {
             if let Some(env) = &paths.desktop {
-                let current = desktop_theme::fingerprint(env, self.border(prefs));
-                if self.desktop_fingerprint.as_ref() != Some(&current) {
+                let border = self.border(prefs);
+                let current = self
+                    .desktop_fingerprint
+                    .as_ref()
+                    .is_some_and(|print| print.is_current(env, border));
+                if !current {
                     self.resolve_and_cache(prefs, data_dir, system_dark);
                 }
             }
@@ -656,23 +690,20 @@ impl ThemeCache {
         let paths = self.paths_for(data_dir);
         let (requested_name, config_mtime) = resolve_requested_theme(prefs, &paths, system_dark);
         let requested = ThemeRef::new(requested_name.as_str());
-        let (palette, resolved_name, source_path, source_mtime) = if requested.is_desktop() {
+        let (derived, opacity, resolved_name, source_path, source_mtime) = if requested.is_desktop()
+        {
             let border = self.border(prefs);
-            // Fingerprint first, so a change made while detecting is noticed next show.
+            let (found, read) =
+                desktop_theme::record_reads(|| load_desktop(&paths, &requested, border));
             let fingerprint = paths
                 .desktop
                 .as_ref()
-                .map(|env| desktop_theme::fingerprint(env, border));
-            let found = load_desktop(&paths, &requested, border);
+                .map(|env| Fingerprint::new(env, &read, border));
             let derived = derive_desktop(found.as_ref(), prefs.accent_slot, prefs.icon_theme);
             self.desktop_fingerprint = fingerprint;
+            let opacity = found.as_ref().and_then(|f| f.theme.opacity);
             self.desktop_source = found.map(|f| f.source);
-            (
-                Palette::from_derived(derived),
-                requested_name.clone(),
-                None,
-                None,
-            )
+            (derived, opacity, requested_name.clone(), None, None)
         } else {
             self.desktop_fingerprint = None;
             self.desktop_source = None;
@@ -680,12 +711,16 @@ impl ThemeCache {
                 load_theme_by_name(&paths, &requested_name);
             let derived = theme.derive_with_icons(prefs.accent_slot, prefs.icon_theme);
             (
-                Palette::from_derived(derived),
+                derived,
+                theme.opacity,
                 resolved_name,
                 source_path,
                 source_mtime,
             )
         };
+
+        let palette = Palette::from_derived(derived)
+            .with_panel_opacity(prefs.panel_opacity.or(opacity).unwrap_or(100));
 
         self.cached_key = Some((ThemeCacheKey::from_prefs(prefs, data_dir), system_dark));
         self.cached_palette = Some(palette);
@@ -697,7 +732,29 @@ impl ThemeCache {
     }
 }
 
+/// The parts of the desktop's GTK look besides colours.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GtkLook {
+    /// The interface font, when the theme follows the desktop and the user wants its font too.
+    pub font: Option<String>,
+    pub icon_theme: Option<String>,
+}
+
 impl ThemeCache {
+    /// GTK's font and icon theme as they are now, for the theme resolved last.
+    pub fn gtk_look(&self, prefs: &UserPrefs, data_dir: &Path) -> GtkLook {
+        let Some(env) = self.paths_for(data_dir).desktop else {
+            return GtkLook::default();
+        };
+        let follows = ThemeRef::new(self.requested_name.as_str()).is_desktop();
+        GtkLook {
+            font: (follows && prefs.desktop_font)
+                .then(|| desktop_theme::gtk_font(&env))
+                .flatten(),
+            icon_theme: desktop_theme::gtk_icon_theme(&env),
+        }
+    }
+
     /// Where the "Desktop" theme's colours came from ("Omarchy · tokyo-night", "pywal", …),
     /// once it has been resolved; `None` when it fell back to a bundled theme.
     pub fn desktop_source(&self) -> Option<&str> {
@@ -804,6 +861,14 @@ fn resolve_requested_theme(
 
 fn launch_theme_name(prefs: &UserPrefs, system_dark: bool) -> String {
     if prefs.match_system_appearance {
+        if prefs.match_desktop_theme {
+            // A source picked in the theme grid ("Desktop · GTK") stays the one followed.
+            return if prefs.theme.is_desktop() {
+                prefs.theme.as_str().to_owned()
+            } else {
+                ThemeRef::DESKTOP.to_owned()
+            };
+        }
         if system_dark {
             prefs.theme_dark.as_str().to_owned()
         } else {
@@ -867,6 +932,10 @@ fn match_bundled(name: &str) -> Option<(&'static str, &'static str)> {
         "graphite" => Some((ThemeRef::GRAPHITE, GRAPHITE_CONF)),
         "light" => Some((ThemeRef::LIGHT, LIGHT_CONF)),
         "nightcity" => Some((ThemeRef::NIGHT_CITY, NIGHT_CITY_CONF)),
+        "rosepine" => Some((ThemeRef::ROSE_PINE, ROSE_PINE_CONF)),
+        "catppuccinmocha" => Some((ThemeRef::CATPPUCCIN_MOCHA, CATPPUCCIN_MOCHA_CONF)),
+        "hypraurora" => Some((ThemeRef::HYPR_AURORA, HYPR_AURORA_CONF)),
+        "orchisdark" => Some((ThemeRef::ORCHIS_DARK, ORCHIS_DARK_CONF)),
         _ => None,
     }
 }
@@ -1081,6 +1150,10 @@ mod tests {
                 "Graphite",
                 "Light",
                 "NightCity",
+                "RosePine",
+                "CatppuccinMocha",
+                "HyprAurora",
+                "OrchisDark",
                 "Alpha",
                 "Zebra"
             ]
@@ -1089,8 +1162,8 @@ mod tests {
         assert_eq!(entries[0].label, "Tokyo Night");
         assert!(entries[4].bundled);
         assert_eq!(entries[4].label, "Night City");
-        assert!(!entries[5].bundled);
-        assert!(entries[5].path.is_some());
+        assert!(!entries[9].bundled);
+        assert!(entries[9].path.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1225,6 +1298,100 @@ mod tests {
         let preview = cache.preview_palette(ThemeRef::DESKTOP, &data_dir, 1);
         assert_eq!(preview.derived.accent, Rgb::new(0xe0, 0xaf, 0x68));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_bundled_theme_has_its_own_readable_palette() {
+        let mut seen = HashSet::new();
+        for id in ThemeRef::BUNDLED {
+            let (canonical, conf) = match_bundled(id).expect(id);
+            assert_eq!(canonical, id);
+            let theme = GhosttyTheme::parse(conf);
+            assert!(
+                Rgb::contrast_ratio(theme.foreground, theme.background) >= 7.0,
+                "{id}"
+            );
+            assert!(
+                seen.insert(format!("{theme:?}")),
+                "{id} repeats another theme"
+            );
+        }
+    }
+
+    #[test]
+    fn matching_the_system_follows_desktop_colours_and_their_changes() {
+        let root = temp_dir("match-desktop");
+        let env = DesktopEnv {
+            config_home: root.join("config"),
+            cache_home: root.join("cache"),
+            data_home: root.join("share"),
+        };
+        let mut paths = ThemePaths::custom(None, vec![root.join("data").join("themes")]);
+        paths.desktop = Some(env.clone());
+        let mut cache = ThemeCache::with_paths(paths);
+        let data_dir = root.join("data");
+        let kitty = env.config_home.join("kitty");
+        std::fs::create_dir_all(&kitty).unwrap();
+        std::fs::write(kitty.join("kitty.conf"), "include theme.conf\n").unwrap();
+        let theme_file = kitty.join("theme.conf");
+        std::fs::write(&theme_file, "background #1e1e2e\nforeground #cdd6f4\n").unwrap();
+
+        let mut prefs = UserPrefs {
+            theme: ThemeRef::graphite(),
+            match_system_appearance: true,
+            match_desktop_theme: true,
+            ..UserPrefs::default()
+        };
+        for dark in [true, false] {
+            let p = cache.palette(&prefs, &data_dir, dark);
+            assert_eq!(p.derived.bg, Rgb::new(0x1e, 0x1e, 0x2e));
+        }
+
+        // A theme switcher rewrites only the included file.
+        std::fs::write(&theme_file, "background #191724\nforeground #e0def4\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&theme_file)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        cache.recheck_on_show(&prefs, &data_dir, false);
+        let p = cache.palette(&prefs, &data_dir, false);
+        assert_eq!(p.derived.bg, Rgb::new(0x19, 0x17, 0x24));
+
+        // Off: the Dark and Light picks are used again.
+        prefs.match_desktop_theme = false;
+        let light = cache.resolved_name(&prefs, &data_dir, false);
+        assert_eq!(light, ThemeRef::LIGHT);
+        let dark = cache.resolved_name(&prefs, &data_dir, true);
+        assert_eq!(dark, ThemeRef::TOKYO_NIGHT);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn panel_opacity_is_the_users_else_the_themes() {
+        let root = temp_dir("panel-opacity");
+        let themes = root.join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(
+            themes.join("Glass.conf"),
+            "background = #101010\nforeground = #f0f0f0\nbackground-opacity = 0.7\n",
+        )
+        .unwrap();
+        let mut cache = ThemeCache::default();
+        let mut prefs = UserPrefs {
+            theme: ThemeRef::new("Glass"),
+            ..UserPrefs::default()
+        };
+        let p = cache.palette(&prefs, &root, true);
+        assert_eq!((p.panel.a, p.panel_bar.a, p.bg.a), (0.7, 0.7, 1.0));
+        prefs.panel_opacity = Some(100);
+        assert_eq!(cache.palette(&prefs, &root, true).panel.a, 1.0);
+        prefs.panel_opacity = None;
+        prefs.theme = ThemeRef::tokyo_night();
+        assert_eq!(cache.palette(&prefs, &root, true).panel.a, 1.0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

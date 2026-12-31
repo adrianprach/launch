@@ -1931,7 +1931,7 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
         .h_full()
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(p.bg)
+        .fill(p.panel)
         .border(1.0, p.border)
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))

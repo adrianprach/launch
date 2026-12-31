@@ -17,8 +17,8 @@
 #   LAUNCH_REF      branch/tag/commit (default: main)
 #   LAUNCH_SRC      existing checkout to build (skips clone)
 #   LAUNCH_SKIP_DEPS=1  skip package installs (pacman / apt)
-#   LAUNCH_NO_UPGRADE=1 Arch: install missing packages without `pacman -Syu` first (only safe
-#                       when the system was upgraded recently; a stale package list gives 404s)
+#   LAUNCH_NO_UPGRADE=1 Arch: never run `pacman -Syu`, even when updates are pending (a partial
+#                       upgrade, which Arch doesn't support)
 #   LAUNCH_NO_PATH=1    don't add the bin dir to PATH in your shell's startup file
 #   LAUNCH_NO_DESKTOP_SETUP=1  GNOME: don't add the autostart entry or keyboard shortcuts
 set -euo pipefail
@@ -79,9 +79,17 @@ open_tty() {
     fi
 }
 
+# rustup.rs installs into ~/.cargo/bin, which only new login shells have on PATH. Without this
+# the script would miss that toolchain and install a second one.
+find_cargo() {
+    local cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+    if ! command -v cargo >/dev/null 2>&1 && [[ -x "$cargo_bin/cargo" ]]; then
+        export PATH="$cargo_bin:$PATH"
+    fi
+}
+
 install_deps() {
     [[ "${LAUNCH_SKIP_DEPS:-0}" == "1" ]] && return 0
-    need_cmd sudo
     case "$DISTRO" in
         pacman) install_deps_pacman ;;
         apt) install_deps_apt ;;
@@ -115,26 +123,42 @@ install_deps_pacman() {
         return 0
     fi
 
+    need_cmd sudo
     open_tty
     local tty_args=(--noconfirm)
     [[ "$HAVE_TTY" == "1" ]] && tty_args=(--confirm)
 
-    # Arch doesn't support partial upgrades: installing from a stale package list asks the
-    # mirror for versions it has already deleted (404). Sync and upgrade first.
-    local sync=(-Syu)
-    local note="syncs and upgrades the system first"
-    if [[ "${LAUNCH_NO_UPGRADE:-0}" == "1" ]]; then
-        sync=(-S)
-        note="no upgrade"
-    fi
-    log "Installing ${missing[*]} (pacman ${sync[*]}: $note)"
-    if ! sudo pacman "${sync[@]}" --needed "${tty_args[@]}" "${missing[@]}" <&3; then
+    # Arch doesn't support partial upgrades. When everything installed matches the package list
+    # (`pacman -Qu` prints nothing), adding packages from that same list isn't one, so the
+    # system is only upgraded when updates are already pending.
+    if [[ "${LAUNCH_NO_UPGRADE:-0}" == "1" || -z "$(pacman -Qu 2>/dev/null)" ]]; then
+        log "Installing ${missing[*]} (pacman -S: no system upgrade)"
+        if sudo pacman -S --needed "${tty_args[@]}" "${missing[@]}" <&3; then
+            exec 3<&-
+            return 0
+        fi
         exec 3<&-
-        die "pacman failed. If packages 404, your mirrors may be out of date: run
+        die "pacman couldn't install: ${missing[*]}
+If it reported 404, your package list is out of date: run
   sudo pacman -Syu
-(or refresh /etc/pacman.d/mirrorlist) and run this installer again."
+and run this installer again."
+    fi
+    log "Installing ${missing[*]} (pacman -Syu: upgrades the system first, updates are pending)"
+    if ! sudo pacman -Syu --needed "${tty_args[@]}" "${missing[@]}" <&3; then
+        exec 3<&-
+        die "pacman couldn't install: ${missing[*]}
+If it reported 404, refresh /etc/pacman.d/mirrorlist and run this installer again."
     fi
     exec 3<&-
+}
+
+# Launch draws with Vulkan; `mesa` and the loader don't include a driver on Arch, and which one
+# is right depends on the GPU, so say so instead of guessing.
+check_vulkan_driver() {
+    [[ "$DISTRO" == "pacman" ]] || return 0
+    pacman -T vulkan-driver >/dev/null 2>&1 && return 0
+    log "Note: no Vulkan driver is installed. Install the one for your GPU:
+    vulkan-radeon (AMD), vulkan-intel (Intel) or nvidia-utils (NVIDIA)"
 }
 
 apt_installed() {
@@ -142,6 +166,7 @@ apt_installed() {
 }
 
 install_deps_apt() {
+    need_cmd sudo
     need_cmd apt-get
     need_cmd dpkg-query
     # build-essential/clang/pkg-config/libssl-dev/wayland-protocols: Rust + native-tls +
@@ -432,6 +457,28 @@ EOF
     fi
 }
 
+# The config to add, in the syntax this Hyprland reads (Lua from 0.57 on).
+hypr_config_hint() {
+    local hypr="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+    if [[ ! -f "$hypr/hyprland.lua" && -f "$hypr/hyprland.conf" ]]; then
+        cat <<EOF
+Add the key binds, autostart and window rules to $hypr/hyprland.conf:
+
+$(sed 's/^/  /' "$SHARE_LAUNCH/hyprland-binds.example.conf")
+EOF
+        return 0
+    fi
+    cat <<EOF
+Add this line to $hypr/hyprland.lua for the key binds, autostart and window rule:
+
+  dofile("$SHARE_LAUNCH/hyprland.example.lua")
+
+Or copy what you want from that file:
+
+$(sed 's/^/  /' "$SHARE_LAUNCH/hyprland.example.lua")
+EOF
+}
+
 print_hypr_hint() {
     cat <<EOF
 
@@ -442,19 +489,7 @@ Installed:
            $SHARE_LAUNCH/hyprland-binds.example.conf (older)
   data:    \${XDG_DATA_HOME:-\$HOME/.local/share}/launch
 
-Add the key binds, autostart and window rule to your Hyprland config.
-
-Hyprland 0.57+ (Lua, ~/.config/hypr/hyprland.lua):
-
-$(sed 's/^/  /' "$SHARE_LAUNCH/hyprland.example.lua")
-
-Older Hyprland (hyprland.conf; window rules in the example file above):
-
-  bind = ALT, SPACE, exec, $LAUNCH_CMD --toggle
-  bind = ALT SHIFT, V, exec, $LAUNCH_CMD --clipboard
-  bind = ALT SHIFT, S, exec, $LAUNCH_CMD --snippets
-  bind = ALT SHIFT, P, exec, $LAUNCH_CMD --panel
-  exec-once = $LAUNCH_CMD
+$(hypr_config_hint)
 
 Optional companions (install if you want the matching Launch features):
   hyprpolkitagent   password prompt for Shut Down / Restart while another session is open
@@ -474,7 +509,9 @@ EOF
 main() {
     detect_distro || die "this installer supports Arch and Debian/Ubuntu (and their derivatives)"
     detect_prebuilt
+    find_cargo
     install_deps
+    check_vulkan_driver
     if [[ -n "$PREBUILT_DIR" ]]; then
         log "Using the prebuilt binary in $PREBUILT_DIR"
         SRC="$PREBUILT_DIR"

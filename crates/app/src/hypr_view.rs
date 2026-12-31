@@ -1390,7 +1390,8 @@ fn render_wallpaper_tile(
         .grow(1.0)
         .min_w(0.0)
         .h(tile_h)
-        .p(4.0)
+        .px(4.0)
+        .py(4.0)
         .gap(3.0)
         .radius(10.0)
         .fill(if selected {
@@ -1591,7 +1592,7 @@ pub(crate) fn render_hypr_view(s: &Launcher, p: &Palette) -> El {
         .h_full()
         .radius(panel_radius)
         .clip_rounded(panel_radius)
-        .fill(p.bg)
+        .fill(p.panel)
         .border(1.0, p.border)
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))
