@@ -16,6 +16,7 @@ use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNumber, NSObject,
     NSObjectProtocol, NSOperationQueue, NSRect, NSString,
 };
+use objc2_quartz_core::CATransaction;
 
 use crate::geometry::{ScreenInfo, notch_from_areas};
 
@@ -300,6 +301,25 @@ pub(crate) fn is_on_active_space(window_number: u32) -> Option<bool> {
     let mtm = MainThreadMarker::new()?;
     let window = window_for(mtm, window_number)?;
     Some(window.isOnActiveSpace())
+}
+
+pub(crate) fn rejoin_all_spaces(window_number: u32) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = window_for(mtm, window_number) else {
+        return false;
+    };
+    let behaviour = window.collectionBehavior();
+    if !behaviour.contains(NSWindowCollectionBehavior::CanJoinAllSpaces) || window.isOnActiveSpace()
+    {
+        return false;
+    }
+    window.setCollectionBehavior(NSWindowCollectionBehavior::Default);
+    // Without this, AppKit merges the two changes into none and the window stays stuck.
+    CATransaction::flush();
+    window.setCollectionBehavior(behaviour);
+    true
 }
 
 // ---------------------------------------------------------------------------------------------

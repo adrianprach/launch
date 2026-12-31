@@ -101,7 +101,7 @@ use rune::{
     Cx, DisplayTarget, Drag, DragItem, DragOutcome, El, GpuMemoryPolicy, GrowthSpec, Image,
     ImageCache, Key, KeyEvent, Latest, OverlayPlacement, Phase, RunOptions, ScreenEdge, ScrollSpec,
     Shortcut, SurfaceFit, TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
-    Waker, WindowOptions, WindowSpec, col, el, row, spacer, text, text_input,
+    Waker, WindowHandle, WindowOptions, WindowSpec, col, el, row, spacer, text, text_input,
 };
 
 use ai_view::{AI_TILE, AiSubview, AiUi};
@@ -693,6 +693,8 @@ pub struct Launcher {
     /// An activation token forwarded by `launch --toggle` (Linux), used by the next show so
     /// compositors with focus-stealing prevention (GNOME) let the launcher take focus.
     pending_activation: Option<String>,
+    /// The native launcher window, once Rune has created it (never in headless runs).
+    window: Option<WindowHandle>,
     /// Linux without data-control (GNOME): a hash of the clipboard as it was when the launcher
     /// last opened, so an unchanged clipboard isn't saved again on every open.
     #[cfg(target_os = "linux")]
@@ -1787,6 +1789,7 @@ impl Launcher {
             hypr_show_cache: RefCell::new(None),
             pending_system_confirm: None,
             pending_activation: None,
+            window: None,
             #[cfg(target_os = "linux")]
             seen_clipboard_on_open: None,
             root_flash: None,
@@ -2118,6 +2121,11 @@ impl Launcher {
     /// Shows the launcher window, with the activation token from `launch --toggle` or from the
     /// global shortcut that fired, when there is one (Wayland focus-stealing prevention).
     pub(crate) fn open_me(&mut self, tx: &Tx) {
+        // macOS can tie the panel to one desktop (Space); Rune's own reset on show doesn't free
+        // it, so it would open there instead of on the desktop the user is on.
+        if let Some(number) = self.window.as_ref().and_then(WindowHandle::window_number) {
+            launch_macos_ffi::rejoin_all_spaces(number);
+        }
         let token = self
             .pending_activation
             .take()
@@ -9199,9 +9207,11 @@ fn main() {
             launcher_handle.update(move |s, _| s.install_bedtime_timer(bedtime_handle));
         }
 
+        let window_slot = launcher_handle.clone();
         let windows: Vec<AnyWindowSpec> = vec![
             WindowSpec::from_app("launcher", launcher_app)
                 .configured_options(launcher_opts)
+                .on_created(move |window| window_slot.update(|s, _| s.window = Some(window)))
                 .into(),
             WindowSpec::from_app("settings", settings_app).into(),
             notes_view::notes_window_spec(

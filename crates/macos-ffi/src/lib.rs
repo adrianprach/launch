@@ -273,6 +273,21 @@ pub fn is_on_active_space(window_number: u32) -> Option<bool> {
     }
 }
 
+/// Puts a window meant for every Space (`CanJoinAllSpaces`) back on all of them when macOS has
+/// tied it to a single one, where it would keep opening whatever desktop the user is on. Does
+/// nothing when the window is already on the current Space. Returns whether it was reset.
+#[allow(unused_variables)]
+pub fn rejoin_all_spaces(window_number: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::rejoin_all_spaces(window_number)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// The default output device's volume (0..=1) and mute state. `None` without an output device
 /// or on other platforms. Safe from any thread (CoreAudio is thread-safe).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1009,6 +1024,7 @@ mod tests {
             // Windows reads the primary display from any thread.
             assert!(cfg!(target_os = "windows") || screens().is_empty());
             assert!(!set_shows_in_fullscreen(1, false));
+            assert!(!rejoin_all_spaces(1));
             assert!(on_distributed_notification("launch.test", |_| {}).is_none());
         });
         handle.join().expect("no panic off the main thread");
