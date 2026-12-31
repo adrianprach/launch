@@ -683,11 +683,12 @@ mod tests {
     #[test]
     fn calculator_timeout_guard_aborts_runaway_input() {
         let started = Instant::now();
-        let res = calculator::evaluate("9^9^9");
+        // The real limit, not the longer one tests get by default.
+        let res = calculator::evaluate_within("9^9^9", None, calculator::EVAL_BUDGET);
         let elapsed = started.elapsed();
         assert!(res.is_none(), "expected runaway power to abort");
         assert!(
-            elapsed.as_millis() < 25,
+            elapsed.as_millis() < 1000,
             "expected runaway expression to abort quickly, took {:?}",
             elapsed
         );

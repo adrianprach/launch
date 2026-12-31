@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Longer calculator time limit for other crates' tests; never in the app itself.
+test-support = []
+
 [dependencies]
 launch-core = { workspace = true }
 emojis = { workspace = true }

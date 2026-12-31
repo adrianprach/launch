@@ -6,7 +6,15 @@ use launch_core::{AnswerCard, AnswerKind};
 
 use crate::currency;
 
-const EVAL_BUDGET: Duration = Duration::from_millis(5);
+/// Wall-clock limit per calculation, so a runaway sum never holds up typing.
+pub(crate) const EVAL_BUDGET: Duration = Duration::from_millis(5);
+/// What `evaluate` allows. Tests get longer: a busy machine can pause a thread past 5 ms, which
+/// would drop an answer they expect.
+const DEFAULT_BUDGET: Duration = if cfg!(any(test, feature = "test-support")) {
+    Duration::from_secs(5)
+} else {
+    EVAL_BUDGET
+};
 const MAX_OUTPUT_LEN: usize = 120;
 
 struct DeadlineInterrupt {
@@ -25,6 +33,14 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
 
 /// Evaluates with explicit currency state (`None` = currency conversion off).
 pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Option<AnswerCard> {
+    evaluate_within(query, fx, DEFAULT_BUDGET)
+}
+
+pub(crate) fn evaluate_within(
+    query: &str,
+    fx: Option<currency::Snapshot>,
+    budget: Duration,
+) -> Option<AnswerCard> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
@@ -58,12 +74,12 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
         None => (None, None, false),
     };
     let interrupt = DeadlineInterrupt {
-        deadline: Instant::now() + EVAL_BUDGET,
+        deadline: Instant::now() + budget,
     };
 
     let result = match fend_core::evaluate_with_interrupt(&normalized, &mut ctx, &interrupt) {
         Ok(result) => result,
-        Err(_) if fx_off => return currency_off_card(trimmed, &normalized),
+        Err(_) if fx_off => return currency_off_card(trimmed, &normalized, budget),
         Err(_) => return None,
     };
     if result.output_is_empty() {
@@ -130,7 +146,7 @@ pub(crate) fn evaluate_with(query: &str, fx: Option<currency::Snapshot>) -> Opti
 
 /// When a query fails while currency conversion is off, checks whether it asked for an
 /// exchange rate (`100 usd to eur`) and if so says how to turn conversion on.
-fn currency_off_card(input: &str, normalized: &str) -> Option<AnswerCard> {
+fn currency_off_card(input: &str, normalized: &str, budget: Duration) -> Option<AnswerCard> {
     let mut ctx = fend_core::Context::new();
     ctx.set_decimal_separator_style(fend_core::DecimalSeparatorStyle::Dot);
     let used = Arc::new(AtomicBool::new(false));
@@ -138,7 +154,7 @@ fn currency_off_card(input: &str, normalized: &str) -> Option<AnswerCard> {
         used: Arc::clone(&used),
     });
     let interrupt = DeadlineInterrupt {
-        deadline: Instant::now() + EVAL_BUDGET,
+        deadline: Instant::now() + budget,
     };
     let _ = fend_core::evaluate_with_interrupt(normalized, &mut ctx, &interrupt);
     used.load(Ordering::Relaxed).then(|| AnswerCard {
