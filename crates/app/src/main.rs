@@ -40,6 +40,8 @@ mod quit_guard;
 mod raycast_import;
 mod routine_script;
 mod schedule_view;
+#[cfg(target_os = "linux")]
+mod self_update;
 mod settings;
 mod shortcut_ui;
 #[cfg(target_os = "linux")]
@@ -668,6 +670,7 @@ pub struct Launcher {
     clip_image_lru: RefCell<ImageLru<PathBuf>>,
     search: Latest<SearchOutput>,
     fx: currency_rates::FxRates,
+    updates: updates::Updates,
     use_latest: bool,
     fixed_now: Option<ZonedDateTime>,
     prefs: UserPrefs,
@@ -1523,6 +1526,7 @@ fn merge_items(
     data_dir: &Path,
     prefs: &UserPrefs,
     hypr_config_errors: usize,
+    update_items: Vec<SearchItem>,
 ) -> (usize, Arc<Vec<SearchItem>>) {
     let app_count = apps.len();
     let mut combined = apps.to_vec();
@@ -1538,7 +1542,7 @@ fn merge_items(
     );
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
-    combined.extend(updates::update_command_items(prefs));
+    combined.extend(update_items);
     if cfg!(any(target_os = "macos", test)) {
         combined.extend(launch_search::system_settings::items());
     }
@@ -1734,6 +1738,7 @@ impl Launcher {
         } else {
             RecentsStore::default()
         };
+        let updates = updates::Updates::default();
         let (app_count, items) = merge_items(
             &apps_items,
             &snippet_store,
@@ -1743,6 +1748,7 @@ impl Launcher {
             &data_dir,
             &prefs,
             0,
+            updates.command_items(&prefs),
         );
         let (initial_filtered, pinned_count) =
             recents.home_indices(&items, app_count, prefs.show_suggestions);
@@ -1778,6 +1784,7 @@ impl Launcher {
             clip_image_lru: RefCell::new(ImageLru::new(CLIP_IMAGE_LRU_CAP)),
             search: Latest::default(),
             fx: currency_rates::FxRates::default(),
+            updates,
             use_latest: false,
             fixed_now: None,
             prefs,
@@ -2138,7 +2145,59 @@ impl Launcher {
 
     /// Shows the launcher window, with the activation token from `launch --toggle` or from the
     /// global shortcut that fired, when there is one (Wayland focus-stealing prevention).
+    /// Applies the "Check for updates" setting, checks if that is due, and lists the update when
+    /// one is already known.
+    fn sync_updates(&mut self) {
+        let changed = self
+            .updates
+            .sync_enabled(self.prefs.update_checks, &self.data_dir);
+        self.check_for_updates_if_due();
+        if changed {
+            self.refresh_items_from_prefs();
+        }
+    }
+
+    fn check_for_updates_if_due(&mut self) {
+        let now = self.current_now_secs();
+        self.updates.check_if_due(now, self.use_latest);
+    }
+
+    /// The user picked the update, from the banner or the command.
+    fn pick_update(&mut self, tx: &mut Tx) {
+        match self.updates.pick(&self.data_dir) {
+            Some(updates::Picked::Installing) => {
+                // Back to the home screen, where the banner shows how it goes.
+                self.query.clear();
+                self.recompute_filter_sync();
+                self.sync_window_size(tx);
+            }
+            Some(updates::Picked::Restart) => self.restart_updated(tx),
+            Some(updates::Picked::OpenPage(url)) => self.open_web_url(&url, tx),
+            None => {}
+        }
+    }
+
+    /// Quits as usual, so everything is saved, then comes back as the installed version.
+    fn restart_updated(&self, tx: &mut Tx) {
+        self.updates.restart_after_quit();
+        tx.quit();
+    }
+
+    /// A finished check or install. Restarts into an installed update by itself unless the user
+    /// is in the middle of something; then the banner offers it.
+    fn on_updates_changed(&mut self, tx: &mut Tx) {
+        if self.updates.ready_to_restart()
+            && self.mode == LauncherMode::Root
+            && self.query.text.is_empty()
+            && self.ql.prompt.is_none()
+        {
+            self.restart_updated(tx);
+        }
+        self.refresh_items_from_prefs();
+    }
+
     pub(crate) fn open_me(&mut self, tx: &Tx) {
+        self.check_for_updates_if_due();
         // macOS can tie the panel to one desktop (Space); Rune's own reset on show doesn't free
         // it, so it would open there instead of on the desktop the user is on.
         if let Some(number) = self.window.as_ref().and_then(WindowHandle::window_number) {
@@ -2762,6 +2821,7 @@ impl Launcher {
             || self.prefs.show_suggestions != prefs.show_suggestions
             || self.prefs.answer_cards != prefs.answer_cards
             || self.prefs.currency_conversion != prefs.currency_conversion
+            || self.prefs.update_checks != prefs.update_checks
             || self.prefs.place_nicknames != prefs.place_nicknames
             || self.prefs.week_start != prefs.week_start
             || self.prefs.time_format != prefs.time_format;
@@ -2787,6 +2847,7 @@ impl Launcher {
         }
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
+        self.sync_updates();
         sync_place_nicknames(&self.prefs);
         tx.color_motion(tok::motion::CALM);
         self.caffeine.set_keep_display(
@@ -2862,6 +2923,7 @@ impl Launcher {
             &self.data_dir,
             &self.prefs,
             self.config_errors_count(),
+            self.updates.command_items(&self.prefs),
         );
         self.app_count = app_count;
         self.items = combined;
@@ -3565,6 +3627,7 @@ impl Launcher {
             &self.data_dir,
             &self.prefs,
             self.config_errors_count(),
+            self.updates.command_items(&self.prefs),
         );
         self.app_count = app_count;
         self.items = combined;
@@ -4137,6 +4200,7 @@ impl Launcher {
         windows_icons::set_waker(waker.clone());
         self.search.set_waker(waker.clone());
         self.fx.set_waker(waker.clone());
+        self.updates.set_waker(waker.clone());
         self.dict.set_waker(waker.clone());
         self.schedule.set_waker(waker.clone());
         self.ports.set_waker(waker.clone());
@@ -4147,6 +4211,7 @@ impl Launcher {
         self.use_latest = !rune::is_headless();
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
+        self.sync_updates();
         sync_place_nicknames(&self.prefs);
         // Real dictionary offline; headless scenes install a sample lookup themselves.
         if self.use_latest {
@@ -4382,6 +4447,7 @@ impl Launcher {
             &self.data_dir,
             &self.prefs,
             self.config_errors_count(),
+            self.updates.command_items(&self.prefs),
         );
         self.app_count = app_count;
         self.items = combined;
@@ -5057,6 +5123,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             s.execute_snippet_by_id(&id, tx, paste);
         }
         Some(Action::QuitLaunch) => tx.quit(),
+        Some(Action::UpdateLaunch) => s.pick_update(tx),
         Some(Action::OpenSettings) => {
             s.record_recent(&item.id.0);
             s.settings.open();
@@ -5959,6 +6026,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::RunSnippet(_)) => "Copy Snippet",
         Some(Action::OpenSettings) => "Open Settings",
         Some(Action::QuitLaunch) => "Quit Launch",
+        Some(Action::UpdateLaunch) => "Update Launch",
         Some(Action::ImportFromRaycast) => "Import",
         Some(Action::OpenNotes) => "Open Notes",
         Some(Action::CreateNote) => "New Note",
@@ -7938,6 +8006,13 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
                 ),
         );
     }
+    if let Some(banner) = s.updates.banner()
+        && s.query.text.trim().is_empty()
+        && !minimal
+        && prompt.is_none()
+    {
+        body = body.child(render_update_banner(banner, scale, &p));
+    }
     if s.list_len() > 0 && !minimal && pins == 0 {
         let section_title = if s.query.text.trim().is_empty() {
             "Suggestions"
@@ -8278,6 +8353,63 @@ fn maybe_run_cli_import() -> Option<i32> {
 /// Matches the macOS bundle identifier (`packaging/Info.plist.template`).
 pub(crate) const LINUX_APP_ID: &str = "dev.launch.app";
 
+/// "Launch 1.2.3 is available", above the suggestions on the home screen.
+fn render_update_banner(banner: updates::Banner, scale: f32, p: &Palette) -> El {
+    let button = |key: &'static str, label: &'static str, color: Color| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .h((22.0 * scale).round())
+            .px(8.0)
+            .radius(5.0)
+            .hover(p.hover)
+            .center()
+            .child(
+                text(label)
+                    .font(TextStyle::new(12.0 * scale, 500.0))
+                    .color(color),
+            )
+    };
+    let mut bar = row()
+        .key("update-banner")
+        .w_full()
+        .h((30.0 * scale).round())
+        .px(10.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(p.surface)
+        .border(1.0, p.accent.alpha(0.45))
+        .center_y()
+        .child(icons::render_glyph(
+            icons::Glyph::Download,
+            (14.0 * scale).round(),
+            p.accent,
+        ))
+        .child(
+            text(banner.text)
+                .font(TextStyle::new(12.5 * scale, 500.0))
+                .color(p.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if banner.can_dismiss {
+        bar = bar.child(button("update-later", "Later", p.text_muted).on_press_tx(
+            |s: &mut Launcher, _| {
+                s.updates.dismiss(&s.data_dir);
+            },
+        ));
+    }
+    if let Some(label) = banner.button {
+        bar = bar.child(
+            button("update-now", label, p.accent)
+                .on_press_tx(|s: &mut Launcher, tx| s.pick_update(tx)),
+        );
+    }
+    bar
+}
+
 fn main() {
     if let Some(code) = maybe_run_cli_import() {
         std::process::exit(code);
@@ -8419,6 +8551,8 @@ fn main() {
     #[cfg(target_os = "windows")]
     let win_instance_holder = Arc::clone(&win_instance_slot);
 
+    #[cfg(target_os = "linux")]
+    rune::fast_exit(self_update::restart_if_asked);
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         let root_items = catalog.items;
 
@@ -8579,6 +8713,11 @@ fn main() {
                 if s.fx.take_landed(&s.data_dir, &now) && !s.query.text.trim().is_empty() {
                     s.request_filter();
                 }
+                let now_secs = s.current_now_secs();
+                if s.updates.take_landed(&s.data_dir, now_secs) {
+                    s.on_updates_changed(tx);
+                    changed = true;
+                }
                 let clip_rev = s.clipboard_revision.load(Ordering::Acquire);
                 if clip_rev != s.seen_clipboard_revision {
                     s.seen_clipboard_revision = clip_rev;
@@ -8615,6 +8754,7 @@ fn main() {
                         &s.data_dir,
                         &s.prefs,
                         s.config_errors_count(),
+                        s.updates.command_items(&s.prefs),
                     );
                     s.app_count = app_count;
                     s.items = combined;
@@ -13974,6 +14114,69 @@ mod tests {
         rt.frame(0.032);
         assert_eq!(rt.shell_request, None, "stays open");
         assert!(rt.find("space-card-1").is_some(), "tried again");
+    }
+
+    #[test]
+    fn update_banner_suggests_waits_and_opens_the_release_page() {
+        let _ = crate::url_open::take_requests();
+        let mut state = test_launcher(apps::sample_apps(), "");
+        let dir =
+            std::env::temp_dir().join(format!("launch-app-update-banner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        state.data_dir = dir.clone();
+        state.updates.pretend_available("99.0.0", None);
+        state.refresh_items_from_prefs();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        let mut t = 0.0;
+        rt.frame(t);
+        assert!(rt.find("update-banner").is_some());
+
+        // Enter on the home screen still runs the first suggestion, never the update.
+        assert_ne!(
+            rt.state
+                .picked_app_item()
+                .and_then(|i| i.actions.first().cloned()),
+            Some(Action::UpdateLaunch)
+        );
+
+        // "Later" hides the banner; typing "update" still offers it.
+        let (x, y) = rt.find("update-later").expect("update-later");
+        pointer_click(&mut rt, x, y);
+        t += 0.016;
+        rt.frame(t);
+        assert!(rt.find("update-banner").is_none());
+        rt.update(|s, _| {
+            s.query = TextEdit::new("update launch");
+            s.recompute_filter_sync();
+        });
+        t += 0.016;
+        rt.frame(t);
+        let picked = rt.state.picked_app_item().expect("picked").clone();
+        assert_eq!(picked.title, "Update Launch to 99.0.0");
+
+        // This copy can't replace itself (a cargo build), so it opens the release page.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        t += 0.016;
+        rt.frame(t);
+        let opened = crate::url_open::take_requests();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            opened[0].target,
+            launch_quicklinks::OpenTarget::Url(format!(
+                "{}/tag/v99.0.0",
+                launch_core::LAUNCH_RELEASES_URL
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

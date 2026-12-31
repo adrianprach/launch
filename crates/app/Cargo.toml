@@ -27,6 +27,7 @@ jiff = { workspace = true }
 nucleo-matcher = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
+ureq = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
@@ -39,6 +40,9 @@ objc2-core-graphics = { workspace = true }
 # portal; local session-bus IPC only, no network), SVG, for the scalable app icons most
 # icon themes ship, and the FileChooser portal (Settings → Advanced → Data folder).
 [target.'cfg(target_os = "linux")'.dependencies]
+flate2 = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 rune = { workspace = true, features = ["dbus", "svg", "native-file-dialog"] }
 
 # Windows: Rune's native Win32 file/folder dialogs (`rfd`).
