@@ -40,6 +40,8 @@ objc2-core-graphics = { workspace = true }
 # icon themes ship, and the FileChooser portal (Settings → Advanced → Data folder).
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, features = ["dbus", "svg", "native-file-dialog"] }
+# Which key types which character, to match snippet keywords in Hyprland.
+xkbcommon = "0.9"
 
 # Windows: Rune's native Win32 file/folder dialogs (`rfd`).
 [target.'cfg(target_os = "windows")'.dependencies]

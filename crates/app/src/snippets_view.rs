@@ -384,6 +384,7 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
         } else {
             "No matching snippets"
         };
+        let msg = crate::shortcut_ui::key_text(msg);
         el().key("snip-empty")
             .w_full()
             .grow(1.0)
@@ -502,7 +503,8 @@ fn render_snippet_row(item: Snippet, row_index: usize, on: bool, scale: f32, p: 
         .filter(|sc| !sc.is_empty())
         .map(format_shortcut_hint)
         .or_else(|| {
-            (item.keyword.is_empty() && row_index < 9).then(|| format!("⌘{}", row_index + 1))
+            (item.keyword.is_empty() && row_index < 9)
+                .then(|| crate::shortcut_ui::key_text(&format!("⌘{}", row_index + 1)).into_owned())
         });
 
     let mut row_el = row()
@@ -581,9 +583,11 @@ fn render_preview_pane(s: &Launcher, item: Option<&Snippet>, scale: f32, p: &Pal
 
     let Some(item) = item else {
         return container.center().px(18.0).child(
-            text("Select a snippet or press ⌘N to create one")
-                .font(TextStyle::new(13.0 * scale, 400.0))
-                .color(p.text_muted),
+            text(crate::shortcut_ui::key_text(
+                "Select a snippet or press ⌘N to create one",
+            ))
+            .font(TextStyle::new(13.0 * scale, 400.0))
+            .color(p.text_muted),
         );
     };
 

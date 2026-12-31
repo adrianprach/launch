@@ -1772,6 +1772,7 @@ fn render_ai_history_view(s: &Launcher, p: &Palette) -> El {
         } else {
             "No matching conversations"
         };
+        let msg = crate::shortcut_ui::key_text(msg);
         el().key("ai-history-empty")
             .w_full()
             .grow(1.0)

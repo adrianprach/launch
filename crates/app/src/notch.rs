@@ -2245,7 +2245,7 @@ fn panel_toggle(on: bool, nc: &NotchColors) -> El {
 
 fn keycaps(hint: &str, nc: &NotchColors) -> El {
     let mut r = row().gap(3.0);
-    for cap in hint.chars().filter(|c| !c.is_whitespace()) {
+    for cap in crate::shortcut_ui::split_hint(hint) {
         r = r.child(
             el().min_w(16.0)
                 .h(16.0)
@@ -2253,7 +2253,7 @@ fn keycaps(hint: &str, nc: &NotchColors) -> El {
                 .radius(4.0)
                 .fill(nc.keycap_bg)
                 .center()
-                .child(label(cap.to_string(), 10.0, 500.0, nc.text_secondary)),
+                .child(label(cap, 10.0, 500.0, nc.text_secondary)),
         );
     }
     r

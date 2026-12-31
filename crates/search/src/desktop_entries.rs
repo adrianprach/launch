@@ -111,9 +111,23 @@ impl DesktopEntry {
     /// with field codes removed (no files or URLs are passed), `%c` as the name, `%i` as
     /// `--icon <icon>` and `%%` as `%`.
     pub fn argv(&self) -> Option<Vec<String>> {
+        self.argv_with(None)
+    }
+
+    /// [`Self::argv`] opening `target` (a link or a file path): it replaces the entry's
+    /// `%u` / `%U` / `%f` / `%F`, or goes last when the entry has none.
+    pub fn argv_opening(&self, target: &str) -> Option<Vec<String>> {
+        self.argv_with(Some(target))
+    }
+
+    fn argv_with(&self, target: Option<&str>) -> Option<Vec<String>> {
         let mut argv = Vec::new();
+        let mut waiting = target;
         for word in exec_words(self.exec.as_deref()?)? {
             match word.as_str() {
+                "%f" | "%F" | "%u" | "%U" if waiting.is_some() => {
+                    argv.extend(waiting.take().map(str::to_owned));
+                }
                 "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" | "%k" => {}
                 "%i" => {
                     if let Some(icon) = &self.icon {
@@ -124,7 +138,8 @@ impl DesktopEntry {
                 _ => argv.push(expand_field_codes(&word, &self.name)),
             }
         }
-        (!argv.is_empty() && !argv[0].is_empty()).then_some(argv)
+        argv.extend(waiting.map(str::to_owned));
+        (argv.len() > usize::from(waiting.is_some()) && !argv[0].is_empty()).then_some(argv)
     }
 
     /// The command line to run: [`Self::argv`] with every word shell-quoted, so nothing in the
@@ -316,7 +331,7 @@ pub struct InstalledApp {
     pub path: PathBuf,
     pub name: String,
     /// Desktop-file ID without `.desktop`, lowercased (`org.xfce.mousepad`).
-    id: String,
+    pub id: String,
     wm_class: Option<String>,
     /// The `Exec` program's file name, lowercased (`mousepad`).
     exec_bin: Option<String>,
@@ -604,6 +619,22 @@ Exec=/usr/lib/firefox/firefox --new-window %u
             e.command_line().as_deref(),
             Some("app --name 'My App' --icon my-app --files '100%'")
         );
+    }
+
+    #[test]
+    fn a_target_takes_the_field_code_or_goes_last() {
+        let entry = |exec: &str| DesktopEntry {
+            exec: Some(exec.into()),
+            ..Default::default()
+        };
+        let open = |exec: &str| entry(exec).argv_opening("https://a.b/?q=1 2").unwrap();
+        assert_eq!(
+            open("chromium --new-window %U --flag"),
+            ["chromium", "--new-window", "https://a.b/?q=1 2", "--flag"]
+        );
+        assert_eq!(open("mpv"), ["mpv", "https://a.b/?q=1 2"]);
+        assert_eq!(entry("").argv_opening("x"), None);
+        assert_eq!(entry("firefox %u").argv().unwrap(), ["firefox"]);
     }
 
     #[test]

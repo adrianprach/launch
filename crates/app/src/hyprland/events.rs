@@ -79,7 +79,12 @@ impl Revisions {
 
 /// Starts the listener; `on_change` runs (on the listener thread) after each counted event.
 /// `None` off Hyprland.
-pub fn listen(on_change: impl Fn(Topic) + Send + 'static) -> Option<Arc<Revisions>> {
+/// `on_custom` gets the name and data of events sent with `hl.dsp.event("name,data")`, which is
+/// how Launch's own hotkeys and snippet keywords report back.
+pub fn listen(
+    on_change: impl Fn(Topic) + Send + 'static,
+    on_custom: impl Fn(&str, &str) + Send + 'static,
+) -> Option<Arc<Revisions>> {
     let path = companion_socket(".socket2.sock")?;
     let stream = UnixStream::connect(path).ok()?;
     let revisions = Arc::new(Revisions::default());
@@ -90,7 +95,11 @@ pub fn listen(on_change: impl Fn(Topic) + Send + 'static) -> Option<Arc<Revision
         .spawn(move || {
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
-                let event = line.split_once(">>").map_or(line.as_str(), |(e, _)| e);
+                let (event, data) = line.split_once(">>").unwrap_or((line.as_str(), ""));
+                if event == "custom" {
+                    let (name, data) = data.split_once(',').unwrap_or((data, ""));
+                    on_custom(name, data);
+                }
                 for &topic in topics(event) {
                     shared.bump(topic);
                     on_change(topic);

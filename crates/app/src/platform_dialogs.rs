@@ -30,8 +30,8 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
 /// Opens a native application picker starting in `/Applications`.
 ///
 /// Returns `(bundle_id, display_name)` for the selected `.app` bundle, or `None` if cancelled or
-/// if the chosen item does not have a bundle identifier.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+/// if the chosen item does not have a bundle identifier. macOS only: see [`app_dialog`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn pick_application(title: &str) -> Option<(String, String)> {
     if cfg!(test) || rune::is_headless() {
         return None;
@@ -46,6 +46,46 @@ pub fn locate_application(bundle_id: &str) -> Option<PathBuf> {
         return None;
     }
     platform::locate_application(bundle_id)
+}
+
+/// The file dialog for choosing an application where there is no native picker: an `.exe` on
+/// Windows, a `.desktop` file on Linux.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn app_dialog(title: &str) -> rune::FileDialogOptions {
+    let extension = if cfg!(target_os = "linux") {
+        "desktop"
+    } else {
+        "exe"
+    };
+    let directory = cfg!(target_os = "linux").then(|| PathBuf::from("/usr/share/applications"));
+    rune::FileDialogOptions {
+        title: title.to_owned(),
+        directory: directory.filter(|d| d.is_dir()),
+        ..rune::FileDialogOptions::default()
+    }
+    .filter("Applications", &[extension])
+}
+
+/// What a quicklink keeps for the app at `path`: how to open it, and its name.
+pub fn picked_app(path: &std::path::Path) -> (String, String) {
+    let shown = path.display().to_string();
+    let entry_name = path
+        .extension()
+        .is_some_and(|e| e == "desktop")
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
+        .and_then(|text| {
+            launch_search::desktop_entries::DesktopEntry::parse(
+                &text,
+                &launch_search::desktop_entries::locale_fallbacks(),
+            )
+        })
+        .map(|entry| entry.name);
+    let name = entry_name
+        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| shown.clone());
+    (shown, name)
 }
 
 #[cfg(target_os = "macos")]
@@ -163,7 +203,14 @@ mod platform {
     use std::path::PathBuf;
 
     pub(super) fn locate_application(_bundle_id: &str) -> Option<PathBuf> {
-        None
+        #[cfg(target_os = "linux")]
+        {
+            crate::processes::desktop_app_for_class(_bundle_id).map(|(_, path)| path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -181,7 +228,7 @@ mod platform {
         None
     }
 
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) fn pick_application(_title: &str) -> Option<(String, String)> {
         None
     }

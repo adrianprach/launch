@@ -689,10 +689,11 @@ pub(crate) fn render_process_view(s: &Launcher, p: &Palette) -> El {
 
     let context = s.procs.flash.clone().unwrap_or_else(|| {
         let n = s.procs.entries.len();
-        format!(
+        crate::shortcut_ui::key_text(&format!(
             "{n} running app{} · ⌘↵ Force Quit · ⌘S Sort",
             if n == 1 { "" } else { "s" }
-        )
+        ))
+        .into_owned()
     });
     let footer = crate::render_action_bar(
         context,

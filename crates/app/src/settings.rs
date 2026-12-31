@@ -603,8 +603,7 @@ fn resolve_app_info(bundle_id: &str) -> AppInfo {
     let path = crate::platform_dialogs::locate_application(bundle_id);
     let from_path = path
         .as_ref()
-        .and_then(|p| p.file_stem())
-        .map(|stem| stem.to_string_lossy().into_owned())
+        .map(|p| crate::platform_dialogs::picked_app(p).1)
         .filter(|name| !name.is_empty());
     let is_windows_app = bundle_id.contains('\\')
         || bundle_id.contains('/')
@@ -2097,85 +2096,95 @@ fn format_pop_to_root_label(secs: u32) -> String {
 }
 
 fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
-    let startup_card = settings_card(
-        "general-startup-card",
-        vec![
-            setting_row(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut startup_rows = vec![
+        setting_row(
+            "Launch hotkey",
+            Some("Global shortcut to toggle Launch anywhere".to_owned()),
+            render_shortcut_recorder_hug(
+                "shortcut-launcher",
                 "Launch hotkey",
-                Some("Global shortcut to toggle Launch anywhere".to_owned()),
-                render_shortcut_recorder_hug(
-                    "shortcut-launcher",
-                    "Launch hotkey",
-                    &s.launcher_recorder,
-                    p,
-                    |st: &mut SettingsState| &mut st.launcher_recorder,
-                    |st: &mut SettingsState, next, tx| {
-                        handle_app_shortcut_change(st, AppShortcutSlot::Launcher, next, tx)
-                    },
-                ),
-                true,
+                &s.launcher_recorder,
                 p,
+                |st: &mut SettingsState| &mut st.launcher_recorder,
+                |st: &mut SettingsState, next, tx| {
+                    handle_app_shortcut_change(st, AppShortcutSlot::Launcher, next, tx)
+                },
             ),
-            #[cfg(not(target_os = "windows"))]
-            setting_row(
+            true,
+            p,
+        ),
+        #[cfg(not(target_os = "windows"))]
+        setting_row(
+            "Launch at login",
+            Some(HINT_COMING_SOON.to_owned()),
+            toggle_switch(
+                "toggle-launch-at-login",
                 "Launch at login",
-                Some(HINT_COMING_SOON.to_owned()),
-                toggle_switch(
-                    "toggle-launch-at-login",
-                    "Launch at login",
-                    false,
-                    false,
-                    p,
-                    |_, _| {},
-                ),
+                false,
                 false,
                 p,
+                |_, _| {},
             ),
-            #[cfg(target_os = "windows")]
-            setting_row(
+            false,
+            p,
+        ),
+        #[cfg(target_os = "windows")]
+        setting_row(
+            "Launch at login",
+            Some(
+                s.ui.launch_at_login_error
+                    .clone()
+                    .unwrap_or_else(|| "Start Launch when you sign in to Windows".to_owned()),
+            ),
+            toggle_switch(
+                "toggle-launch-at-login",
                 "Launch at login",
-                Some(
-                    s.ui.launch_at_login_error
-                        .clone()
-                        .unwrap_or_else(|| "Start Launch when you sign in to Windows".to_owned()),
-                ),
-                toggle_switch(
-                    "toggle-launch-at-login",
-                    "Launch at login",
-                    s.ui.launch_at_login,
-                    true,
-                    p,
-                    |st, _| {
-                        let next = !st.ui.launch_at_login;
-                        // Tests and headless runs never touch the real registry.
-                        let result = if cfg!(test) || rune::is_headless() {
-                            Ok(())
-                        } else {
-                            launch_macos_ffi::set_launch_at_login(next)
-                        };
-                        match result {
-                            Ok(()) => {
-                                st.ui.launch_at_login = next;
-                                st.ui.launch_at_login_error = None;
-                            }
-                            Err(err) => st.ui.launch_at_login_error = Some(err),
-                        }
-                    },
-                ),
+                s.ui.launch_at_login,
                 true,
                 p,
+                |st, _| {
+                    let next = !st.ui.launch_at_login;
+                    // Tests and headless runs never touch the real registry.
+                    let result = if cfg!(test) || rune::is_headless() {
+                        Ok(())
+                    } else {
+                        launch_macos_ffi::set_launch_at_login(next)
+                    };
+                    match result {
+                        Ok(()) => {
+                            st.ui.launch_at_login = next;
+                            st.ui.launch_at_login_error = None;
+                        }
+                        Err(err) => st.ui.launch_at_login_error = Some(err),
+                    }
+                },
             ),
-            pref_toggle_row(
-                "toggle-show-menu-bar",
-                "Show in menu bar",
-                "When hidden, open Launch with the hotkey or ⌘,",
-                s.prefs.show_menu_bar,
-                |prefs| &mut prefs.show_menu_bar,
-                p,
-            ),
-        ],
-        p,
-    );
+            true,
+            p,
+        ),
+        pref_toggle_row(
+            "toggle-show-menu-bar",
+            "Show in menu bar",
+            &crate::shortcut_ui::key_text("When hidden, open Launch with the hotkey or ⌘,"),
+            s.prefs.show_menu_bar,
+            |prefs| &mut prefs.show_menu_bar,
+            p,
+        ),
+    ];
+    #[cfg(target_os = "linux")]
+    if crate::hyprland_session() {
+        startup_rows.push(pref_toggle_row(
+            "toggle-hyprland-hotkeys",
+            "Bind hotkeys in Hyprland",
+            "Hyprland listens for the hotkeys you set in Launch. Keys your own config binds are \
+             left alone, and no file is changed",
+            s.prefs.hyprland_hotkeys,
+            |prefs| &mut prefs.hyprland_hotkeys,
+            p,
+        ));
+    }
+    let startup_card = settings_card("general-startup-card", startup_rows, p);
 
     let text_size_idx = usize::from(s.prefs.text_scale == TextScale::Large);
     let window_mode_idx = usize::from(s.prefs.window_mode == WindowMode::Compact);
@@ -2293,7 +2302,10 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Navigation keys",
-                Some("Optionally enable ⌃J / ⌃K / ⌃N / ⌃P navigation".to_owned()),
+                Some(
+                    crate::shortcut_ui::key_text("Optionally enable ⌃J / ⌃K / ⌃N / ⌃P navigation")
+                        .into_owned(),
+                ),
                 segmented_control(
                     "seg-nav-keys",
                     &["Arrows", "+ Vim"],
@@ -2835,7 +2847,10 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     let mut behavior_rows = vec![
         setting_row(
             "Primary action",
-            Some("Swaps ↵ and ⇧↵ when activating a clipboard item".to_owned()),
+            Some(
+                crate::shortcut_ui::key_text("Swaps ↵ and ⇧↵ when activating a clipboard item")
+                    .into_owned(),
+            ),
             segmented_control(
                 "seg-clip-primary",
                 &["Copy", "Paste"],
@@ -3009,7 +3024,33 @@ fn render_clipboard_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                 }
             });
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            let _ = st;
+            if cfg!(test) || rune::is_headless() {
+                return;
+            }
+            let options = crate::platform_dialogs::app_dialog("Choose Disabled Application");
+            tx.open_file(options, |st: &mut SettingsState, result, tx| {
+                let Ok(Some(path)) = result else {
+                    return;
+                };
+                let (_, name) = crate::platform_dialogs::picked_app(&path);
+                // Copies carry the app's desktop-file ID (`hyprland::focused_app`).
+                let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+                    return;
+                };
+                if add_blacklist_entry(&mut st.prefs, &id) {
+                    let info = AppInfo {
+                        name,
+                        path: Some(path),
+                    };
+                    st.ui.app_info.borrow_mut().insert(id, info);
+                    update_clipboard_store_config(st, tx);
+                }
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         if let Some((bundle_id, name)) =
             crate::platform_dialogs::pick_application("Choose Disabled Application")
             && add_blacklist_entry(&mut st.prefs, &bundle_id)
@@ -3199,8 +3240,11 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         )
     };
 
-    let expansion_supported = crate::KEYWORD_EXPANSION_SUPPORTED;
+    let expansion_supported = crate::keyword_expansion_supported();
+    // Linux: one switch below, and pasting needs nothing.
+    let linux = cfg!(target_os = "linux");
     let needs_both = expansion_supported
+        && !linux
         && s.prefs.snippets_expansion_enabled
         && snip_kw > 0
         && !s.input_access_granted
@@ -3214,12 +3258,14 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ExpansionStatus::Active => ("Active", p.success),
             ExpansionStatus::Paused => ("Paused", p.text_muted),
             ExpansionStatus::IdleNoKeywords => ("Idle", p.text_muted),
+            ExpansionStatus::NeedsInputMonitoring if linux => ("Off", p.text_muted),
             ExpansionStatus::NeedsInputMonitoring => ("Needs Input Monitoring", p.warning),
             ExpansionStatus::NeedsAccessibility => ("Needs Accessibility", p.warning),
         }
     };
 
     let access_needed = expansion_supported
+        && !linux
         && (!s.post_access_granted
             || (snip_kw > 0 && !s.input_access_granted)
             || matches!(
@@ -3318,66 +3364,79 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         ));
     }
 
-    let main_card = settings_card(
-        "snippets-main-card",
-        vec![
-            setting_row(
-                "Hotkey",
-                Some("Global shortcut to open Snippets".to_owned()),
-                render_shortcut_recorder_hug(
-                    "shortcut-snippets",
-                    "Snippets hotkey",
-                    &s.snippets_recorder,
-                    p,
-                    |st: &mut SettingsState| &mut st.snippets_recorder,
-                    |st: &mut SettingsState, next, tx| {
-                        handle_app_shortcut_change(st, AppShortcutSlot::Snippets, next, tx)
-                    },
-                ),
-                true,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut main_rows = vec![
+        setting_row(
+            "Hotkey",
+            Some("Global shortcut to open Snippets".to_owned()),
+            render_shortcut_recorder_hug(
+                "shortcut-snippets",
+                "Snippets hotkey",
+                &s.snippets_recorder,
                 p,
+                |st: &mut SettingsState| &mut st.snippets_recorder,
+                |st: &mut SettingsState, next, tx| {
+                    handle_app_shortcut_change(st, AppShortcutSlot::Snippets, next, tx)
+                },
             ),
-            setting_row(
+            true,
+            p,
+        ),
+        setting_row(
+            "Keyword expansion",
+            Some(
+                if expansion_supported {
+                    "Expand typed snippet keywords in any app"
+                } else if cfg!(target_os = "windows") {
+                    "Not available on Windows yet. Run snippets from the Snippets view instead"
+                } else {
+                    "On Linux this needs Hyprland: elsewhere apps can't see what you type in \
+                         other apps. Run snippets from the Snippets view instead"
+                }
+                .to_owned(),
+            ),
+            toggle_switch(
+                "toggle-snippet-expansion",
                 "Keyword expansion",
-                Some(
-                    if expansion_supported {
-                        "Expand typed snippet keywords in any app"
-                    } else if cfg!(target_os = "windows") {
-                        "Not available on Windows yet. Run snippets from the Snippets view instead"
-                    } else {
-                        "Not available on Wayland: apps can't see what you type in other apps. \
-                         Run snippets from the Snippets view instead"
-                    }
-                    .to_owned(),
-                ),
-                toggle_switch(
-                    "toggle-snippet-expansion",
-                    "Keyword expansion",
-                    s.prefs.snippets_expansion_enabled,
-                    expansion_supported,
-                    p,
-                    |st, _| {
-                        st.prefs.snippets_expansion_enabled = !st.prefs.snippets_expansion_enabled;
-                        let enabled = st.prefs.snippets_expansion_enabled;
-                        persist_settings_prefs(st);
-                        st.launcher.update(move |launcher, _| {
-                            launcher.set_snippets_expansion_enabled(enabled);
-                        });
-                    },
-                ),
-                true,
+                s.prefs.snippets_expansion_enabled,
+                expansion_supported,
+                p,
+                |st, _| {
+                    st.prefs.snippets_expansion_enabled = !st.prefs.snippets_expansion_enabled;
+                    let enabled = st.prefs.snippets_expansion_enabled;
+                    persist_settings_prefs(st);
+                    st.launcher.update(move |launcher, _| {
+                        launcher.set_snippets_expansion_enabled(enabled);
+                    });
+                },
+            ),
+            true,
+            p,
+        ),
+        setting_row(
+            "Expansion status",
+            Some(status_subtitle),
+            status_controls,
+            true,
+            p,
+        ),
+    ];
+    #[cfg(target_os = "linux")]
+    if expansion_supported {
+        main_rows.insert(
+            2,
+            pref_toggle_row(
+                "toggle-hyprland-key-watch",
+                "Let Hyprland watch for keywords",
+                "Hyprland checks each key you press, in any app, against your keywords. Launch \
+                 only hears which keyword matched, and nothing you type is saved",
+                s.prefs.hyprland_key_watch,
+                |prefs| &mut prefs.hyprland_key_watch,
                 p,
             ),
-            setting_row(
-                "Expansion status",
-                Some(status_subtitle),
-                status_controls,
-                true,
-                p,
-            ),
-        ],
-        p,
-    );
+        );
+    }
+    let main_card = settings_card("snippets-main-card", main_rows, p);
 
     let trigger_idx =
         usize::from(s.prefs.snippets_expand_trigger == SnippetExpandTrigger::AfterDelimiter);
@@ -3386,7 +3445,12 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         vec![
             setting_row(
                 "Primary action",
-                Some("Swaps ↵ and ⇧↵ when running a snippet from the launcher".to_owned()),
+                Some(
+                    crate::shortcut_ui::key_text(
+                        "Swaps ↵ and ⇧↵ when running a snippet from the launcher",
+                    )
+                    .into_owned(),
+                ),
                 segmented_control(
                     "seg-snip-primary",
                     &["Copy", "Paste"],
@@ -3429,9 +3493,7 @@ fn render_snippets_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             pref_toggle_row(
                 "toggle-snip-restore-clip",
                 "Restore clipboard after expanding",
-                if cfg!(target_os = "linux") {
-                    "macOS only: on Linux the pasted text stays on the clipboard"
-                } else if cfg!(target_os = "windows") {
+                if cfg!(target_os = "windows") {
                     "macOS only: on Windows the pasted text stays on the clipboard"
                 } else {
                     "Put back what you had copied after pasting"
@@ -5028,31 +5090,22 @@ fn render_quicklink_editor_card(ed: &SettingsQuicklinkEditor, p: &Palette) -> El
             .border(1.0, p.border)
             .hover(p.hover)
             .on_press_tx(|st: &mut SettingsState, tx| {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
                     let _ = st;
                     if cfg!(test) || rune::is_headless() {
                         return;
                     }
-                    let options = rune::FileDialogOptions {
-                        title: "Open Quicklink With".to_owned(),
-                        ..rune::FileDialogOptions::default()
-                    }
-                    .filter("Applications", &["exe"]);
+                    let options = crate::platform_dialogs::app_dialog("Open Quicklink With");
                     tx.open_file(options, |st: &mut SettingsState, result, _| {
                         if let Ok(Some(path)) = result
                             && let Some(ed) = st.ql_ui.editing.as_mut()
                         {
-                            let name = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| path.display().to_string());
-                            ed.open_with = Some((path.display().to_string(), name));
+                            ed.open_with = Some(crate::platform_dialogs::picked_app(&path));
                         }
                     });
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                 {
                     let _ = tx;
                     if let Some((bundle_id, name)) =
@@ -6161,7 +6214,7 @@ mod tests {
                 .values()
                 .map(|info| info.name.clone())
                 .collect();
-        let expected_default = if cfg!(target_os = "windows") {
+        let expected_default = if cfg!(any(target_os = "linux", target_os = "windows")) {
             "1Password"
         } else {
             "Keychain Access"
@@ -7643,13 +7696,24 @@ mod tests {
         h.rt.state.prefs.clipboard_primary = ClipboardPrimaryAction::Paste;
         h.open_section(SettingsSection::Snippets);
         assert!(!h.has_key("grant-snippet-access"));
-        let tree = h.rt.accessibility_tree();
-        assert!(
-            tree.nodes
-                .iter()
-                .any(|(_, n)| n.label() == Some("Unavailable") || n.value() == Some("Unavailable")),
-            "keyword expansion should read as unavailable on Wayland"
-        );
+        // Hyprland can match keywords, once the user turns it on.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!h.rt.state.prefs.hyprland_key_watch);
+            h.click("toggle-hyprland-key-watch");
+            assert!(h.saved().hyprland_key_watch);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let tree = h.rt.accessibility_tree();
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Unavailable")
+                        || n.value() == Some("Unavailable")),
+                "keyword expansion should read as unavailable"
+            );
+        }
         h.open_section(SettingsSection::Clipboard);
         assert!(!h.has_key("grant-clipboard-access"));
     }
@@ -7676,5 +7740,9 @@ mod tests {
 
         h.open_section(SettingsSection::Themes);
         assert!(h.has_key("themes-wallpaper-choose"));
+
+        h.open_section(SettingsSection::General);
+        h.click("toggle-hyprland-hotkeys");
+        assert!(!h.saved().hyprland_hotkeys);
     }
 }

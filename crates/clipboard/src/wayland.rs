@@ -7,12 +7,133 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use wl_clipboard_rs::paste::Seat;
+use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
+use wl_clipboard_rs::paste::{self, Seat};
 use wl_clipboard_rs::watch::{CancelHandle, ClipboardEvent, ClipboardType, Watcher};
 
 use crate::filter::has_concealed_marker;
 use crate::{CapturedImage, ClipboardCapture, ImageFormat, MAX_IMAGE_BYTES, MAX_TEXT_LENGTH};
+
+/// Names the app a copy came from (its id and display name). Wayland doesn't say who set the
+/// selection, so the app supplies "the focused window", as macOS' frontmost app does.
+pub type SourceAppFn = fn() -> Option<(String, String)>;
+
+static SOURCE_APP: std::sync::OnceLock<SourceAppFn> = std::sync::OnceLock::new();
+
+pub fn set_source_app(source: SourceAppFn) {
+    let _ = SOURCE_APP.set(source);
+}
+
+/// The clipboard's plain text, if it holds any.
+pub fn read_text() -> Option<String> {
+    read_selection_text(paste::ClipboardType::Regular)
+}
+
+/// The text selected right now in whichever app selected last (the primary selection).
+pub fn read_selected_text() -> Option<String> {
+    read_selection_text(paste::ClipboardType::Primary)
+}
+
+fn read_selection_text(clipboard: paste::ClipboardType) -> Option<String> {
+    std::env::var_os("WAYLAND_DISPLAY")?;
+    let (pipe, _) =
+        paste::get_contents(clipboard, Seat::Unspecified, paste::MimeType::Text).ok()?;
+    let bytes = read_within(pipe, MAX_TEXT_LENGTH * 4)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// How long an app gets to hand over its clipboard; one that is stuck must not hang Launch.
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Everything in `pipe`, or `None` over `limit` bytes or past [`READ_TIMEOUT`].
+fn read_within(pipe: impl Read + Send + 'static, limit: usize) -> Option<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("launch-clipboard-read".to_owned())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let read = pipe.take(limit as u64 + 1).read_to_end(&mut bytes);
+            let _ = tx.send(read.ok().map(|_| bytes));
+        })
+        .ok()?;
+    rx.recv_timeout(READ_TIMEOUT)
+        .ok()
+        .flatten()
+        .filter(|bytes| bytes.len() <= limit)
+}
+
+/// The clipboard's contents, kept to put back after a paste.
+pub struct Saved(Vec<MimeSource>);
+
+/// Most of the clipboard that is kept in memory for [`Saved`].
+const MAX_SAVED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads the whole clipboard, every type it is offered as. `None` when it can't all be kept
+/// (too big, or an app that doesn't answer): better to leave it replaced than half restored.
+pub fn save() -> Option<Saved> {
+    let regular = paste::ClipboardType::Regular;
+    let types = match paste::get_mime_types_ordered(regular, Seat::Unspecified) {
+        Ok(types) => types,
+        Err(paste::Error::ClipboardEmpty | paste::Error::NoMimeType) => {
+            return Some(Saved(Vec::new()));
+        }
+        Err(_) => return None,
+    };
+    let mut left = MAX_SAVED_BYTES;
+    let mut kept = Vec::new();
+    // Upper-case names are X11 aliases and bookkeeping (`TARGETS`, `TIMESTAMP`); the text ones
+    // are offered again along with `text/plain`.
+    for mime in types.iter().filter(|t| t.contains('/')) {
+        let wanted = paste::MimeType::Specific(mime);
+        let (pipe, _) = paste::get_contents(regular, Seat::Unspecified, wanted).ok()?;
+        let bytes = read_within(pipe, left)?;
+        left -= bytes.len();
+        kept.push(MimeSource {
+            source: Source::Bytes(bytes.into_boxed_slice()),
+            mime_type: MimeType::Specific(mime.clone()),
+        });
+    }
+    // Something was there, but nothing that can be put back.
+    (!kept.is_empty()).then_some(Saved(kept))
+}
+
+impl Saved {
+    /// Puts the contents back.
+    pub fn restore(self) {
+        let result = if self.0.is_empty() {
+            copy::clear(copy::ClipboardType::Regular, copy::Seat::All).map_err(|e| e.to_string())
+        } else {
+            copy::Options::new()
+                .copy_multi(self.0)
+                .map_err(|e| e.to_string())
+        };
+        if let Err(err) = result {
+            eprintln!("launch: the clipboard couldn't be put back: {err}");
+        }
+    }
+}
+
+/// Puts text (and its HTML form) on the clipboard without needing a focused window.
+/// `passing`: it is only there to be pasted, so clipboard histories are asked to skip it.
+pub fn write(plain: &str, html: Option<&str>, passing: bool) -> Result<(), String> {
+    let bytes = |s: &str| Source::Bytes(s.as_bytes().into());
+    let mut sources = vec![MimeSource {
+        source: bytes(plain),
+        mime_type: MimeType::Text,
+    }];
+    if let Some(html) = html {
+        sources.push(MimeSource {
+            source: bytes(html),
+            mime_type: MimeType::Specific("text/html".to_owned()),
+        });
+    }
+    let mut options = copy::Options::new();
+    options.sensitive(passing);
+    options.copy_multi(sources).map_err(|e| e.to_string())
+}
 
 /// Text mime types in preference order (Wayland names first, then the X11 ones XWayland apps offer).
 const TEXT_TYPES: &[&str] = &[
@@ -96,13 +217,16 @@ pub(crate) fn spawn(
                 {
                     continue;
                 }
+                // Asked before reading, which can take a moment.
+                let source = SOURCE_APP.get().and_then(|source| source());
                 let mut read = |mime: &str, limit: usize| -> Option<Vec<u8>> {
                     let pipe = offer.receive(mime).ok()?;
                     let mut bytes = Vec::new();
                     pipe.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
                     (bytes.len() <= limit).then_some(bytes)
                 };
-                if let Some(capture) = capture_from(&mime_types, &mut read) {
+                if let Some(mut capture) = capture_from(&mime_types, &mut read) {
+                    (capture.source_bundle_id, capture.source_name) = source.unzip();
                     on_capture(capture);
                 }
             }

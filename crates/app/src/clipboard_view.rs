@@ -376,7 +376,7 @@ fn render_clip_row(item: ClipboardItem, row_index: usize, on: bool, scale: f32, 
         );
     } else if row_index < 9 {
         row_el = row_el.child(
-            text(format!("⌘{}", row_index + 1))
+            text(crate::shortcut_ui::key_text(&format!("⌘{}", row_index + 1)).into_owned())
                 .font(TextStyle::new(11.0 * scale, 500.0))
                 .color(p.text_faint),
         );
@@ -453,7 +453,7 @@ fn render_preview_pane(
                             p.text_muted,
                         ))
                         .child(
-                            text("⌘L")
+                            text(crate::shortcut_ui::key_text("⌘L"))
                                 .font(TextStyle::new(10.5 * scale, 500.0))
                                 .color(p.text_faint),
                         ),
@@ -485,7 +485,7 @@ fn render_preview_pane(
                                 .color(p.text),
                         )
                         .child(
-                            text("⌘Y")
+                            text(crate::shortcut_ui::key_text("⌘Y"))
                                 .font(TextStyle::new(10.5 * scale, 500.0))
                                 .color(p.text_faint),
                         ),
@@ -713,7 +713,7 @@ fn render_zoom_pane(
                     .color(p.text),
             )
             .child(
-                text(caps)
+                text(crate::shortcut_ui::key_text(caps))
                     .font(TextStyle::new(10.5 * scale, 500.0))
                     .color(p.text_faint),
             )

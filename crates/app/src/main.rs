@@ -68,6 +68,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+use hyprland::expand::KeywordExpander;
 use jiff::ZonedDateTime;
 use launch_ai::AiConversationStore;
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -87,11 +89,12 @@ use launch_core::{
 };
 use launch_quicklinks::{OpenTarget, QuicklinkStore, resolve_target};
 use launch_search::{AppCatalog, CalendarOptions, SearchOutput, apps, evaluate_answer_at_with};
+#[cfg(not(target_os = "linux"))]
+use launch_snippets::KeywordExpander;
 use launch_snippets::{
-    ExpansionStatus, KeywordExpander, Snippet, SnippetDraft, SnippetFilter, SnippetStore,
-    TemplateContext, deactivate_if_panel_key, extract_arguments, frontmost_external_app_pid,
-    has_input_monitoring_access, has_post_event_access, parse_tags_csv, read_clipboard_text,
-    release_app_focus, render_template, request_post_event_access, sample_snippets,
+    ExpansionStatus, Snippet, SnippetDraft, SnippetFilter, SnippetStore, TemplateContext,
+    deactivate_if_panel_key, extract_arguments, frontmost_external_app_pid, has_post_event_access,
+    parse_tags_csv, release_app_focus, render_template, request_post_event_access, sample_snippets,
     write_expanded_to_pasteboard,
 };
 use nucleo_matcher::{Config, Matcher};
@@ -409,8 +412,24 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
     BuiltinCommandMeta {
         id: "hypr:wallpapers",
         title: "Wallpapers",
-        subtitle: "Pick a wallpaper with hyprpaper",
+        subtitle: "Pick a wallpaper from previews",
         glyph: icons::Glyph::Image,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:next-wallpaper",
+        title: "Next Wallpaper",
+        subtitle: "Change the wallpaper on every monitor",
+        glyph: icons::Glyph::Restart,
+        tile_idx: hypr_view::HYPR_TILE,
+    },
+    #[cfg(target_os = "linux")]
+    BuiltinCommandMeta {
+        id: "hypr:settings",
+        title: "Hyprland Settings",
+        subtitle: "Change gaps, borders, blur, mouse and more, live",
+        glyph: icons::Glyph::Gear,
         tile_idx: hypr_view::HYPR_TILE,
     },
     #[cfg(target_os = "linux")]
@@ -609,6 +628,14 @@ impl<K: Eq + Hash + Clone> ImageLru<K> {
             order: VecDeque::new(),
             entries: HashMap::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<Image>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.entries.get(key).cloned()
     }
 
     fn get_or_load(&mut self, key: K, load_fn: impl FnOnce(&K) -> Image) -> Image {
@@ -815,6 +842,8 @@ fn hypr_command_for_id(id: &str, night_light_kelvin: u32) -> Option<HyprCommand>
         "hypr:window-actions" => HyprCommand::WindowActions,
         "hypr:layouts" => HyprCommand::KeyboardLayouts,
         "hypr:wallpapers" => HyprCommand::Wallpapers,
+        "hypr:next-wallpaper" => HyprCommand::NextWallpaper,
+        "hypr:settings" => HyprCommand::Settings,
         "hypr:config-errors" => HyprCommand::ConfigErrors,
         "hypr:scratchpad" => HyprCommand::ToggleScratchpad,
         "hypr:reload-config" => HyprCommand::ReloadConfig,
@@ -1367,6 +1396,28 @@ fn builtin_command_items_with(
                         "input",
                         "hyprland",
                     ],
+                    "hypr:settings" => vec![
+                        "hyprland settings",
+                        "gaps",
+                        "rounding",
+                        "border",
+                        "blur",
+                        "opacity",
+                        "shadow",
+                        "mouse speed",
+                        "sensitivity",
+                        "touchpad",
+                        "vrr",
+                    ],
+                    "hypr:next-wallpaper" => vec![
+                        "next wallpaper",
+                        "cycle wallpaper",
+                        "shuffle wallpaper",
+                        "random wallpaper",
+                        "change wallpaper",
+                        "background",
+                        "awww",
+                    ],
                     "hypr:wallpapers" => vec![
                         "wallpaper",
                         "wallpapers",
@@ -1651,6 +1702,31 @@ pub(crate) fn open_web_link(tx: &mut Tx, url: &str) {
     let _ = tx.open_url(url);
 }
 
+/// The clipboard's plain text, for `{clipboard}` in snippets and quicklinks.
+pub(crate) fn clipboard_text() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        launch_clipboard::read_text()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        launch_snippets::read_clipboard_text()
+    }
+}
+
+/// Linux: hands the Hyprland choices in `prefs` to the parts that act on them.
+fn sync_hyprland_prefs(prefs: &UserPrefs) {
+    #[cfg(target_os = "linux")]
+    {
+        hyprland::hotkeys::set_enabled(prefs.hyprland_hotkeys);
+        hyprland::expand::set_allowed(prefs.hyprland_key_watch);
+        hyprland::options::set_overrides(&prefs.hyprland_options);
+        hyprland::paper::set_chosen_dir(prefs.wallpaper_dir.as_deref());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = prefs;
+}
+
 /// Whether Launch can paste into other apps: Accessibility (post-event access) on macOS,
 /// Hyprland sending the shortcut on Linux.
 pub(crate) fn paste_access() -> bool {
@@ -1665,16 +1741,30 @@ pub(crate) fn paste_access() -> bool {
 }
 
 /// Whether Launch can notice keys typed in other apps (snippet keywords): Input Monitoring on
-/// macOS. Wayland never lets an app see another app's keystrokes, so never on Linux; Windows
-/// has no keyword watcher yet.
+/// macOS; on Hyprland, the user turning keyword matching on (`hyprland::expand`). Other Wayland
+/// desktops and Windows have no way yet.
 pub(crate) fn keystroke_access() -> bool {
-    cfg!(not(any(target_os = "linux", target_os = "windows"))) && has_input_monitoring_access()
+    #[cfg(target_os = "linux")]
+    {
+        hyprland::expand::allowed()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(not(target_os = "windows")) && launch_snippets::has_input_monitoring_access()
+    }
 }
 
-/// Snippet keyword expansion needs [`keystroke_access`], which Linux/Wayland doesn't offer
-/// (and Windows doesn't have yet).
-pub(crate) const KEYWORD_EXPANSION_SUPPORTED: bool =
-    cfg!(not(any(target_os = "linux", target_os = "windows")));
+/// Whether [`keystroke_access`] can be had here at all.
+pub(crate) fn keyword_expansion_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        hyprland_session()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(not(target_os = "windows"))
+    }
+}
 
 pub(crate) fn can_post_paste() -> bool {
     // Linux: Hyprland sends the paste shortcut (`hyprland::paste_into_active_window`).
@@ -2064,11 +2154,16 @@ impl Launcher {
         self.sync_window_size(tx);
     }
 
-    fn save_launcher_width(&mut self) {
-        let width = self.prefs.launcher_width;
+    /// Writes the prefs to disk (never in tests).
+    pub(crate) fn save_prefs_now(&self) {
         if self.persist_prefs {
             let _ = save_prefs(&self.data_dir, &self.prefs);
         }
+    }
+
+    fn save_launcher_width(&mut self) {
+        let width = self.prefs.launcher_width;
+        self.save_prefs_now();
         // Settings keeps its own copy of the prefs and saves it whole; keep it current.
         self.settings
             .update(move |st, _| st.prefs.launcher_width = width);
@@ -2697,7 +2792,8 @@ impl Launcher {
         let snip_exp_changed = self.prefs.snippets_expansion_enabled
             != prefs.snippets_expansion_enabled
             || self.prefs.snippets_expand_trigger != prefs.snippets_expand_trigger
-            || self.prefs.snippets_restore_clipboard != prefs.snippets_restore_clipboard;
+            || self.prefs.snippets_restore_clipboard != prefs.snippets_restore_clipboard
+            || self.prefs.hyprland_key_watch != prefs.hyprland_key_watch;
         let commands_changed = self.prefs.commands != prefs.commands
             || self.prefs.notch.night_light_kelvin != prefs.notch.night_light_kelvin;
         #[cfg(target_os = "linux")]
@@ -2717,6 +2813,7 @@ impl Launcher {
         let sleep_changed = self.prefs.sleep_routines != prefs.sleep_routines
             || self.prefs.time_format != prefs.time_format;
         self.prefs = prefs;
+        sync_hyprland_prefs(&self.prefs);
         if sleep_changed {
             self.on_sleep_routines_changed();
         }
@@ -3466,7 +3563,7 @@ impl Launcher {
         let clipboard = if cfg!(test) || rune::is_headless() {
             None
         } else {
-            read_clipboard_text()
+            clipboard_text()
         };
         let rendered = render_template(
             &snippet.content,
@@ -3646,6 +3743,8 @@ impl Launcher {
             .parse::<Shortcut>()
             .ok()
             .and_then(|sc| self.notch.rebind_shortcut(&self.me, Some(&sc)).err());
+        #[cfg(target_os = "linux")]
+        hyprland::hotkeys::started();
 
         for (slot, err) in &init_errors {
             eprintln!("launch: {slot:?} shortcut not registered: {err}");
@@ -4087,6 +4186,7 @@ impl Launcher {
         self.spaces.set_waker(waker.clone());
         self.procs.set_waker(waker.clone());
         self.watcher_waker = Some(waker);
+        sync_hyprland_prefs(&self.prefs);
         self.use_latest = !rune::is_headless();
         self.fx
             .sync_enabled(self.prefs.currency_conversion, &self.data_dir);
@@ -4762,12 +4862,15 @@ pub(crate) fn paste_rendered_after_hide(
 ) {
     #[cfg(target_os = "linux")]
     {
-        // No restore: Wayland apps read the clipboard whenever they like after the paste
-        // shortcut, so putting the old contents back could paste those instead.
-        let _ = (restore, target_pid);
-        tx.copy(&rendered.plain);
+        let _ = target_pid;
+        let hyprland = !cfg!(test) && !rune::is_headless() && hyprland::socket().is_some();
+        if !hyprland {
+            tx.copy(&rendered.plain);
+        }
         reset_and_close(s, tx);
-        hyprland::paste_into_active_window();
+        if hyprland {
+            hyprland::paste_rendered(rendered, restore);
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -5605,14 +5708,7 @@ pub(crate) fn is_cmd_shift_char(ev: &KeyEvent, ch: char) -> bool {
 }
 
 pub(crate) fn render_keycap(label: &str, scale: f32, p: &Palette) -> El {
-    #[cfg(target_os = "windows")]
-    let label = match label {
-        "⌘" => "Ctrl",
-        "⌃" => "Ctrl",
-        "⌥" => "Alt",
-        "⌫" => "Del",
-        other => other,
-    };
+    let label = shortcut_ui::key_text(label);
     let cap_h = (20.0 * scale).round();
     el().min_w(cap_h)
         .h(cap_h)
@@ -8900,6 +8996,14 @@ fn main() {
             .windowless()
             .keep_running()
             .on_quit_request(quit_guard::on_quit_request)
+            .on_quit(|_, _| {
+                // Leave Hyprland as it was: no key bindings and no key watcher.
+                #[cfg(target_os = "linux")]
+                {
+                    hyprland::hotkeys::remove_all();
+                    hyprland::expand::remove();
+                }
+            })
             .gpu_memory_policy(GpuMemoryPolicy::MemoryUsage);
         let notch_link = notch_host::NotchLink::new(initial_prefs.notch.clone());
 
@@ -9150,6 +9254,11 @@ fn main() {
             }
             #[cfg(target_os = "linux")]
             {
+                launch_clipboard::set_source_app(hyprland::focused_app);
+                if hyprland::socket().is_some() {
+                    hyprland::options::reapply();
+                    hyprland::notes::always_float();
+                }
                 let ipc_handle = launcher_handle.clone();
                 let run = move |command, token: Option<String>| {
                     ipc_handle.update(move |s, tx| {
@@ -9158,6 +9267,9 @@ fn main() {
                             single_instance::Command::Toggle => toggle_launcher(s, tx),
                             single_instance::Command::Clipboard => open_clipboard_launcher(s, tx),
                             single_instance::Command::Snippets => open_snippets_launcher(s, tx),
+                            single_instance::Command::Notes => {
+                                s.notes.handle.update(notes_view::toggle_notes);
+                            }
                             single_instance::Command::Panel => s.notch.toggle_panel(),
                         }
                         // A token is good for one show; a toggle that hid the launcher drops it.
@@ -9181,44 +9293,60 @@ fn main() {
                 }
                 let ev_launcher = launcher_handle.clone();
                 let ev_notch = notch_link.clone();
-                let events = hyprland::events::listen(move |topic| {
-                    use hyprland::events::Topic;
-                    match topic {
-                        Topic::Config => {
-                            let errors = hyprland::config::errors().len();
-                            ev_launcher.update(move |s, tx| {
-                                s.invalidate_hypr_show_cache();
-                                s.theme_cache.borrow_mut().invalidate();
-                                if s.hypr_config_errors != errors {
-                                    s.hypr_config_errors = errors;
-                                    s.refresh_items_from_prefs();
-                                }
-                                if s.poll_hypr() {
-                                    tx.instant();
-                                }
-                            });
-                            ev_notch.on_hypr_config_reloaded();
+                let events = hyprland::events::listen(
+                    move |topic| {
+                        use hyprland::events::Topic;
+                        match topic {
+                            Topic::Config => {
+                                // A reload drops everything Launch added.
+                                hyprland::options::reapply();
+                                hyprland::notes::always_float();
+                                hyprland::hotkeys::resync();
+                                hyprland::expand::resync();
+                                let errors = hyprland::config::errors().len();
+                                ev_launcher.update(move |s, tx| {
+                                    s.invalidate_hypr_show_cache();
+                                    s.theme_cache.borrow_mut().invalidate();
+                                    if s.hypr_config_errors != errors {
+                                        s.hypr_config_errors = errors;
+                                        s.refresh_items_from_prefs();
+                                    }
+                                    if s.poll_hypr() {
+                                        tx.instant();
+                                    }
+                                });
+                                ev_notch.on_hypr_config_reloaded();
+                            }
+                            Topic::Monitors => {
+                                ev_notch.refresh_displays();
+                            }
+                            Topic::Layout => {
+                                hyprland::expand::resync();
+                                ev_notch.refresh_keyboard_layout();
+                                ev_launcher.update(|s, tx| {
+                                    if s.poll_hypr() {
+                                        tx.instant();
+                                    }
+                                });
+                            }
+                            Topic::Windows | Topic::Workspaces => {
+                                ev_launcher.update(|s, tx| {
+                                    if s.poll_hypr() {
+                                        tx.instant();
+                                    }
+                                });
+                            }
                         }
-                        Topic::Monitors => {
-                            ev_notch.refresh_displays();
+                    },
+                    |name, data| match name {
+                        hyprland::hotkeys::EVENT => {
+                            single_instance::mark_command_received();
+                            hyprland::hotkeys::fire(data);
                         }
-                        Topic::Layout => {
-                            ev_notch.refresh_keyboard_layout();
-                            ev_launcher.update(|s, tx| {
-                                if s.poll_hypr() {
-                                    tx.instant();
-                                }
-                            });
-                        }
-                        Topic::Windows | Topic::Workspaces => {
-                            ev_launcher.update(|s, tx| {
-                                if s.poll_hypr() {
-                                    tx.instant();
-                                }
-                            });
-                        }
-                    }
-                });
+                        hyprland::expand::EVENT => hyprland::expand::matched(data),
+                        _ => {}
+                    },
+                );
                 let ev_copy = events.clone();
                 launcher_handle.update(move |s, _| {
                     s.hypr_events = ev_copy;
@@ -13961,6 +14089,7 @@ mod tests {
             ("window actions", hypr_view::HyprList::WindowActions),
             ("keyboard layouts", hypr_view::HyprList::Layouts),
             ("wallpapers", hypr_view::HyprList::Wallpapers),
+            ("hyprland settings", hypr_view::HyprList::Settings),
             ("hyprland config", hypr_view::HyprList::ConfigErrors),
         ] {
             rt.shell_request = None;

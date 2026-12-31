@@ -22,6 +22,8 @@ use rune::{
     col, el, row, spacer, text, text_input,
 };
 
+#[cfg(target_os = "linux")]
+use crate::hyprland::notes as hypr_notes;
 use crate::icons::{Glyph, render_glyph};
 use crate::theme::{Palette, ThemeCache};
 use crate::{ActionPanelState, is_cmd_char, is_cmd_key, is_cmd_shift_char, render_keycap};
@@ -100,6 +102,7 @@ pub fn rebind_notes_shortcut(
     next: Option<&Shortcut>,
 ) -> Result<(), String> {
     crate::shortcut_ui::rebind_shortcut_slot(
+        "Sticky note",
         handle,
         slot,
         next,
@@ -373,6 +376,10 @@ impl NotesState {
 
     /// Whether the window is on the desktop (Space) the user is on; `None` when unknown.
     fn on_active_space(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        if hypr_notes::active() {
+            return hypr_notes::on_shown_workspace();
+        }
         let number = self.window_handle()?.window_number()?;
         launch_macos_ffi::is_on_active_space(number)
     }
@@ -386,6 +393,14 @@ impl NotesState {
 
     /// Remembers the window's current frame (logical points) in the store.
     pub(crate) fn capture_frame(&mut self) {
+        // Wayland doesn't tell a window where it is; Hyprland does.
+        #[cfg(target_os = "linux")]
+        if hypr_notes::active() {
+            if let Some(frame) = hypr_notes::frame() {
+                self.lock().set_window_frame(frame);
+            }
+            return;
+        }
         let Some(placement) = self.window_handle().and_then(|h| h.placement()) else {
             return;
         };
@@ -404,6 +419,22 @@ impl NotesState {
     }
 
     fn restore_frame(&mut self, tx: &mut Tx) {
+        #[cfg(target_os = "linux")]
+        if hypr_notes::active() {
+            if self.me.is_visible() {
+                if let Err(err) = hypr_notes::bring_here() {
+                    eprintln!("launch: notes: {err}");
+                }
+                return;
+            }
+            let frame = self.lock().window_frame();
+            let frame = frame.map(|f| fit_on_screen(f, &hypr_notes::areas()));
+            hypr_notes::open_at(frame);
+            if let Some(f) = frame {
+                tx.resize_window_instant((f.width, f.height));
+            }
+            return;
+        }
         if self.frame_restored {
             self.bring_on_screen();
             return;
@@ -542,7 +573,7 @@ const SCREEN_MARGIN: f32 = 12.0;
 
 /// Usable `[x, y, width, height]` of each display (menu bar and taskbar left out) in the same
 /// points as `WindowFrame`, the primary display first. Empty on Linux, where the compositor
-/// places windows.
+/// places windows (`hyprland::notes`).
 fn screen_areas() -> Vec<[f32; 4]> {
     if cfg!(target_os = "linux") {
         return Vec::new();
@@ -1764,11 +1795,11 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
             .center()
             .px(18.0)
             .child(
-                text(if total == 0 {
+                text(crate::shortcut_ui::key_text(if total == 0 {
                     "No notes yet. Press ⌘N to create one."
                 } else {
                     "No matching notes"
-                })
+                }))
                 .font(TextStyle::new(13.0 * scale, 400.0))
                 .color(p.text_muted)
                 .wrap(),

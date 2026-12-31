@@ -8,6 +8,10 @@ use super::{query, request, socket};
 pub struct Layouts {
     /// The keyboard's device name.
     pub keyboard: String,
+    /// Its xkb rules, model and options, as set in the config.
+    pub rules: String,
+    pub model: String,
+    pub options: String,
     /// `(code, variant)` per layout, in xkb order (`("us", "")`, `("de", "neo")`).
     pub layouts: Vec<(String, String)>,
     /// The active layout's index, when Hyprland reports it.
@@ -65,6 +69,9 @@ fn parse_layouts(json: &str) -> Option<Layouts> {
         .filter(|i| *i < layouts.len());
     Some(Layouts {
         keyboard: text("name"),
+        rules: text("rules"),
+        model: text("model"),
+        options: text("options"),
         layouts,
         active,
         active_name: text("active_keymap"),
@@ -86,6 +93,9 @@ pub fn switch_to(index: usize) -> Result<(), String> {
 pub fn sample_layouts() -> Layouts {
     Layouts {
         keyboard: "at-translated-set-2-keyboard".to_owned(),
+        rules: String::new(),
+        model: String::new(),
+        options: String::new(),
         layouts: vec![
             ("us".to_owned(), String::new()),
             ("de".to_owned(), "neo".to_owned()),
