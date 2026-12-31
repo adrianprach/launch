@@ -932,7 +932,7 @@ pub fn default_clipboard_blacklist() -> Vec<String> {
             "KeePass.exe".to_owned(),
         ]
     } else if cfg!(target_os = "linux") {
-        // Window classes, compared case-insensitively.
+        // Desktop-file IDs (or window classes, for apps without one), in any case.
         vec![
             "org.keepassxc.KeePassXC".to_owned(),
             "1Password".to_owned(),

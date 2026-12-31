@@ -146,6 +146,7 @@ Then:
   - Hotkeys you set in Launch's Settings are bound in Hyprland. Keys your own config binds stay yours.
   - Snippet keywords expand as you type once you turn on **Settings → Snippets → Let Hyprland watch for keywords**. The matching runs inside Hyprland; Launch only hears which keyword was typed.
   - **Hyprland Settings** in Launch changes gaps, borders, blur, mouse and more with ← and →. Launch sets your changes again when it starts, and can go back to your config or copy a line for it.
+  - **Wallpapers** shows previews of the images in your wallpaper folder and sets one through `awww` or `hyprpaper`, on the monitors whose shape it suits. **Next Wallpaper** moves every monitor on to another image.
 - Start `launch &` once (it starts by itself from the next login) and press Alt+Space.
 
 Optional extras: `hyprpolkitagent` (Shut Down / Restart ask for your password while another session is open), `hyprsunset` (night light), `hyprpaper` or `awww` (wallpapers), a StarDict dictionary such as `stardict-wordnet` from the AUR or files in `~/.local/share/stardict/dic` (Define Word), `hyprlock` / `hypridle` (lock screen).
