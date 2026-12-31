@@ -55,6 +55,11 @@ fn live() -> bool {
     !cfg!(test) && !rune::is_headless() && socket().is_some()
 }
 
+/// Whether Hyprland runs Launch's hotkeys, so the desktop portal isn't needed for them.
+pub fn active() -> bool {
+    live() && ENABLED.load(Ordering::Acquire)
+}
+
 pub fn started() {
     STARTED.store(true, Ordering::Release);
 }
@@ -170,7 +175,7 @@ fn add_script(reg: &Registry, taken: &[Bind]) -> Option<String> {
 
 /// The user's own binding on these keys, described, when there is one. Asks Hyprland.
 pub fn conflict(shortcut: &Shortcut) -> Option<String> {
-    if !live() || !STARTED.load(Ordering::Acquire) || !ENABLED.load(Ordering::Acquire) {
+    if !active() || !STARTED.load(Ordering::Acquire) {
         return None;
     }
     owner_of(shortcut, &binds::binds())

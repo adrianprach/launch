@@ -254,6 +254,16 @@ fn check_hyprland(next: Option<&Shortcut>) -> Result<(), String> {
     Ok(())
 }
 
+/// Errors from Rune's own registration that don't matter: in tests, and on Hyprland, which binds
+/// the keys itself (`sync_hyprland`) with or without a desktop portal.
+fn tolerated(err: &ShortcutError) -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::hyprland::hotkeys::active() {
+        return true;
+    }
+    matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
+}
+
 type ShortcutAccessFn<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderModel>;
 type ShortcutChangeFn<S> = Rc<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), String>>;
 
@@ -462,7 +472,7 @@ fn rebind_map_entry<K: Eq + std::hash::Hash>(
     let new_binding = if let Some(shortcut) = next {
         match register(shortcut.clone()) {
             Ok(id) => Some((shortcut.clone(), id)),
-            Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
+            Err(err) if tolerated(&err) => None,
             Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
         }
     } else {
@@ -475,7 +485,7 @@ fn rebind_map_entry<K: Eq + std::hash::Hash>(
         if let Some((_, new_id)) = new_binding {
             let _ = handle.unregister_shortcut(new_id);
         }
-        if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
+        if !tolerated(&err) {
             map.insert(key, (old_sc, old_id));
             return Err(format_register_error(handle, &err, next));
         }
@@ -496,9 +506,6 @@ pub(crate) fn rebind_shortcut_slot<S: 'static>(
     handler: impl Fn(&mut S, &mut Tx) + Clone + Send + Sync + 'static,
     unregister_err_msg: &str,
 ) -> Result<(), String> {
-    let tolerate = |err: &ShortcutError| {
-        matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
-    };
     if let Some(sc) = next {
         let already_bound = slot
             .lock()
@@ -513,7 +520,7 @@ pub(crate) fn rebind_shortcut_slot<S: 'static>(
     let new_binding = match next {
         Some(sc) => match handle.register_shortcut(sc.clone(), handler.clone()) {
             Ok(id) => Some((sc.clone(), id)),
-            Err(err) if tolerate(&err) => None,
+            Err(err) if tolerated(&err) => None,
             Err(err) => return Err(format_register_error(handle, &err, Some(sc))),
         },
         None => None,
@@ -521,7 +528,7 @@ pub(crate) fn rebind_shortcut_slot<S: 'static>(
     let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((old_sc, old_id)) = old
         && let Err(err) = handle.unregister_shortcut(old_id)
-        && !tolerate(&err)
+        && !tolerated(&err)
     {
         if let Some((_, new_id)) = new_binding {
             let _ = handle.unregister_shortcut(new_id);
@@ -700,7 +707,7 @@ fn key_words(text: &str) -> std::borrow::Cow<'_, str> {
                 out.push('+');
             }
         } else if c == '⌫' {
-            out.push_str("Backspace");
+            out.push_str("Del");
         } else {
             out.push(c);
         }
@@ -788,7 +795,7 @@ mod tests {
             key_words("Press ⌘⇧C, or ⌥↵."),
             "Press Ctrl+Shift+C, or Alt+↵."
         );
-        assert_eq!(key_words("⌘⌫"), "Ctrl+Backspace");
+        assert_eq!(key_words("⌘⌫"), "Ctrl+Del");
         assert_eq!(key_words("Super+K"), "Super+K");
         if cfg!(not(target_os = "macos")) {
             assert_eq!(split_hint("Alt+Shift+Space"), ["Alt", "Shift", "Space"]);

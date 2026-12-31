@@ -185,6 +185,8 @@ pub fn filter_items_with_options(
                 .keywords
                 .iter()
                 .any(|kw| kw.eq_ignore_ascii_case(trimmed));
+            let exact_title =
+                item.kind != ItemKind::Snippet && item.title.eq_ignore_ascii_case(trimmed);
             // A setting's keyword ("clock", "siri") may be an app's name, so it never counts as
             // an exact match, and apps and commands that match as well come first.
             let setting = item.kind == ItemKind::SystemSetting;
@@ -211,8 +213,10 @@ pub fn filter_items_with_options(
                     .unwrap_or(0)
                     .max(10_000);
                 (best, 0_u8)
-            } else if exact_kw && !setting {
+            } else if (exact_title || exact_kw) && !setting {
                 let best = title_score.into_iter().chain(aux_score).max().unwrap_or(0);
+                // The very name typed out beats another item's keyword.
+                let best = if exact_title { best.max(10_000) } else { best };
                 (best, 1_u8)
             } else {
                 match (title_score, aux_score) {
@@ -494,6 +498,22 @@ mod misspelt_tests {
             keywords: vec![title.to_lowercase()],
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_name_typed_in_full_beats_another_items_keyword() {
+        let mut setter = item("Waypaper");
+        setter.keywords.push("wallpapers".to_owned());
+        let items = [setter, item("Wallpapers")];
+        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+        let found = filter_items_with_options(
+            &mut matcher,
+            &items,
+            "wallpapers",
+            SearchSensitivity::Medium,
+            &HashMap::new(),
+        );
+        assert_eq!(found, [1, 0]);
     }
 
     #[test]
