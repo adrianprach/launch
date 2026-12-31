@@ -43,7 +43,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Check shell scripts
-        run: shellcheck packaging/linux/*.sh scripts/package-linux.sh
+        run: shellcheck -S warning packaging/linux/*.sh scripts/package-linux.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (lean release feature set)

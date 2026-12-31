@@ -102,15 +102,15 @@ Hyprland first.
 
 What the script does:
 
-1. Installs the missing build and runtime packages with `sudo pacman -Syu --needed` (it asks first). Arch doesn't support partial upgrades, so it syncs and upgrades the system too; skipping that on an out-of-date system is what makes mirrors answer 404. Nothing is installed if you already have everything.
-2. Uses your Rust toolchain if you have one, otherwise installs `rustup`. The pinned toolchain comes from `rust-toolchain.toml`.
+1. Installs the missing build and runtime packages with `sudo pacman -S --needed` (it asks first). If updates are already pending it runs `pacman -Syu` instead, because Arch doesn't support partial upgrades. Nothing is installed if you already have everything.
+2. Uses your Rust toolchain if you have one (including one from rustup.rs in `~/.cargo`), otherwise installs `rustup`. The pinned toolchain comes from `rust-toolchain.toml`.
 3. Clones `main` into `~/.cache/launch-src` and builds a release binary (a few minutes the first time).
 4. Installs `~/.local/bin/launch`, the desktop entry `dev.launch.app.desktop` and the icon, then prints the Hyprland binds.
 
 Then:
 
 - If `~/.local/bin` wasn't on your `PATH`, the script adds it to your shell's startup file (`~/.bashrc`, `~/.zshrc` or fish `conf.d`; `LAUNCH_NO_PATH=1` skips this). Open a new terminal before running `launch`. The binds it prints always use the full path, which works whatever `PATH` Hyprland has.
-- Add the key binds, autostart and window rule to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`), the installer prints this with your path filled in and saves it as `~/.local/share/launch/hyprland.example.lua`:
+- Add the key binds, autostart and window rule to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`), the installer saves this with your path filled in, so one line is enough: `dofile(os.getenv("HOME") .. "/.local/share/launch/hyprland.example.lua")`. Or copy what you want from it:
 
   ```lua
   -- The full path, because Hyprland's PATH usually lacks ~/.local/bin.
@@ -155,7 +155,7 @@ Run the same line again to update. Settings for the script:
 | `LAUNCH_SRC=/path/to/clone` | Build an existing checkout instead of cloning |
 | `LAUNCH_SKIP_DEPS=1` | Don't install packages (pacman / apt) |
 | `LAUNCH_NO_DESKTOP_SETUP=1` | GNOME: no autostart entry or shortcuts |
-| `LAUNCH_NO_UPGRADE=1` | Arch: install missing packages without upgrading (only if the system is current) |
+| `LAUNCH_NO_UPGRADE=1` | Arch: never upgrade the system, even when updates are pending |
 
 For example: `curl -fsSL …/install.sh | LAUNCH_REF=dev bash`. From a clone: `./packaging/linux/install.sh`.
 
