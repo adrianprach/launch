@@ -80,6 +80,10 @@ fn word_list() -> Option<Arc<[Box<str>]>> {
         .filter(|w| is_plain_word(w))
         .map(|w| w.to_lowercase().into_boxed_str())
         .collect();
+    // Nothing to pick from yet: look again next time, a dictionary may be installed by then.
+    if list.is_empty() {
+        return None;
+    }
     list.sort_unstable();
     list.dedup();
     let list: Arc<[Box<str>]> = list.into();
@@ -131,6 +135,19 @@ fn suggestions_from(term: &str, lookup: LookupFn, words: &[Box<str>]) -> Vec<Str
         }
     }
     out
+}
+
+/// The word a misspelt `term` can only be ("nextl" → "next"): the one suggestion a single edit
+/// away. `None` when several are as close, so the person picks.
+pub fn sure_correction(term: &str, suggestions: &[String]) -> Option<String> {
+    let term: Vec<char> = term.trim().to_lowercase().chars().collect();
+    let mut scratch = Vec::new();
+    let mut close = suggestions.iter().filter(|word| {
+        let word: Vec<char> = word.chars().collect();
+        edit_distance(&term, &word, 1, &mut scratch).is_some()
+    });
+    let only = close.next()?;
+    close.next().is_none().then(|| only.clone())
 }
 
 /// The spellings one common slip away: neighbours swapped ("teh"), a double letter typed
@@ -196,7 +213,12 @@ pub fn close_words(term: &str, words: &[Box<str>], limit: usize) -> Vec<String> 
 
 /// Optimal-string-alignment distance between `a` and `b`, or `None` once it must exceed
 /// `max`. `scratch` is reused between calls.
-fn edit_distance(a: &[char], b: &[char], max: usize, scratch: &mut Vec<usize>) -> Option<usize> {
+pub(crate) fn edit_distance(
+    a: &[char],
+    b: &[char],
+    max: usize,
+    scratch: &mut Vec<usize>,
+) -> Option<usize> {
     let w = b.len() + 1;
     scratch.clear();
     scratch.resize((a.len() + 1) * w, 0);
@@ -300,7 +322,12 @@ pub fn evaluate(query: &str) -> Option<AnswerCard> {
     }
     Some(match lookup(&term) {
         Some(entry) => entry.card(&term),
-        None => not_found_card(&term, suggestions(&term)),
+        None => {
+            let suggestions = suggestions(&term);
+            let corrected = sure_correction(&term, &suggestions)
+                .and_then(|word| lookup(&word).map(|entry| entry.card(&word)));
+            corrected.unwrap_or_else(|| not_found_card(&term, suggestions))
+        }
     })
 }
 
@@ -308,6 +335,9 @@ fn not_found_card(term: &str, suggestions: Vec<String>) -> AnswerCard {
     let secondary = match suggestions.first() {
         Some(best) => format!("Did you mean “{best}”? Enter looks it up"),
         None if cfg!(target_os = "macos") => "Enter searches Dictionary.app".to_owned(),
+        None if !crate::stardict::any_installed() => {
+            "No dictionary is installed. Define Word says how to add one".to_owned()
+        }
         None => "Not in your StarDict dictionaries".to_owned(),
     };
     AnswerCard {
@@ -920,6 +950,12 @@ mod tests {
             vec!["necessary"]
         );
         assert!(suggestions_from("zzzzzz", lookup, &words).is_empty());
+
+        let next = close_words("nextl", &list(&["next", "newt", "nestle"]), 4);
+        assert_eq!(sure_correction("nextl", &next).as_deref(), Some("next"));
+        let either = ["receive".to_owned(), "relieve".to_owned()];
+        assert_eq!(sure_correction("recieve", &either), None);
+        assert_eq!(sure_correction("recieve", &[]), None);
 
         let card = not_found_card("recieve", vec!["receive".to_owned()]);
         assert!(card.secondary.starts_with("Did you mean “receive”"));

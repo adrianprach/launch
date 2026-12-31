@@ -238,21 +238,29 @@ pub fn load_all(dirs: &[PathBuf]) -> Vec<Dictionary> {
 
 static INSTALLED: OnceLock<Vec<Dictionary>> = OnceLock::new();
 
+/// The installed dictionaries, loaded on first use and kept. Finding none isn't kept, so a
+/// dictionary installed while Launch runs works on the next lookup.
+fn installed() -> &'static [Dictionary] {
+    if let Some(dicts) = INSTALLED.get() {
+        return dicts;
+    }
+    let dicts = load_all(&dictionary_dirs());
+    if dicts.is_empty() {
+        return &[];
+    }
+    INSTALLED.get_or_init(|| dicts)
+}
+
 /// [`crate::dictionary::LookupFn`] over the installed dictionaries: the first one with an entry
-/// answers. Dictionaries load on the first lookup (off the UI thread, where answers are
-/// computed) and stay loaded.
+/// answers. Loading happens off the UI thread, where answers are computed.
 pub fn installed_lookup(term: &str) -> Option<String> {
-    INSTALLED
-        .get_or_init(|| load_all(&dictionary_dirs()))
-        .iter()
-        .find_map(|d| d.define(term))
+    installed().iter().find_map(|d| d.define(term))
 }
 
 /// Every headword in the installed dictionaries (loading them if needed), for spelling
 /// suggestions.
 pub fn installed_headwords() -> Vec<String> {
-    INSTALLED
-        .get_or_init(|| load_all(&dictionary_dirs()))
+    installed()
         .iter()
         .flat_map(|d| d.index.iter().map(|(word, ..)| word.to_string()))
         .collect()

@@ -257,7 +257,64 @@ pub fn filter_items_with_options(
             .then_with(|| a.4.cmp(&b.4))
             .then_with(|| a.5.cmp(&b.5))
     });
+    if scored.is_empty() && sensitivity != SearchSensitivity::High {
+        return misspelt_matches(items, trimmed);
+    }
     scored.into_iter().map(|(_, _, _, _, _, idx)| idx).collect()
+}
+
+/// Most items offered for a query that only matches with its spelling corrected.
+const MAX_MISSPELT: usize = 8;
+
+/// Items whose name (or a word or keyword of it) starts with something close to `query`, for a
+/// query nothing matches as typed ("firefxo", "setings"): one edit up to 5 letters, two above.
+fn misspelt_matches(items: &[SearchItem], query: &str) -> Vec<usize> {
+    let query: Vec<char> = query.to_lowercase().chars().collect();
+    if query.len() < 4 || !query.iter().all(|c| c.is_alphabetic() || *c == ' ') {
+        return Vec::new();
+    }
+    let max = if query.len() <= 5 { 1 } else { 2 };
+    let mut scratch = Vec::new();
+    let mut distance = |text: &str| -> Option<usize> {
+        let text: Vec<char> = text.to_lowercase().chars().collect();
+        // The first letter is rarely the slip, and requiring it keeps odd matches out.
+        if text.first() != query.first() {
+            return None;
+        }
+        // The whole word, or its start while it is still being typed.
+        (query.len() - max..=query.len() + max)
+            .filter(|len| *len <= text.len())
+            .filter_map(|len| {
+                crate::dictionary::edit_distance(&query, &text[..len], max, &mut scratch)
+            })
+            .min()
+    };
+    let mut found: Vec<(usize, bool, bool, usize, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let title = std::iter::once(item.title.as_str())
+                .chain(item.title.split_whitespace())
+                .filter_map(&mut distance)
+                .min();
+            let keyword = item
+                .keywords
+                .iter()
+                .filter_map(|kw| distance(kw))
+                .min()
+                .filter(|k| title.is_none_or(|t| *k < t));
+            Some((
+                keyword.or(title)?,
+                keyword.is_some(),
+                item.kind == ItemKind::SystemSetting,
+                item.title.len(),
+                idx,
+            ))
+        })
+        .collect();
+    found.sort_unstable();
+    found.truncate(MAX_MISSPELT);
+    found.into_iter().map(|(.., idx)| idx).collect()
 }
 
 pub fn filter_items(matcher: &mut Matcher, items: &[SearchItem], query: &str) -> Vec<usize> {
@@ -420,5 +477,45 @@ fn collect_bundles_in(
         if depth < 2 && file_type.is_dir() {
             collect_bundles_in(&path, depth + 1, seen, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod misspelt_tests {
+    use super::*;
+
+    fn item(title: &str) -> SearchItem {
+        SearchItem {
+            id: ItemId(format!("app:{title}")),
+            kind: ItemKind::App,
+            title: title.to_owned(),
+            subtitle: String::new(),
+            icon: IconRef::Symbol("x"),
+            keywords: vec![title.to_lowercase()],
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_misspelt_name_still_finds_the_item() {
+        let items: Vec<SearchItem> = ["Firefox", "Text Editor", "Settings", "Nextcloud"]
+            .map(item)
+            .into();
+        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+        let mut find = |query: &str, sensitivity| -> Vec<&str> {
+            filter_items_with_options(&mut matcher, &items, query, sensitivity, &HashMap::new())
+                .into_iter()
+                .map(|i| items[i].title.as_str())
+                .collect()
+        };
+        let medium = SearchSensitivity::Medium;
+        assert_eq!(find("nextl", medium), ["Nextcloud"]);
+        assert_eq!(find("firefxo", medium), ["Firefox"]);
+        assert_eq!(find("settigns", medium), ["Settings"]);
+        assert_eq!(find("editro", medium), ["Text Editor"]);
+        assert!(find("nextl", SearchSensitivity::High).len() <= 1);
+        assert!(find("firefxo", SearchSensitivity::High).is_empty());
+        assert!(find("zzzzzz", medium).is_empty());
+        assert!(find("fxo", medium).is_empty());
     }
 }

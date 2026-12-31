@@ -21,7 +21,8 @@ pub(crate) const DICTIONARY_TILE: usize = 2;
 /// A finished lookup: the term, its entry, and suggestions when there's no entry.
 type LookupResult = (String, Option<Entry>, Vec<String>);
 
-/// Looks `term` up; with no entry, finds close spellings that have one.
+/// Looks `term` up; with no entry, finds close spellings that have one, and answers with the
+/// entry of the only word it can be ("nextl" → "next").
 fn look_up(term: String) -> LookupResult {
     let entry = dictionary::lookup(&term);
     let suggestions = if entry.is_none() {
@@ -29,6 +30,9 @@ fn look_up(term: String) -> LookupResult {
     } else {
         Vec::new()
     };
+    let entry = entry.or_else(|| {
+        dictionary::sure_correction(&term, &suggestions).and_then(|word| dictionary::lookup(&word))
+    });
     (term, entry, suggestions)
 }
 
@@ -676,6 +680,25 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
                 stick_bottom: false,
             })
             .child(entry_view(entry, scale, p))
+    } else if !HAS_DICTIONARY_APP
+        && s.use_latest
+        && (term.is_empty() || s.dict.not_found())
+        && !launch_search::stardict::any_installed()
+    {
+        centered_message(
+            "dict-none-installed",
+            "No dictionary installed".to_owned(),
+            if cfg!(target_os = "windows") {
+                "Put a StarDict dictionary (.ifo, .idx and .dict files) in \
+                 %APPDATA%\\Launch\\stardict\\dic. It works right away, no restart needed."
+            } else {
+                "On Arch, install stardict-wordnet from the AUR (English). Or put any StarDict \
+                 dictionary (.ifo, .idx and .dict files) in ~/.local/share/stardict/dic. It works \
+                 right away, no restart needed."
+            },
+            scale,
+            p,
+        )
     } else if term.is_empty() {
         centered_message(
             "dict-empty",
@@ -718,6 +741,10 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
         .clone()
         .unwrap_or_else(|| match s.dict.entry() {
             Some(entry) => {
+                // Suggestions next to an entry: it is a corrected spelling's.
+                if !s.dict.suggestions.is_empty() {
+                    return format!("Showing “{}” for “{term}”", entry.headword);
+                }
                 let n = entry.sense_count();
                 format!(
                     "{n} sense{} · {DICTIONARY_SOURCE}",
