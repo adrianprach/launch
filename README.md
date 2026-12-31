@@ -2,7 +2,7 @@
 
 A small, fast launcher written in Rust with [Rune](https://github.com/anomalyco/rune). It runs on macOS, and on Linux (work in progress): Arch + [Hyprland](https://hypr.land/), and Ubuntu/Debian with GNOME. Think Raycast, but local-only: no account, no sync, no telemetry, and it doesn't phone home. It sits at zero CPU when idle and never spawns child processes.
 
-The only network calls are two features you have to turn on yourself: currency rates (from the European Central Bank, plus ExchangeRate-API for the currencies ECB doesn't publish), and Quick AI talking to an endpoint you configure. Both are off by default.
+The only network calls are three features you have to turn on yourself: currency rates (from the European Central Bank, plus ExchangeRate-API for the currencies ECB doesn't publish), Quick AI talking to an endpoint you configure, and asking GitHub once a day whether a newer Launch is out. All are off by default.
 
 MIT licensed.
 
@@ -162,6 +162,12 @@ If pacman reports `404` for some packages, your package list is out of date: run
 
 Data lives in `~/.local/share/launch`.
 
+### Updates
+
+Turn on **Settings → About → Check for updates** (off by default) and Launch asks GitHub once a day whether a newer release is out. If there is one, the home screen says so: pick **Update**, or **Later** to hide it until the next release. Typing `update` finds it too. Nothing is installed until you pick it.
+
+On Linux, Launch then downloads the release, checks it against GitHub's SHA-256 checksum, replaces its own executable and restarts. The old version stays in `~/.local/share/launch/launch-previous`. Only the program is replaced; run `install.sh` again if you want the newest desktop entry and example files. If Launch can't replace itself (it was installed as a system package, or is a development build), and on macOS and Windows, it opens the release page instead.
+
 ### Windows
 
 Windows 10 (22H2) or 11, x64. Grab the latest `.msi` from [Releases](https://github.com/adrianprach/launch/releases) and run it. It installs for your user only (no admin prompt) into `%LOCALAPPDATA%\Programs\Launch` and adds a Start Menu entry. The installer isn't code-signed yet, so SmartScreen may warn the first time: click **More info → Run anyway**.
@@ -262,8 +268,8 @@ Launch stands on a lot of other people's work. Thank you.
 - [fend](https://github.com/printfn/fend): the calculator and unit conversions.
 - [jiff](https://github.com/BurntSushi/jiff): dates, times and time zones.
 - [emojis](https://github.com/rossmacarthur/emojis): emoji names and categories, from Unicode's data.
-- [ureq](https://github.com/algesten/ureq): the small HTTP client behind currency rates and Quick AI.
-- [image](https://github.com/image-rs/image), [blake3](https://github.com/BLAKE3-team/BLAKE3), [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json).
+- [ureq](https://github.com/algesten/ureq): the small HTTP client behind currency rates, Quick AI and the update check.
+- [image](https://github.com/image-rs/image), [blake3](https://github.com/BLAKE3-team/BLAKE3), [sha2](https://github.com/RustCrypto/hashes), [flate2](https://github.com/rust-lang/flate2-rs), [tar](https://github.com/alexcrichton/tar-rs), [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json).
 - [JetBrains Mono](https://www.jetbrains.com/lp/mono/) for monospaced text, when installed.
 
 **Data and integrations**

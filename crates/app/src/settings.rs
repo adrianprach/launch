@@ -203,7 +203,7 @@ impl SettingsSection {
                 "Accessibility, Input Monitoring and Calendar access, allowed in one pass."
             }
             SettingsSection::Advanced => "Search tuning, formatting and data management.",
-            SettingsSection::About => "Version, privacy guarantees and theme credits.",
+            SettingsSection::About => "Version, updates, privacy guarantees and theme credits.",
         }
     }
 
@@ -379,6 +379,7 @@ impl SettingsSection {
             ],
             SettingsSection::About => &[
                 "about", "version", "privacy", "local", "license", "licenses", "credits", "quit",
+                "update", "updates", "upgrade",
             ],
         }
     }
@@ -466,6 +467,7 @@ impl SettingsSection {
                 "Settings backup",
             ],
             SettingsSection::About => &[
+                "Check for updates",
                 "No network requests",
                 "No telemetry",
                 "No cloud sync",
@@ -4494,7 +4496,7 @@ fn rebind_imported_shortcuts(
     }
 }
 
-fn render_about_section(p: &Palette) -> Vec<El> {
+fn render_about_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     let app_card = row()
         .key("about-app-card")
         .w_full()
@@ -4552,6 +4554,25 @@ fn render_about_section(p: &Palette) -> Vec<El> {
             p,
             |_, tx| tx.quit(),
         ));
+
+    let updates_card = settings_card(
+        "about-updates-card",
+        vec![pref_toggle_row(
+            "toggle-update-checks",
+            "Check for updates",
+            if cfg!(target_os = "linux") {
+                "Asks GitHub once a day whether a newer Launch is out and suggests it in the \
+                 launcher. Nothing is installed until you pick it."
+            } else {
+                "Asks GitHub once a day whether a newer Launch is out and suggests it in the \
+                 launcher, with a link to download it."
+            },
+            s.prefs.update_checks,
+            |prefs| &mut prefs.update_checks,
+            p,
+        )],
+        p,
+    );
 
     let privacy_rows = [
         (
@@ -4630,6 +4651,7 @@ fn render_about_section(p: &Palette) -> Vec<El> {
 
     vec![
         app_card,
+        group("Updates", updates_card, p),
         group("Privacy", privacy_card, p),
         group("Theme credits & licences", credits_card, p),
     ]
@@ -4857,7 +4879,7 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         SettingsSection::Commands => render_commands_section(s, &p),
         SettingsSection::Permissions => permissions_section::render_permissions_section(s, &p),
         SettingsSection::Advanced => render_advanced_section(s, &p),
-        SettingsSection::About => render_about_section(&p),
+        SettingsSection::About => render_about_section(s, &p),
     };
 
     let mut content = col()
@@ -6673,6 +6695,9 @@ mod tests {
         let mut h = Harness::new("about");
         h.open_section(SettingsSection::About);
         assert!(!h.has_key("about-open-launcher"));
+        assert!(!h.rt.state.prefs.update_checks, "off until asked for");
+        h.click("toggle-update-checks");
+        assert!(h.rt.state.prefs.update_checks);
         for label in [
             "No network requests",
             "No telemetry",

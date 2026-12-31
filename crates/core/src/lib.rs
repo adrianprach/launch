@@ -24,7 +24,7 @@ pub use notch::{
     NotchColorVariant, NotchDisplays, NotchItem, NotchOpenOn, NotchPosition, NotchSettings,
     NotchTile, NotchWidget, NotchWithoutNotch,
 };
-pub use release::LAUNCH_RELEASES_URL;
+pub use release::{LAUNCH_LATEST_RELEASE_API, LAUNCH_RELEASES_URL};
 pub use sleep_schedule::{
     KNOWN_BROWSERS, KnownBrowser, MAX_RUN_FIRST_CHARS, MAX_SLEEP_ROUTINES, RoutineAction,
     SleepRoutine, next_routine_id, parse_routine_time, routine_targets_app,
@@ -352,6 +352,8 @@ pub enum Action {
     RevealInFinder(PathBuf),
     OpenSettings,
     QuitLaunch,
+    /// Install the newer Launch the update check found, or open its page.
+    UpdateLaunch,
     ImportFromRaycast,
     SetTheme(ThemeRef),
     CycleTheme,
@@ -1127,9 +1129,11 @@ pub struct UserPrefs {
     pub search_sensitivity: SearchSensitivity,
     pub show_suggestions: bool,
     pub answer_cards: bool,
-    /// Currency conversion in the calculator, from ECB's daily rates. The only feature
-    /// that downloads anything: one small file per ECB working day, when you convert.
+    /// Currency conversion in the calculator, from ECB's daily rates. Downloads
+    /// one small file per ECB working day, when you convert.
     pub currency_conversion: bool,
+    /// Ask GitHub once a day whether a newer Launch is out.
+    pub update_checks: bool,
     pub week_start: WeekStart,
     pub time_format: TimeFormat,
     /// The user's own names for world-clock places.
@@ -1210,6 +1214,7 @@ impl Default for UserPrefs {
             show_suggestions: true,
             answer_cards: true,
             currency_conversion: false,
+            update_checks: false,
             week_start: WeekStart::Monday,
             time_format: TimeFormat::H24,
             place_nicknames: Vec::new(),
@@ -1405,6 +1410,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
     let answer_cards = json_bool(obj, "answer_cards").unwrap_or(defaults.answer_cards);
     let currency_conversion =
         json_bool(obj, "currency_conversion").unwrap_or(defaults.currency_conversion);
+    let update_checks = json_bool(obj, "update_checks").unwrap_or(defaults.update_checks);
     let place_nicknames = obj
         .get("place_nicknames")
         .and_then(|v| serde_json::from_value::<Vec<PlaceNickname>>(v.clone()).ok())
@@ -1498,6 +1504,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         show_suggestions,
         answer_cards,
         currency_conversion,
+        update_checks,
         week_start,
         time_format,
         place_nicknames,
@@ -1560,6 +1567,7 @@ struct SettingsFile<'a> {
     show_suggestions: bool,
     answer_cards: bool,
     currency_conversion: bool,
+    update_checks: bool,
     week_start: WeekStart,
     time_format: TimeFormat,
     #[serde(skip_serializing_if = "<[PlaceNickname]>::is_empty")]
@@ -1660,6 +1668,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         show_suggestions: prefs.show_suggestions,
         answer_cards: prefs.answer_cards,
         currency_conversion: prefs.currency_conversion,
+        update_checks: prefs.update_checks,
         week_start: prefs.week_start,
         time_format: prefs.time_format,
         place_nicknames: &prefs.place_nicknames,
@@ -1975,6 +1984,7 @@ mod prefs_tests {
             show_suggestions: false,
             answer_cards: false,
             currency_conversion: true,
+            update_checks: true,
             week_start: WeekStart::Sunday,
             time_format: TimeFormat::H12,
             place_nicknames: vec![
@@ -2117,6 +2127,7 @@ mod prefs_tests {
         assert!(loaded.show_suggestions);
         assert!(loaded.answer_cards);
         assert!(!loaded.currency_conversion);
+        assert!(!loaded.update_checks);
         assert_eq!(loaded.week_start, WeekStart::Monday);
         assert_eq!(loaded.time_format, TimeFormat::H24);
         assert_eq!(
