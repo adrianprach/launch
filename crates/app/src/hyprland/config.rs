@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use super::{get_options, option_number, query, request, socket};
+use super::{get_options, option_flag, query, request, socket};
 
 /// The config's parse errors; empty when it loaded cleanly (or off Hyprland).
 pub fn errors() -> Vec<String> {
@@ -48,7 +48,7 @@ fn set_config(table: &str) -> Result<(), String> {
 /// Animations on → off, off → on. The new state (`true` = on).
 pub fn toggle_animations() -> Result<bool, String> {
     let [reply] = get_options(["animations:enabled"]);
-    let on = reply.as_deref().and_then(option_number).unwrap_or(1.0) != 0.0;
+    let on = reply.as_deref().and_then(option_flag).unwrap_or(true);
     set_config(&format!("{{ animations = {{ enabled = {} }} }}", !on))?;
     Ok(!on)
 }

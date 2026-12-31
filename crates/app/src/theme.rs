@@ -634,6 +634,10 @@ impl ThemeCache {
     }
 
     fn live_border(&mut self) -> Option<launch_core::theme_file::Rgb> {
+        // Tests bring their own desktop; the Hyprland they run under must not colour it.
+        if cfg!(test) {
+            return None;
+        }
         *self
             .live_border
             .get_or_insert_with(desktop_theme::hyprland_border)

@@ -8,6 +8,9 @@
 # From a clone:
 #   ./packaging/linux/install.sh
 #
+# From a release tarball (has a prebuilt `launch` at its top; nothing is compiled):
+#   ./packaging/linux/install.sh
+#
 # Env:
 #   LAUNCH_PREFIX   install root (default: ~/.local)
 #   LAUNCH_REPO     git URL (default: https://github.com/adrianprach/launch.git)
@@ -30,10 +33,12 @@ SHARE_LAUNCH="$PREFIX/share/launch"
 REPO_URL="${LAUNCH_REPO:-https://github.com/adrianprach/launch.git}"
 REPO_REF="${LAUNCH_REF:-main}"
 PATH_MARKER="# Added by the Launch installer"
-# What the printed binds run: plain `launch` when the bin dir was already on PATH, else
-# its full path (Hyprland and GNOME shortcuts don't read shell startup files).
-LAUNCH_CMD="launch"
+# What the binds and shortcuts run: always the full path. Hyprland and GNOME don't read shell
+# startup files, so the bin dir being on this shell's PATH says nothing about theirs.
+LAUNCH_CMD="$BIN_DIR/launch"
 PATH_NOTE=""
+# Set when this script runs from a release tarball: its folder, with a prebuilt `launch`.
+PREBUILT_DIR=""
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -85,12 +90,11 @@ install_deps() {
 
 install_deps_pacman() {
     need_cmd pacman
-    # clang/pkgconf/openssl/wayland-protocols: Rust + native-tls + wl-clipboard-rs.
+    # clang/pkgconf/openssl/wayland-protocols (build): Rust + native-tls + wl-clipboard-rs.
     # wayland/libxkbcommon/mesa: Rune. xdg-desktop-portal-gtk: Settings → Data folder
     # (xdph has no file chooser). pipewire-pulse: notch volume over PulseAudio protocol.
     local wanted=(
-        base-devel git curl clang pkgconf openssl wayland-protocols
-        wayland libxkbcommon mesa vulkan-icd-loader fontconfig
+        openssl wayland libxkbcommon mesa vulkan-icd-loader fontconfig
         dbus xdg-desktop-portal xdg-desktop-portal-gtk
         xdg-desktop-portal-hyprland
         pipewire pipewire-pulse
@@ -98,7 +102,10 @@ install_deps_pacman() {
     )
     # A Rust toolchain from anywhere (rustup.rs, the `rust` package) is fine; only add
     # rustup when there's none, since it conflicts with the `rust` package.
-    command -v cargo >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1 || wanted+=(rustup)
+    if [[ -z "$PREBUILT_DIR" ]]; then
+        wanted+=(base-devel git curl clang pkgconf wayland-protocols)
+        command -v cargo >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1 || wanted+=(rustup)
+    fi
 
     # Only what's missing: `pacman -T` prints the ones not installed.
     local missing=()
@@ -142,8 +149,7 @@ install_deps_apt() {
     # Rune. xdg-desktop-portal-gnome/-gtk: shortcuts, file chooser, OpenURI (links).
     # pipewire-pulse: sound over the PulseAudio protocol.
     local wanted=(
-        build-essential git curl ca-certificates clang pkg-config libssl-dev
-        wayland-protocols libwayland-dev libxkbcommon-dev libfontconfig-dev libdbus-1-dev
+        ca-certificates libssl3t64 libwayland-client0 libxkbcommon0 libfontconfig1 libdbus-1-3
         libvulkan1 mesa-vulkan-drivers libegl1
         xdg-desktop-portal xdg-desktop-portal-gtk
         pipewire-pulse
@@ -153,7 +159,13 @@ install_deps_apt() {
     fi
     # The pinned toolchain needs rustup; Debian's own rustc is too old to build it. Ubuntu
     # 24.04+ and Debian 13+ package rustup; on older releases it comes from rustup.rs.
-    if ! command -v rustup >/dev/null 2>&1; then
+    if [[ -z "$PREBUILT_DIR" ]]; then
+        wanted+=(
+            build-essential git curl clang pkg-config libssl-dev wayland-protocols
+            libwayland-dev libxkbcommon-dev libfontconfig-dev libdbus-1-dev
+        )
+    fi
+    if [[ -z "$PREBUILT_DIR" ]] && ! command -v rustup >/dev/null 2>&1; then
         if apt-cache show rustup >/dev/null 2>&1; then
             wanted+=(rustup)
         else
@@ -195,6 +207,16 @@ ensure_rust() {
     fi
 }
 
+# A release tarball has the repo's layout with a prebuilt `launch` at the top.
+detect_prebuilt() {
+    [[ -z "${LAUNCH_SRC:-}" ]] || return 0
+    local root
+    root="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd || true)"
+    if [[ -n "$root" && -f "$root/launch" && -x "$root/launch" && ! -f "$root/Cargo.toml" ]]; then
+        PREBUILT_DIR="$root"
+    fi
+}
+
 resolve_src() {
     if [[ -n "${LAUNCH_SRC:-}" ]]; then
         SRC="$(cd "$LAUNCH_SRC" && pwd)"
@@ -219,7 +241,7 @@ resolve_src() {
     fi
 }
 
-build_and_install() {
+build() {
     need_cmd cargo
     log "Building launch (release)"
     (
@@ -227,11 +249,14 @@ build_and_install() {
         # Toolchain comes from rust-toolchain.toml.
         cargo build --release -p launch-app
     )
-    local bin="$SRC/target/release/launch"
-    [[ -x "$bin" ]] || die "build produced no binary at $bin"
+    BIN="${CARGO_TARGET_DIR:-$SRC/target}/release/launch"
+    [[ -x "$BIN" ]] || die "build produced no binary at $BIN"
+}
 
+# Installs $BIN and the desktop files from $SRC.
+install_files() {
     mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_512" "$ICON_SCALABLE" "$SHARE_LAUNCH"
-    install -m 755 "$bin" "$BIN_DIR/launch"
+    install -m 755 "$BIN" "$BIN_DIR/launch"
     install -m 644 "$SRC/packaging/linux/dev.launch.app.desktop" \
         "$APP_DIR/dev.launch.app.desktop"
     # Desktop Entry Exec=launch — rewrite to the absolute path we installed.
@@ -249,6 +274,15 @@ build_and_install() {
     if [[ -f "$SRC/packaging/linux/hyprland-binds.example.conf" ]]; then
         install -m 644 "$SRC/packaging/linux/hyprland-binds.example.conf" \
             "$SHARE_LAUNCH/hyprland-binds.example.conf"
+        # `launch` as a command (after `exec,` or `exec-once =`) becomes the full path.
+        sed -i -E "s#(exec, |exec-once = )launch#\\1$LAUNCH_CMD#" \
+            "$SHARE_LAUNCH/hyprland-binds.example.conf"
+    fi
+    if [[ -f "$SRC/packaging/linux/hyprland.example.lua" ]]; then
+        install -m 644 "$SRC/packaging/linux/hyprland.example.lua" \
+            "$SHARE_LAUNCH/hyprland.example.lua"
+        sed -i "s|^local launch = .*|local launch = \"$LAUNCH_CMD\"|" \
+            "$SHARE_LAUNCH/hyprland.example.lua"
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
@@ -269,7 +303,6 @@ on_path() {
 # added twice). New terminals pick it up; the current one needs the printed export.
 ensure_on_path() {
     on_path "$BIN_DIR" && return 0
-    LAUNCH_CMD="$BIN_DIR/launch"
     if [[ "${LAUNCH_NO_PATH:-0}" == "1" ]]; then
         PATH_NOTE="$BIN_DIR isn't on your PATH (LAUNCH_NO_PATH=1, left alone). Run $BIN_DIR/launch or add it yourself."
         return 0
@@ -405,17 +438,15 @@ print_hypr_hint() {
 Installed:
   binary:  $BIN_DIR/launch
   desktop: $APP_DIR/dev.launch.app.desktop
-  binds:   $SHARE_LAUNCH/hyprland-binds.example.conf
+  config:  $SHARE_LAUNCH/hyprland.example.lua (Hyprland 0.57+)
+           $SHARE_LAUNCH/hyprland-binds.example.conf (older)
   data:    \${XDG_DATA_HOME:-\$HOME/.local/share}/launch
 
-Add the binds to your Hyprland config.
+Add the key binds, autostart and window rule to your Hyprland config.
 
 Hyprland 0.57+ (Lua, ~/.config/hypr/hyprland.lua):
 
-  hl.bind("ALT + SPACE", hl.dsp.exec_cmd("$LAUNCH_CMD --toggle"))
-  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd("$LAUNCH_CMD --clipboard"))
-  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd("$LAUNCH_CMD --snippets"))
-  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd("$LAUNCH_CMD --panel"))
+$(sed 's/^/  /' "$SHARE_LAUNCH/hyprland.example.lua")
 
 Older Hyprland (hyprland.conf; window rules in the example file above):
 
@@ -442,10 +473,18 @@ EOF
 
 main() {
     detect_distro || die "this installer supports Arch and Debian/Ubuntu (and their derivatives)"
+    detect_prebuilt
     install_deps
-    ensure_rust
-    resolve_src
-    build_and_install
+    if [[ -n "$PREBUILT_DIR" ]]; then
+        log "Using the prebuilt binary in $PREBUILT_DIR"
+        SRC="$PREBUILT_DIR"
+        BIN="$SRC/launch"
+    else
+        ensure_rust
+        resolve_src
+        build
+    fi
+    install_files
     ensure_on_path
     if is_gnome; then
         setup_gnome

@@ -284,6 +284,8 @@ struct LinuxFacts {
     hyprland: bool,
     /// A compositor key binding (`launch --toggle` …) has reached Launch since it started.
     hotkey_seen: bool,
+    /// The command a key binding should run to reach this Launch.
+    launch_command: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -293,12 +295,14 @@ fn linux_facts() -> LinuxFacts {
             clipboard: true,
             hyprland: true,
             hotkey_seen: false,
+            launch_command: crate::hyprland::launch_command(),
         };
     }
     LinuxFacts {
         clipboard: launch_clipboard::history_supported(),
         hyprland: crate::hyprland::socket().is_some(),
         hotkey_seen: crate::single_instance::command_received(),
+        launch_command: crate::hyprland::launch_command(),
     }
 }
 
@@ -308,22 +312,25 @@ fn linux_facts() -> LinuxFacts {
         clipboard: false,
         hyprland: false,
         hotkey_seen: false,
+        launch_command: "launch".to_owned(),
     }
 }
 
 /// Linux: one row per capability, saying whether it works here and, if not, what would make it.
 fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Vec<El> {
+    let bind_hint = format!(
+        "Bind a key to `{launch} --toggle` in your compositor (also `--clipboard`, \
+         `--snippets`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd({command}))",
+        launch = facts.launch_command,
+        command = serde_json::Value::from(format!("{} --toggle", facts.launch_command)),
+    );
     let hotkey = if facts.hotkey_seen {
         (
             "Your compositor's key binding reaches Launch.",
             ("Working", p.success),
         )
     } else if facts.hyprland {
-        (
-            "Bind a key to `launch --toggle` in your compositor (also `--clipboard`, \
-             `--snippets`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd(\"launch --toggle\"))",
-            ("Not used yet", p.text_muted),
-        )
+        (bind_hint.as_str(), ("Not used yet", p.text_muted))
     } else {
         (
             "GNOME 48 and later ask once to allow Launch's shortcuts. Otherwise add one in \

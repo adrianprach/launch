@@ -102,6 +102,11 @@ pub fn binds() -> Vec<Bind> {
         .unwrap_or_default()
 }
 
+/// `exec_cmd` from `HL.Dispatcher(exec_cmd)`, how Hyprland names a Lua bind's dispatcher.
+fn lua_dispatcher(dispatcher: &str) -> Option<&str> {
+    dispatcher.strip_prefix("HL.Dispatcher(")?.strip_suffix(')')
+}
+
 fn parse_binds(json: &str) -> Vec<Bind> {
     let Ok(serde_json::Value::Array(list)) = serde_json::from_str(json) else {
         return Vec::new();
@@ -118,6 +123,12 @@ fn parse_binds(json: &str) -> Vec<Bind> {
                 d if d.is_empty() => text("handler"),
                 d => d,
             };
+            // Lua binds report `HL.Dispatcher(exec_cmd)` and an internal reference number
+            // instead of the real argument, so there is nothing to show or run.
+            let (dispatcher, arg) = match lua_dispatcher(&dispatcher) {
+                Some(name) => (name.to_owned(), String::new()),
+                None => (dispatcher, text("arg")),
+            };
             Some(Bind {
                 mods: mods_of(
                     b.get("modmask")
@@ -128,7 +139,7 @@ fn parse_binds(json: &str) -> Vec<Bind> {
                 key,
                 description: text("description"),
                 dispatcher,
-                arg: text("arg"),
+                arg,
                 submap: text("submap"),
                 mouse: b.get("mouse").and_then(serde_json::Value::as_bool) == Some(true),
             })
@@ -170,6 +181,18 @@ mod tests {
         assert!(binds[5].mouse);
         assert_eq!(binds[6].keys_label(), "AudioMute");
         assert!(parse_binds("nope").is_empty());
+    }
+
+    #[test]
+    fn lua_binds_show_the_dispatcher_without_its_reference_number() {
+        let binds = parse_binds(
+            r#"[{"modmask": 64, "key": "Return", "description": "", "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "7"},
+                {"modmask": 64, "key": "E", "description": "Files", "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "19"}]"#,
+        );
+        assert_eq!(binds[0].title(), "exec cmd");
+        assert_eq!(binds[0].command(), None);
+        assert_eq!(binds[1].title(), "Files");
+        assert_eq!(binds[1].action_label(), "exec cmd");
     }
 
     #[test]
