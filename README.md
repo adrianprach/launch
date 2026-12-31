@@ -13,6 +13,7 @@ MIT licensed.
 Hit `Option+Space` and start typing.
 
 - **Apps**: fuzzy search, opens on Enter.
+- **System Settings** (macOS): jump straight to a pane or section: `wifi`, `night shift`, `full disk access`, `ssh`.
 - **Calculator**: `20% of 150`, `10 km in miles`, `0xff to bin`, `sqrt(144)`. With currency conversion turned on, `100 usd to eur`, `2m vnd to usd`, `100k dong in usd`, `₹500 to thb` too.
 - **Dates and time**: `next friday`, `days until dec 25`, `in 2h 30m`, `time in tokyo`, `now in london + 14h`, `10am to 5:30pm` (how long between two times). Type `calendar` for a month view.
 - **Dictionary** (Define Word): look a word up in the dictionaries you've enabled in Dictionary.app, offline.

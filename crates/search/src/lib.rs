@@ -6,6 +6,7 @@ pub mod desktop_entries;
 pub mod dictionary;
 pub mod emoji;
 pub mod stardict;
+pub mod system_settings;
 mod timezones;
 pub mod windows_apps;
 

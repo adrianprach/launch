@@ -1526,6 +1526,9 @@ fn merge_items(
     combined.extend(snippet_search_items(snippet_store));
     combined.extend(quicklinks_view::quicklink_search_items(ql_link));
     combined.extend(updates::update_command_items(prefs));
+    if cfg!(any(target_os = "macos", test)) {
+        combined.extend(launch_search::system_settings::items());
+    }
     (app_count, Arc::new(combined))
 }
 
@@ -2162,7 +2165,7 @@ impl Launcher {
         let item = self.items.get(*self.filtered.get(index)?)?;
         matches!(
             item.kind,
-            ItemKind::App | ItemKind::Builtin | ItemKind::SystemCommand
+            ItemKind::App | ItemKind::Builtin | ItemKind::SystemCommand | ItemKind::SystemSetting
         )
         .then_some(item.id.0.as_str())
     }
@@ -5049,6 +5052,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
             let url = url.clone();
             s.open_web_url(&url, tx);
         }
+        Some(Action::OpenSystemSetting(url)) => {
+            s.record_recent(&item.id.0);
+            s.open_web_url(url, tx);
+        }
         Some(Action::CompleteQuery(text_value)) => {
             let text_value = text_value.clone();
             s.complete_query(&text_value, tx);
@@ -5904,6 +5911,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::CreateQuicklink) => "Create Quicklink",
         Some(Action::SearchQuicklinks) => "Search Quicklinks",
         Some(Action::OpenUrl(_)) => "Open in Browser",
+        Some(Action::OpenSystemSetting(_)) => "Open System Settings",
         Some(Action::CompleteQuery(_)) => "Use Bang",
         Some(Action::ToggleCaffeinate) => "Toggle Caffeinate",
         Some(Action::CaffeinateMenu) => "Choose Duration",
@@ -6965,10 +6973,42 @@ fn row_accessory(item: &SearchItem) -> &'static str {
         ItemKind::App => "Application",
         ItemKind::Builtin => "Command",
         ItemKind::SystemCommand => "System",
+        ItemKind::SystemSetting => "Setting",
         ItemKind::Snippet => "Snippet",
         ItemKind::QuickLink => "Quicklink",
         ItemKind::WebSearch => "Web Search",
         _ => "Result",
+    }
+}
+
+/// Glyph and tile colour slot of a System Settings row (icon names from
+/// `launch_search::system_settings`).
+fn setting_glyph(icon: &IconRef) -> (icons::Glyph, usize) {
+    use icons::Glyph;
+    let IconRef::Symbol(name) = icon else {
+        return (Glyph::Gear, 0);
+    };
+    match *name {
+        "network" => (Glyph::Globe, 1),
+        "link" => (Glyph::Link, 1),
+        "power" => (Glyph::Power, 3),
+        "info" => (Glyph::Info, 0),
+        "update" => (Glyph::Download, 0),
+        "calendar" => (Glyph::Calendar, 2),
+        "accessibility" => (Glyph::Eye, 1),
+        "palette" => (Glyph::Palette, 4),
+        "image" => (Glyph::Image, 4),
+        "sparkle" => (Glyph::Sparkle, 4),
+        "display" => (Glyph::Monitor, 1),
+        "brightness" => (Glyph::Sun, 3),
+        "search" => (Glyph::Search, 0),
+        "sound" => (Glyph::Speaker, 2),
+        "moon" => (Glyph::Moon, 4),
+        "lock" => (Glyph::Lock, 0),
+        "privacy" => (Glyph::Shield, 1),
+        "keyboard" => (Glyph::Keyboard, 0),
+        "document" => (Glyph::Document, 0),
+        _ => (Glyph::Gear, 0),
     }
 }
 
@@ -7026,6 +7066,11 @@ fn item_icon(
     }
     if let Some(tile) = quicklinks_view::root_item_tile(item, tile_size, p) {
         return tile;
+    }
+    if item.kind == ItemKind::SystemSetting {
+        let (glyph, tile) = setting_glyph(&item.icon);
+        let (tile_bg, tile_fg) = p.tile_pair(tile);
+        return icons::render_tile_glyph(glyph, tile_size, 6.0, tile_bg, tile_fg);
     }
     if item.kind == ItemKind::Snippet {
         let (tile_bg, tile_fg) = p.tile_pair(4);
@@ -10505,6 +10550,50 @@ mod tests {
         state.query = TextEdit::new("next week");
         state.recompute_filter_sync();
         assert!(state.answer.is_none());
+    }
+
+    #[test]
+    fn system_settings_panes_search_open_and_pin() {
+        let _ = url_open::take_requests();
+        let mut state = test_launcher(apps::sample_apps(), "night shift");
+        assert_eq!(state.picked_app_item().unwrap().id.0, "setting:night-shift");
+        assert_eq!(root_primary_action_label(&state), "Open System Settings");
+        assert_eq!(state.picked_pin_target(), Some("setting:night-shift"));
+
+        // The app itself is still what "system settings" finds, and where Launch has a Lock
+        // Screen command (not on macOS) it stays above the pane.
+        for (query, id) in [
+            ("system settings", "sample:System Settings"),
+            ("lock screen", "system:lock-screen"),
+        ] {
+            if id == "system:lock-screen" && !system_cmd::supported(SystemCommand::LockScreen) {
+                continue;
+            }
+            state.query = TextEdit::new(query);
+            state.recompute_filter_sync();
+            assert_eq!(state.picked_app_item().unwrap().id.0, id, "{query}");
+        }
+
+        state.query = TextEdit::new("wifi");
+        state.recompute_filter_sync();
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| execute_picked(s, tx, false));
+        let opened = url_open::take_requests();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            opened[0].target,
+            launch_quicklinks::OpenTarget::Url(
+                "x-apple.systempreferences:com.apple.wifi-settings-extension".to_owned()
+            )
+        );
+        // It now shows among the recents on the home screen.
+        assert_eq!(rt.state.recents.entries[0].id, "setting:wifi");
     }
 
     #[test]

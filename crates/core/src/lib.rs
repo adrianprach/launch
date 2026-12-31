@@ -352,6 +352,8 @@ pub enum Action {
     OpenQuicklink(String),
     CreateQuicklink,
     SearchQuicklinks,
+    /// Open a macOS System Settings pane by its `x-apple.systempreferences:` link.
+    OpenSystemSetting(String),
     /// Replace the root query with this text (completing a `!bang`).
     CompleteQuery(String),
     /// Toggle Caffeinate with the default duration.
