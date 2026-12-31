@@ -400,8 +400,11 @@ impl SettingsSection {
             SettingsSection::Themes => &[
                 "Theme source",
                 "Match system appearance",
+                "Follow the desktop's colours",
                 "Accent colour",
                 "Icon style",
+                "Background opacity",
+                "Use the desktop's font",
                 "Wallpapers folder",
                 "Theme library",
                 "Themes folder",
@@ -1885,7 +1888,8 @@ fn theme_card(entry: &ThemeEntry, preview: Palette, active: bool, p: &Palette) -
                 .child(
                     text(entry.label.clone())
                         .font(TextStyle::new(11.5, 600.0))
-                        .color(p.text),
+                        .color(p.text)
+                        .truncate(),
                 )
                 .child(meta_row),
         )
@@ -2322,12 +2326,35 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
     ]
 }
 
+/// Linux, while matching the system: whether that means the desktop's colours or a Dark and a
+/// Light theme.
+fn match_desktop_row(s: &SettingsState, p: &Palette) -> Option<El> {
+    (cfg!(target_os = "linux") && s.prefs.match_system_appearance).then(|| {
+        pref_toggle_row(
+            "toggle-match-desktop",
+            "Follow the desktop's colours",
+            "Change with your Hyprland, terminal or GTK theme. Off: pick a Dark and a Light theme",
+            s.prefs.match_desktop_theme,
+            |prefs| &mut prefs.match_desktop_theme,
+            p,
+        )
+    })
+}
+
 /// Linux: how much of Hyprland's own look Launch follows. Nothing elsewhere.
 fn hyprland_theme_rows(s: &SettingsState, p: &Palette) -> Vec<El> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
     vec![
+        pref_toggle_row(
+            "toggle-desktop-font",
+            "Use the desktop's font",
+            "While the theme follows the desktop, text uses your GTK interface font",
+            s.prefs.desktop_font,
+            |prefs| &mut prefs.desktop_font,
+            p,
+        ),
         pref_toggle_row(
             "toggle-hyprland-accent",
             "Hyprland border as accent",
@@ -2407,6 +2434,9 @@ fn choose_wallpaper_folder(st: &mut SettingsState, tx: &mut Tx) {
     }
 }
 
+/// The choices of the "Background opacity" row, in its order.
+const PANEL_OPACITIES: [Option<u8>; 5] = [None, Some(50), Some(70), Some(85), Some(100)];
+
 fn render_themes_section(
     s: &SettingsState,
     available_themes: &[ThemeEntry],
@@ -2474,8 +2504,9 @@ fn render_themes_section(
     }
 
     let match_on = s.prefs.match_system_appearance;
+    let match_desktop = match_on && s.prefs.match_desktop_theme;
     let mut match_controls = row().gap(8.0).center_y();
-    if match_on {
+    if match_on && !match_desktop {
         match_controls = match_controls
             .child(dropdown_trigger_prefixed(
                 "dropdown-theme-dark",
@@ -2542,7 +2573,9 @@ fn render_themes_section(
             ),
             setting_row(
                 "Match system appearance",
-                Some(if match_on {
+                Some(if match_desktop {
+                    "Follows your desktop's own theme".to_owned()
+                } else if match_on {
                     format!("Follows {APPEARANCE_SOURCE} Dark and Light mode")
                 } else {
                     format!("Switch themes with {APPEARANCE_SOURCE} Dark and Light mode")
@@ -2551,6 +2584,10 @@ fn render_themes_section(
                 true,
                 p,
             ),
+        ]
+        .into_iter()
+        .chain(match_desktop_row(s, p))
+        .chain([
             setting_row(
                 "Accent colour",
                 Some("Used for highlights and controls".to_owned()),
@@ -2578,8 +2615,30 @@ fn render_themes_section(
                 true,
                 p,
             ),
-        ]
-        .into_iter()
+            setting_row(
+                "Background opacity",
+                Some(
+                    "How see-through the launcher is. Theme: what the theme or your terminal uses"
+                        .to_owned(),
+                ),
+                segmented_control(
+                    "seg-panel-opacity",
+                    &["Theme", "50%", "70%", "85%", "100%"],
+                    PANEL_OPACITIES
+                        .iter()
+                        .position(|o| *o == s.prefs.panel_opacity)
+                        .unwrap_or(0),
+                    true,
+                    p,
+                    |st, idx, tx| {
+                        st.prefs.panel_opacity = PANEL_OPACITIES[idx];
+                        sync_prefs_and_launcher(st, tx);
+                    },
+                ),
+                true,
+                p,
+            ),
+        ])
         .chain(hyprland_theme_rows(s, p))
         .collect(),
         p,
@@ -6580,6 +6639,10 @@ mod tests {
         assert!(h.has_key("theme-light"));
 
         h.click("toggle-match-system");
+        if cfg!(target_os = "linux") {
+            assert!(!h.has_key("dropdown-theme-dark"));
+            h.click("toggle-match-desktop");
+        }
         assert!(h.has_key("dropdown-theme-dark"));
         assert!(h.has_key("dropdown-theme-light"));
         h.click("dropdown-theme-light");

@@ -192,7 +192,7 @@ pub fn render_snippets_view(s: &Launcher, _system_dark: bool, p: &Palette) -> El
         .h_full()
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(p.bg)
+        .fill(p.panel)
         .border(1.0, p.border)
         .child(body);
 

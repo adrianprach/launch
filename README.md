@@ -29,7 +29,7 @@ Hit `Option+Space` and start typing.
 - **Caffeinate**: keep the Mac awake for a while.
 - **Virtual notch**: status, toasts, volume and brightness, and a now-playing card for Music, Spotify and YouTube Music in a browser, drawn around the camera notch.
 
-It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. You can bring over snippets and quicklinks from Raycast's JSON exports.
+It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. On Linux, **Match system appearance** follows your desktop's own colours and changes with them: a palette in your Hyprland config, pywal, your terminal, GTK and others. It also takes your GTK font and your terminal's background opacity. You can bring over snippets and quicklinks from Raycast's JSON exports.
 
 Everything lives in `~/Library/Application Support/Launch`.
 
@@ -135,7 +135,6 @@ Then:
       center = true,
       pin = true,
       border_size = 0,
-      rounding = 0,
       no_shadow = true,
       no_anim = true,
   })
@@ -247,6 +246,9 @@ Launch stands on a lot of other people's work. Thank you.
 - [Raycast](https://www.raycast.com): the overall launcher model — command list, action panel, snippets, quicklinks, clipboard history — and the JSON export format Launch can import. Launch isn't affiliated with Raycast.
 - [Ghostty](https://ghostty.org) by Mitchell Hashimoto: Launch reads Ghostty's theme and config format, so any Ghostty theme works here.
 - [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme) by enkia: the default theme's palette.
+- [Rosé Pine](https://rosepinetheme.com) and [Catppuccin](https://catppuccin.com): the bundled Rosé Pine and Catppuccin Mocha palettes.
+- [Hyprland](https://hypr.land): the cyan-to-green border behind the Hypr Aurora theme.
+- [Orchis](https://github.com/vinceliuice/Orchis-theme) by vinceliuice: the GTK theme behind Orchis Dark's colours.
 - [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes): the bundled Adventure palette, and the theme collection Ghostty ships.
 - Night City: a cyberpunk palette in the spirit of CD PROJEKT RED's *Cyberpunk 2077*. Not affiliated.
 - Apple's Dynamic Island: the idea of living status around the camera housing, behind the virtual notch.

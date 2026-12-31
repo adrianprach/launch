@@ -70,14 +70,24 @@ impl ThemeRef {
     pub const GRAPHITE: &'static str = "Graphite";
     pub const LIGHT: &'static str = "Light";
     pub const NIGHT_CITY: &'static str = "NightCity";
+    pub const ROSE_PINE: &'static str = "RosePine";
+    pub const CATPPUCCIN_MOCHA: &'static str = "CatppuccinMocha";
+    /// Hyprland's cyan-to-green border on near-black.
+    pub const HYPR_AURORA: &'static str = "HyprAurora";
+    /// The Orchis Dark GTK theme's black and blue.
+    pub const ORCHIS_DARK: &'static str = "OrchisDark";
     /// Follows the desktop's theme (Omarchy, pywal, terminal colours, Hyprland's border); Linux.
     pub const DESKTOP: &'static str = "Desktop";
-    pub const BUNDLED: [&'static str; 5] = [
+    pub const BUNDLED: [&'static str; 9] = [
         Self::TOKYO_NIGHT,
         Self::ADVENTURE,
         Self::GRAPHITE,
         Self::LIGHT,
         Self::NIGHT_CITY,
+        Self::ROSE_PINE,
+        Self::CATPPUCCIN_MOCHA,
+        Self::HYPR_AURORA,
+        Self::ORCHIS_DARK,
     ];
 
     pub fn new(name: impl Into<String>) -> Self {
@@ -136,6 +146,10 @@ impl ThemeRef {
         match self.0.as_str() {
             Self::TOKYO_NIGHT => "Tokyo Night",
             Self::NIGHT_CITY => "Night City",
+            Self::ROSE_PINE => "Rosé Pine",
+            Self::CATPPUCCIN_MOCHA => "Catppuccin Mocha",
+            Self::HYPR_AURORA => "Hypr Aurora",
+            Self::ORCHIS_DARK => "Orchis Dark",
             other => other,
         }
     }
@@ -1048,6 +1062,9 @@ pub const LAUNCHER_DEFAULT_WIDTH: u32 = 750;
 pub const LAUNCHER_MIN_WIDTH: u32 = 560;
 pub const LAUNCHER_MAX_WIDTH: u32 = 1600;
 
+/// The least opaque the launcher's background gets: text on it has to stay readable.
+pub const MIN_PANEL_OPACITY: u8 = 50;
+
 pub fn clamp_launcher_width(width: u32) -> u32 {
     width.clamp(LAUNCHER_MIN_WIDTH, LAUNCHER_MAX_WIDTH)
 }
@@ -1057,6 +1074,9 @@ pub struct UserPrefs {
     pub theme: ThemeRef,
     pub theme_source: ThemeSource,
     pub match_system_appearance: bool,
+    /// Linux: matching the system means the desktop's own colours (the "Desktop" theme), not
+    /// `theme_dark` / `theme_light`.
+    pub match_desktop_theme: bool,
     pub theme_dark: ThemeRef,
     pub theme_light: ThemeRef,
     pub accent_slot: u8,
@@ -1080,6 +1100,10 @@ pub struct UserPrefs {
     pub window_position: WindowPosition,
     /// The launcher panel's width in points, set by dragging its side edges.
     pub launcher_width: u32,
+    /// The launcher background's opacity in percent; `None` takes the theme's.
+    pub panel_opacity: Option<u8>,
+    /// Linux: while the theme follows the desktop, so does the interface font (GTK's).
+    pub desktop_font: bool,
     pub pop_to_root_secs: u32,
     pub nav_style: NavStyle,
     // Clipboard
@@ -1145,6 +1169,7 @@ impl Default for UserPrefs {
             },
             theme_source: ThemeSource::Launch,
             match_system_appearance: false,
+            match_desktop_theme: cfg!(target_os = "linux"),
             theme_dark: ThemeRef::tokyo_night(),
             theme_light: ThemeRef::light(),
             accent_slot: 4,
@@ -1165,6 +1190,8 @@ impl Default for UserPrefs {
             hyprland_accent: true,
             hyprland_shape: true,
             launcher_width: LAUNCHER_DEFAULT_WIDTH,
+            panel_opacity: None,
+            desktop_font: true,
             window_position: WindowPosition::Cursor,
             pop_to_root_secs: 60,
             nav_style: NavStyle::Arrows,
@@ -1264,6 +1291,9 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         } else {
             defaults.match_system_appearance
         });
+    // Files from before this setting that already matched the system keep their two themes.
+    let match_desktop_theme = json_bool(obj, "match_desktop_theme")
+        .unwrap_or(defaults.match_desktop_theme && !match_system_appearance);
     let theme_dark = json_str(obj, "theme_dark")
         .and_then(ThemeRef::from_id_or_legacy)
         .map(|(t, is_sys)| if is_sys { ThemeRef::tokyo_night() } else { t })
@@ -1320,6 +1350,10 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .and_then(|v| u32::try_from(v).ok())
         .map(clamp_launcher_width)
         .unwrap_or(defaults.launcher_width);
+    let panel_opacity = json_u64(obj, "panel_opacity")
+        .and_then(|v| u8::try_from(v).ok())
+        .map(|v| v.clamp(MIN_PANEL_OPACITY, 100));
+    let desktop_font = json_bool(obj, "desktop_font").unwrap_or(defaults.desktop_font);
     let pop_to_root_secs = json_u64(obj, "pop_to_root_secs")
         .and_then(|v| u32::try_from(v).ok())
         .map(|s| s.min(86_400))
@@ -1425,6 +1459,7 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         theme,
         theme_source,
         match_system_appearance,
+        match_desktop_theme,
         theme_dark,
         theme_light,
         accent_slot,
@@ -1444,6 +1479,8 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         hyprland_shape,
         window_position,
         launcher_width,
+        panel_opacity,
+        desktop_font,
         pop_to_root_secs,
         nav_style,
         clipboard_primary,
@@ -1482,6 +1519,7 @@ struct SettingsFile<'a> {
     theme: &'a str,
     theme_source: &'a str,
     match_system_appearance: bool,
+    match_desktop_theme: bool,
     theme_dark: &'a str,
     theme_light: &'a str,
     accent_slot: u8,
@@ -1501,6 +1539,8 @@ struct SettingsFile<'a> {
     hyprland_shape: bool,
     window_position: WindowPosition,
     launcher_width: u32,
+    panel_opacity: Option<u8>,
+    desktop_font: bool,
     pop_to_root_secs: u32,
     nav_style: NavStyle,
     clipboard_primary: ClipboardPrimaryAction,
@@ -1571,6 +1611,7 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         theme: prefs.theme.as_str(),
         theme_source: prefs.theme_source.id(),
         match_system_appearance: prefs.match_system_appearance,
+        match_desktop_theme: prefs.match_desktop_theme,
         theme_dark: prefs.theme_dark.as_str(),
         theme_light: prefs.theme_light.as_str(),
         accent_slot: prefs.accent_slot.clamp(1, 6),
@@ -1590,6 +1631,8 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         hyprland_shape: prefs.hyprland_shape,
         window_position: prefs.window_position,
         launcher_width: clamp_launcher_width(prefs.launcher_width),
+        panel_opacity: prefs.panel_opacity,
+        desktop_font: prefs.desktop_font,
         pop_to_root_secs: prefs.pop_to_root_secs.min(86_400),
         nav_style: prefs.nav_style,
         clipboard_primary: prefs.clipboard_primary,
@@ -1798,7 +1841,7 @@ mod prefs_tests {
 
     #[test]
     fn theme_ref_registers_night_city() {
-        assert_eq!(ThemeRef::BUNDLED.len(), 5);
+        assert_eq!(ThemeRef::BUNDLED.len(), 9);
         assert!(ThemeRef::BUNDLED.contains(&ThemeRef::NIGHT_CITY));
         assert_eq!(ThemeRef::night_city().as_str(), "NightCity");
         assert_eq!(ThemeRef::night_city().display_name(), "Night City");
@@ -1884,6 +1927,7 @@ mod prefs_tests {
             theme: ThemeRef::night_city(),
             theme_source: ThemeSource::Ghostty,
             match_system_appearance: true,
+            match_desktop_theme: !UserPrefs::default().match_desktop_theme,
             theme_dark: ThemeRef::night_city(),
             theme_light: ThemeRef::light(),
             accent_slot: 6,
@@ -1903,6 +1947,8 @@ mod prefs_tests {
             hyprland_shape: false,
             window_position: WindowPosition::Top,
             launcher_width: 900,
+            panel_opacity: Some(85),
+            desktop_font: false,
             pop_to_root_secs: 300,
             nav_style: NavStyle::Vim,
             clipboard_primary: ClipboardPrimaryAction::Copy,
@@ -1995,6 +2041,27 @@ mod prefs_tests {
         assert_eq!(loaded.clipboard_primary, ClipboardPrimaryAction::Copy);
         assert_eq!(loaded.snippets_primary, ClipboardPrimaryAction::Copy);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_the_desktop_is_off_for_files_that_already_matched_dark_and_light() {
+        let dir = temp_dir("match-desktop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |json: &str| {
+            std::fs::write(dir.join("settings.json"), json).unwrap();
+            load_prefs(&dir).match_desktop_theme
+        };
+        assert!(!load(
+            r#"{"schema_version":2,"match_system_appearance":true}"#
+        ));
+        assert_eq!(
+            load(r#"{"schema_version":2,"match_system_appearance":false}"#),
+            cfg!(target_os = "linux")
+        );
+        assert!(load(
+            r#"{"schema_version":2,"match_system_appearance":true,"match_desktop_theme":true}"#
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

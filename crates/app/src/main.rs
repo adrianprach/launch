@@ -596,6 +596,10 @@ impl ActionPanelState {
     }
 }
 
+/// What Rune's text slots hold at launch.
+const SANS_FAMILY: &str = "Inter";
+const MONO_SLOT: &str = "ui-monospace";
+
 struct ImageLru<K> {
     cap: usize,
     order: VecDeque<K>,
@@ -609,6 +613,11 @@ impl<K: Eq + Hash + Clone> ImageLru<K> {
             order: VecDeque::new(),
             entries: HashMap::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
     }
 
     fn get_or_load(&mut self, key: K, load_fn: impl FnOnce(&K) -> Image) -> Image {
@@ -673,6 +682,10 @@ pub struct Launcher {
     /// While a side edge is dragged: the width and pointer x (screen points) at the press.
     width_drag: Option<(f32, f32)>,
     pub(crate) theme_cache: RefCell<ThemeCache>,
+    /// GTK's font and icon theme, re-read with the theme on each show.
+    gtk_look: RefCell<theme::GtkLook>,
+    /// The icon theme the loaded app icons came from.
+    shown_icon_theme: Option<String>,
     last_system_dark: Cell<bool>,
     /// Linux: Hyprland's window rounding while "Match Hyprland corners and gaps" is on; read
     /// each time the launcher shows (or reused when the live event thread says config hasn't reloaded).
@@ -1776,6 +1789,8 @@ impl Launcher {
             screen_rect: Cell::new(None),
             width_drag: None,
             theme_cache: RefCell::new(ThemeCache::default()),
+            gtk_look: RefCell::default(),
+            shown_icon_theme: None,
             last_system_dark: Cell::new(true),
             hypr_rounding: Cell::new(None),
             #[cfg(target_os = "linux")]
@@ -2333,6 +2348,9 @@ impl Launcher {
         self.pending_system_confirm = None;
         self.root_flash = None;
         self.recheck_theme_on_show();
+        if let Some(tx) = tx.as_deref_mut() {
+            self.apply_desktop_look(tx);
+        }
         let should_reset =
             should_pop_to_root(self.prefs.pop_to_root_secs, self.last_hidden_at, now);
         self.last_hidden_at = None;
@@ -2490,6 +2508,34 @@ impl Launcher {
             self.last_system_dark.get(),
             border,
         );
+        let look = self
+            .theme_cache
+            .borrow()
+            .gtk_look(&self.prefs, &self.data_dir);
+        self.gtk_look.replace(look);
+    }
+
+    /// Takes up the GTK look [`Self::recheck_theme_on_show`] found: its font goes behind every
+    /// window's text (one that isn't installed falls back to Launch's own), and app icons load
+    /// again after an icon theme change. Costs nothing when neither changed.
+    fn apply_desktop_look(&mut self, tx: &mut Tx) {
+        if !cfg!(target_os = "linux") || rune::is_headless() {
+            return;
+        }
+        let look = self.gtk_look.borrow().clone();
+        if look.icon_theme != self.shown_icon_theme {
+            // The cache hands out an icon it still holds by path alone, so it goes too.
+            if let Some(waker) = &self.watcher_waker {
+                self.icon_cache = Some(ImageCache::new(waker.clone()));
+                self.icon_lru.borrow_mut().clear();
+            }
+            self.shown_icon_theme = look.icon_theme;
+        }
+        let sans = match look.font {
+            Some(font) => format!("\"{font}\", {SANS_FAMILY}"),
+            None => SANS_FAMILY.to_owned(),
+        };
+        tx.set_font_families(sans, MONO_SLOT);
     }
 
     pub(crate) fn toggle_action_panel(&mut self, tx: &mut Tx) {
@@ -2701,9 +2747,14 @@ impl Launcher {
         let commands_changed = self.prefs.commands != prefs.commands
             || self.prefs.notch.night_light_kelvin != prefs.notch.night_light_kelvin;
         #[cfg(target_os = "linux")]
-        let (hypr_look_changed, wallpaper_dir_changed) = (
+        let (desktop_look_changed, wallpaper_dir_changed) = (
             self.prefs.hyprland_accent != prefs.hyprland_accent
-                || self.prefs.hyprland_shape != prefs.hyprland_shape,
+                || self.prefs.hyprland_shape != prefs.hyprland_shape
+                || self.prefs.theme != prefs.theme
+                || self.prefs.theme_source != prefs.theme_source
+                || self.prefs.match_system_appearance != prefs.match_system_appearance
+                || self.prefs.match_desktop_theme != prefs.match_desktop_theme
+                || self.prefs.desktop_font != prefs.desktop_font,
             self.prefs.wallpaper_dir != prefs.wallpaper_dir,
         );
         let ai_retention_changed = self.prefs.ai.retention_days != prefs.ai.retention_days;
@@ -2722,9 +2773,10 @@ impl Launcher {
         }
         #[cfg(target_os = "linux")]
         {
-            if hypr_look_changed {
+            if desktop_look_changed {
                 self.invalidate_hypr_show_cache();
                 self.recheck_theme_on_show();
+                self.apply_desktop_look(tx);
             }
             if wallpaper_dir_changed
                 && self.mode == LauncherMode::Hypr
@@ -4051,6 +4103,10 @@ impl Launcher {
 
     fn apply_theme(&mut self, theme: ThemeRef, tx: &mut Tx) {
         self.prefs.theme = theme.clone();
+        // A theme picked by hand replaces following the system, as in Settings.
+        self.prefs.match_system_appearance = false;
+        self.recheck_theme_on_show();
+        self.apply_desktop_look(tx);
         self.notch.set_theme_prefs(&self.prefs);
         tx.color_motion(tok::motion::CALM);
         if self.persist_prefs {
@@ -4058,6 +4114,7 @@ impl Launcher {
         }
         self.settings.update(move |st, st_tx| {
             st.prefs.theme = theme;
+            st.prefs.match_system_appearance = false;
             st_tx.color_motion(tok::motion::CALM);
         });
     }
@@ -5702,7 +5759,7 @@ pub(crate) fn render_action_bar_with_icon(
                 .px(14.0)
                 .gap(10.0)
                 .center_y()
-                .fill(p.surface)
+                .fill(p.panel_bar)
                 .child(left)
                 .child(
                     row()
@@ -7664,7 +7721,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
             .h(m.collapsed_height())
             .radius(panel_radius)
             .clip_rounded(panel_radius)
-            .fill(p.bg)
+            .fill(p.panel)
             .border(panel_border.0, panel_border.1)
             .child(header);
     }
@@ -7975,7 +8032,7 @@ fn render_root_launcher_view(s: &Launcher, p: &Palette) -> El {
         .h_full()
         .radius(panel_radius)
         .clip_rounded(panel_radius)
-        .fill(p.bg)
+        .fill(p.panel)
         .border(panel_border.0, panel_border.1)
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))
@@ -8956,6 +9013,8 @@ fn main() {
         let n_store = Arc::clone(&note_store);
         let n_window = Arc::clone(&notes_window);
         let n_handle = notes_handle.clone();
+        #[cfg(target_os = "linux")]
+        let ev_notes = notes_handle.clone();
         let n_settings = settings_handle.clone();
 
         let s_ai_ui = if !headless {
@@ -9035,6 +9094,7 @@ fn main() {
                     s.refresh_active_app_if_external();
                     s.close_after_drag = false;
                     s.recheck_theme_on_show();
+                    s.apply_desktop_look(tx);
                     #[cfg(target_os = "linux")]
                     s.save_clipboard_on_open(tx);
                     if !cfg!(test)
@@ -9181,6 +9241,8 @@ fn main() {
                 }
                 let ev_launcher = launcher_handle.clone();
                 let ev_notch = notch_link.clone();
+                let ev_settings = settings_handle.clone();
+                let ev_notes = ev_notes.clone();
                 let events = hyprland::events::listen(move |topic| {
                     use hyprland::events::Topic;
                     match topic {
@@ -9189,6 +9251,8 @@ fn main() {
                             ev_launcher.update(move |s, tx| {
                                 s.invalidate_hypr_show_cache();
                                 s.theme_cache.borrow_mut().invalidate();
+                                s.recheck_theme_on_show();
+                                s.apply_desktop_look(tx);
                                 if s.hypr_config_errors != errors {
                                     s.hypr_config_errors = errors;
                                     s.refresh_items_from_prefs();
@@ -9197,6 +9261,9 @@ fn main() {
                                     tx.instant();
                                 }
                             });
+                            // Settings and Notes stay open across a theme switch.
+                            ev_settings.update(|s, _| s.theme_cache.borrow_mut().invalidate());
+                            ev_notes.update(|s, _| s.theme_cache.borrow_mut().invalidate());
                             ev_notch.on_hypr_config_reloaded();
                         }
                         Topic::Monitors => {

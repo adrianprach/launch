@@ -112,6 +112,8 @@ pub struct GhosttyTheme {
     pub selection_background: Rgb,
     pub selection_foreground: Rgb,
     pub cursor_color: Rgb,
+    /// How opaque the background is, in percent, when the theme says (`background-opacity`).
+    pub opacity: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +186,15 @@ pub struct ThemeColors {
     pub selection_foreground: Option<Rgb>,
     pub cursor: Option<Rgb>,
     pub palette: [Option<Rgb>; 16],
+    pub opacity: Option<u8>,
+}
+
+/// An opacity from 0 to 1 (`0.85`), as terminals write it, in percent.
+pub fn parse_opacity(raw: &str) -> Option<u8> {
+    let value: f32 = raw.trim().parse().ok()?;
+    (0.0..=1.0)
+        .contains(&value)
+        .then(|| (value * 100.0).round() as u8)
 }
 
 impl GhosttyTheme {
@@ -212,6 +223,7 @@ impl GhosttyTheme {
             selection_background: Rgb::new(0x33, 0x46, 0x7c),
             selection_foreground: Rgb::new(0xc0, 0xca, 0xf5),
             cursor_color: Rgb::new(0xc0, 0xca, 0xf5),
+            opacity: None,
         }
     }
 
@@ -232,6 +244,10 @@ impl GhosttyTheme {
                 "selection-background" => &mut colors.selection_background,
                 "selection-foreground" => &mut colors.selection_foreground,
                 "cursor-color" => &mut colors.cursor,
+                "background-opacity" => {
+                    colors.opacity = parse_opacity(val);
+                    continue;
+                }
                 "palette" => {
                     if let Some((slot_raw, color_raw)) = val.split_once('=')
                         && let Ok(slot) = slot_raw.trim().parse::<usize>()
@@ -276,6 +292,7 @@ impl GhosttyTheme {
         };
         theme.selection_foreground = colors.selection_foreground.unwrap_or(theme.foreground);
         theme.cursor_color = colors.cursor.unwrap_or(theme.foreground);
+        theme.opacity = colors.opacity;
         theme
     }
 
