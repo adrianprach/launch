@@ -5,6 +5,8 @@
 //! - Omarchy's current theme (`~/.config/omarchy/current/theme/`): `colors.toml`, else its
 //!   `ghostty.conf` / `kitty.conf` / `alacritty.toml`; the accent from `colors.toml`,
 //!   `walker.css` (`@define-color selected-text`) or `hyprland.conf` (`$activeBorderColor`).
+//! - Hyprland's own config (`~/.config/hypr/hyprland.lua` or `hyprland.conf`), when it or a
+//!   file it loads names a palette (`$base = rgb(…)`, `background = "rgb(…)"`).
 //! - pywal / wallust's pywal-compatible output (`~/.cache/wal/colors.json`).
 //! - base16 schemes: Stylix (`~/.config/stylix/palette.json`) and tinty (its current scheme).
 //! - The terminal's colours: Ghostty, kitty, Alacritty, foot (their XDG config files).
@@ -16,10 +18,13 @@
 //! With "Hyprland border as accent" on, Hyprland's `general:col.active_border` is the accent,
 //! but only when the user set it (`"set": true`), so Hyprland's stock white border never wins.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use launch_core::theme_file::{GhosttyTheme, Rgb, ThemeColors, parse_ghostty_config_theme};
+use launch_core::theme_file::{
+    GhosttyTheme, Rgb, ThemeColors, parse_ghostty_config_theme, parse_opacity,
+};
 
 const MAX_FILE_BYTES: u64 = crate::theme::MAX_THEME_FILE_BYTES;
 const MAX_INCLUDE_DEPTH: u8 = 3;
@@ -53,13 +58,25 @@ impl DesktopEnv {
         self.config_home.join("omarchy/current/theme")
     }
 
-    /// Every file detection may read, so a change to any of them (or a new one appearing)
-    /// can be noticed with a handful of `stat`s.
-    /// Every file any source reads directly, for [`fingerprint`].
-    fn candidate_files(&self) -> Vec<PathBuf> {
+    /// Hyprland's main config: the Lua one when it exists, as Hyprland itself picks.
+    fn hyprland_config(&self) -> PathBuf {
+        let dir = self.config_home.join("hypr");
+        let lua = dir.join("hyprland.lua");
+        if lua.is_file() {
+            lua
+        } else {
+            dir.join("hyprland.conf")
+        }
+    }
+
+    /// Every file any source reads directly, plus the ones a detection `read` (what those
+    /// include), for [`Fingerprint`]: a change to any of them, or a new one appearing, is
+    /// noticed with a handful of `stat`s.
+    fn candidate_files(&self, read: &[FileState]) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = Source::ALL
             .into_iter()
             .flat_map(|source| source.files(self))
+            .chain(read.iter().map(|r| r.path.clone()))
             .collect();
         let mut seen = std::collections::HashSet::new();
         files.retain(|f| seen.insert(f.clone()));
@@ -107,6 +124,7 @@ impl DesktopEnv {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Omarchy,
+    Hyprland,
     Pywal,
     Base16,
     Ghostty,
@@ -122,8 +140,9 @@ pub enum Source {
 
 impl Source {
     /// Every source, in the order plain "Desktop" tries them.
-    pub const ALL: [Source; 12] = [
+    pub const ALL: [Source; 13] = [
         Source::Omarchy,
+        Source::Hyprland,
         Source::Pywal,
         Source::Base16,
         Source::Ghostty,
@@ -140,6 +159,7 @@ impl Source {
     pub fn key(self) -> &'static str {
         match self {
             Source::Omarchy => "omarchy",
+            Source::Hyprland => "hyprland",
             Source::Pywal => "pywal",
             Source::Base16 => "base16",
             Source::Ghostty => "ghostty",
@@ -157,6 +177,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::Omarchy => "Omarchy",
+            Source::Hyprland => "Hyprland",
             Source::Pywal => "pywal",
             Source::Base16 => "base16",
             Source::Ghostty => "Ghostty",
@@ -171,8 +192,8 @@ impl Source {
         }
     }
 
-    /// The files this source reads directly (not what they include), so a change to any of
-    /// them re-resolves the theme.
+    /// The files this source reads directly (not what they include; [`record_reads`] has
+    /// those).
     fn files(self, env: &DesktopEnv) -> Vec<PathBuf> {
         let c = &env.config_home;
         match self {
@@ -185,6 +206,9 @@ impl Source {
                     .collect();
                 files.push(c.join("omarchy/current/theme.name"));
                 files
+            }
+            Source::Hyprland => {
+                vec![c.join("hypr/hyprland.lua"), c.join("hypr/hyprland.conf")]
             }
             Source::Pywal => vec![env.pywal_colors()],
             Source::Base16 => {
@@ -228,25 +252,59 @@ pub struct DesktopTheme {
     pub source: String,
 }
 
-/// What detection depends on: the candidate files (resolved through symlinks, with mtimes)
-/// and Hyprland's border. Compared on each launcher show to decide whether to re-resolve.
+/// A file as detection saw it: its path, what that resolved to through symlinks, its mtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileState {
+    path: PathBuf,
+    real: Option<PathBuf>,
+    modified: Option<SystemTime>,
+}
+
+impl FileState {
+    fn of(path: PathBuf) -> Self {
+        Self {
+            real: std::fs::canonicalize(&path).ok(),
+            modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            path,
+        }
+    }
+}
+
+/// What a detection depended on: its files and Hyprland's border. Checked on each launcher
+/// show to decide whether to detect again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fingerprint {
-    files: Vec<(PathBuf, Option<PathBuf>, Option<SystemTime>)>,
+    files: Vec<FileState>,
     border: Option<Rgb>,
 }
 
-pub fn fingerprint(env: &DesktopEnv, border: Option<Rgb>) -> Fingerprint {
-    let files = env
-        .candidate_files()
-        .into_iter()
-        .map(|path| {
-            let real = std::fs::canonicalize(&path).ok();
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            (path, real, mtime)
-        })
-        .collect();
-    Fingerprint { files, border }
+impl Fingerprint {
+    /// `reads` is what the detection read (from [`record_reads`]), in the state it was read in,
+    /// so a file rewritten while detecting still counts as changed.
+    pub fn new(env: &DesktopEnv, reads: &[FileState], border: Option<Rgb>) -> Self {
+        let files = env
+            .candidate_files(reads)
+            .into_iter()
+            .map(|path| {
+                reads
+                    .iter()
+                    .find(|r| r.path == path)
+                    .cloned()
+                    .unwrap_or_else(|| FileState::of(path))
+            })
+            .collect();
+        Self { files, border }
+    }
+
+    /// Whether nothing it depended on has changed since.
+    pub fn is_current(&self, env: &DesktopEnv, border: Option<Rgb>) -> bool {
+        self.border == border
+            && env
+                .candidate_files(&self.files)
+                .into_iter()
+                .map(FileState::of)
+                .eq(self.files.iter().cloned())
+    }
 }
 
 /// Finds a desktop palette: from `choice`, or the first source found when `None`. `border` is
@@ -266,6 +324,10 @@ pub fn detect(
     }?;
     if border.is_some() {
         found.accent = border;
+    }
+    // Palettes rarely say how see-through the desktop is; the terminal's setting does.
+    if found.theme.opacity.is_none() {
+        found.theme.opacity = terminal_opacity(env);
     }
     Some(found)
 }
@@ -291,6 +353,7 @@ pub fn detect_source(
             detect_terminal(env, source, ghostty_theme)
         }
         Source::Omarchy => detect_omarchy(env, ghostty_theme),
+        Source::Hyprland => detect_hyprland(env),
         Source::Pywal => detect_pywal(env),
         Source::Base16 => detect_base16(env),
         Source::Walker => detect_css(Source::Walker, &walker_files(env)),
@@ -351,6 +414,93 @@ fn detect_omarchy(
     })
 }
 
+/// The palette Hyprland's config names, in the main file or one it loads. Its options alone
+/// (a border colour, a shadow) aren't a palette: a background and a text colour are needed.
+fn detect_hyprland(env: &DesktopEnv) -> Option<DesktopTheme> {
+    let config = env.hyprland_config();
+    let root = config.parent()?.to_owned();
+    let mut vars = Vec::new();
+    hypr_read(&config, &root, &mut vars, 0);
+    let (theme, accent) = theme_from_vars(&vars)?;
+    Some(DesktopTheme {
+        theme,
+        accent,
+        source: Source::Hyprland.label().to_owned(),
+    })
+}
+
+fn hypr_read(path: &Path, root: &Path, vars: &mut Vec<(String, String)>, depth: u8) {
+    let Some(text) = read_small(path) else {
+        return;
+    };
+    let lua = path.extension().is_some_and(|e| e == "lua");
+    for raw_line in text.lines() {
+        let line = if lua {
+            raw_line.split("--").next()
+        } else {
+            raw_line.split('#').next()
+        };
+        let line = line.unwrap_or("").trim();
+        if let Some(files) = hypr_include(line, lua, path.parent().unwrap_or(root), root) {
+            if depth < MAX_INCLUDE_DEPTH
+                && let Some(file) = files.iter().find(|f| f.is_file()).or(files.first())
+            {
+                hypr_read(file, root, vars, depth + 1);
+            }
+            continue;
+        }
+        // Several `name = value` pairs can share a line in a Lua table.
+        for pair in line.split([',', ';', '{', '}']) {
+            if let Some((name, value)) = hypr_var(pair) {
+                vars.retain(|(n, _)| *n != name);
+                vars.push((name, value));
+            }
+        }
+    }
+}
+
+/// The file a config line loads, as the places to look in order: `source = path` (relative to
+/// the file it's in), Lua's `require("a.b")` (relative to the config folder) and
+/// `dofile("path")`. `None` for any other line.
+fn hypr_include(line: &str, lua: bool, dir: &Path, root: &Path) -> Option<Vec<PathBuf>> {
+    if !lua {
+        let (key, value) = line.split_once('=')?;
+        return (key.trim() == "source").then(|| vec![resolve_relative(dir, value)]);
+    }
+    let quoted = |call: &str| {
+        let (_, rest) = line.split_once(call)?;
+        let rest = rest.trim_start().trim_start_matches('(').trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        rest[1..].split(quote).next()
+    };
+    if let Some(module) = quoted("require") {
+        let module = root.join(module.replace('.', "/"));
+        return Some(vec![module.with_extension("lua"), module.join("init.lua")]);
+    }
+    quoted("dofile").map(|path| vec![resolve_relative(root, path)])
+}
+
+/// `$name = colour` (hyprlang) or `name = colour` (Lua: `local name`, `M.name`, `["name"]`),
+/// with `$other` references turned into the `@other` that [`resolve_var`] follows.
+fn hypr_var(pair: &str) -> Option<(String, String)> {
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    let name = name.strip_prefix("local ").unwrap_or(name);
+    let name = name
+        .rsplit('.')
+        .next()?
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '$' | '[' | ']' | '"' | '\''));
+    let value = value.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(other) = value.strip_prefix('$') {
+        return Some((name.to_owned(), format!("@{other}")));
+    }
+    parse_color(value)?;
+    Some((name.to_owned(), value.to_owned()))
+}
+
 fn detect_pywal(env: &DesktopEnv) -> Option<DesktopTheme> {
     let text = read_small(&env.pywal_colors())?;
     Some(DesktopTheme {
@@ -372,6 +522,95 @@ fn detect_terminal(
             source: term.label().to_owned(),
         })
     })
+}
+
+/// The background opacity of the first terminal config that sets one.
+fn terminal_opacity(env: &DesktopEnv) -> Option<u8> {
+    env.terminal_configs()
+        .into_iter()
+        .find_map(|(term, path)| match term {
+            Source::Ghostty => GhosttyTheme::parse(&read_small(&path)?).opacity,
+            Source::Kitty => kitty_colors(&path).opacity,
+            Source::Alacritty => alacritty_colors(&path).opacity,
+            Source::Foot => foot_colors(&read_small(&path)?).opacity,
+            _ => None,
+        })
+}
+
+/// The interface font GTK apps use (`gtk-font-name` in `settings.ini`, as GTK theme pickers
+/// write it), without its style and size: "Cantarell Bold 11" is "Cantarell".
+pub fn gtk_font(env: &DesktopEnv) -> Option<String> {
+    gtk_setting(env, "gtk-font-name").and_then(|font| font_family(&font))
+}
+
+/// The icon theme GTK apps use. Rune reads the same setting when it looks an app's icon up.
+pub fn gtk_icon_theme(env: &DesktopEnv) -> Option<String> {
+    gtk_setting(env, "gtk-icon-theme-name")
+}
+
+fn gtk_setting(env: &DesktopEnv, key: &str) -> Option<String> {
+    ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"]
+        .iter()
+        .find_map(|file| {
+            read_small(&env.config_home.join(file))?
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(k, _)| k.trim() == key)
+                .map(|(_, v)| v.trim().trim_matches('"').to_owned())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// The family of a Pango font description: `FAMILY [STYLE…] [SIZE]`.
+fn font_family(description: &str) -> Option<String> {
+    const STYLES: [&str; 28] = [
+        "thin",
+        "ultra-light",
+        "extra-light",
+        "light",
+        "semi-light",
+        "demi-light",
+        "book",
+        "regular",
+        "normal",
+        "medium",
+        "semi-bold",
+        "demi-bold",
+        "semibold",
+        "bold",
+        "ultra-bold",
+        "extra-bold",
+        "extrabold",
+        "heavy",
+        "black",
+        "roman",
+        "italic",
+        "oblique",
+        "condensed",
+        "semi-condensed",
+        "extra-condensed",
+        "expanded",
+        "semi-expanded",
+        "extra-expanded",
+    ];
+    let first = description.split(',').next()?;
+    let mut words: Vec<&str> = first.split_whitespace().collect();
+    if words
+        .last()
+        .is_some_and(|w| w.trim_end_matches("px").parse::<f32>().is_ok())
+    {
+        words.pop();
+    }
+    while words.len() > 1
+        && words
+            .last()
+            .is_some_and(|w| STYLES.contains(&w.to_ascii_lowercase().as_str()))
+    {
+        words.pop();
+    }
+    // Quotes would end the CSS family list this goes into.
+    let family = words.join(" ").replace(['"', '\''], "");
+    (!family.is_empty()).then_some(family)
 }
 
 /// The colours in a terminal's config file, read the way that terminal reads it.
@@ -524,8 +763,27 @@ pub fn hyprland_border() -> Option<Rgb> {
     None
 }
 
+thread_local! {
+    /// The files [`read_small`] was asked for while [`record_reads`] runs.
+    static READS: RefCell<Option<Vec<FileState>>> = const { RefCell::new(None) };
+}
+
+/// Runs a detection and returns every file it tried to read, found or not. Colours often sit
+/// in an included file (kitty's `include`, CSS `@import`, Hyprland's `source`), which a theme
+/// switcher rewrites without touching the file that includes it.
+pub fn record_reads<T>(detect: impl FnOnce() -> T) -> (T, Vec<FileState>) {
+    READS.set(Some(Vec::new()));
+    let found = detect();
+    (found, READS.take().unwrap_or_default())
+}
+
 /// Reads a config or theme file, skipping anything over [`MAX_FILE_BYTES`].
 pub(crate) fn read_small(path: &Path) -> Option<String> {
+    READS.with_borrow_mut(|reads| {
+        if let Some(reads) = reads {
+            reads.push(FileState::of(path.to_owned()));
+        }
+    });
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
@@ -596,6 +854,7 @@ struct Colors {
     sel_fg: Option<Rgb>,
     cursor: Option<Rgb>,
     palette: [Option<Rgb>; 16],
+    opacity: Option<u8>,
 }
 
 impl Colors {
@@ -609,6 +868,7 @@ impl Colors {
             selection_foreground: self.sel_fg,
             cursor: self.cursor,
             palette,
+            opacity: self.opacity,
         }))
     }
 }
@@ -723,9 +983,13 @@ fn ghostty_colors(
 
 /// kitty's config: `background #hex`, `color0 #hex`, …, following `include` lines.
 fn kitty_theme(path: &Path) -> Option<GhosttyTheme> {
+    kitty_colors(path).into_theme()
+}
+
+fn kitty_colors(path: &Path) -> Colors {
     let mut c = Colors::default();
     kitty_read(path, &mut c, 0);
-    c.into_theme()
+    c
 }
 
 fn kitty_read(path: &Path, c: &mut Colors, depth: u8) {
@@ -753,6 +1017,10 @@ fn parse_kitty_line(line: &str, c: &mut Colors) {
     let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
         return;
     };
+    if k == "background_opacity" {
+        c.opacity = parse_opacity(v);
+        return;
+    }
     let Some(color) = parse_color(v) else {
         return;
     };
@@ -784,9 +1052,13 @@ pub fn parse_kitty_conf(text: &str) -> Option<GhosttyTheme> {
 /// `[colors.cursor]`, `[colors.selection]`, following `import` / `general.import` files first
 /// (the importing file's own colours win).
 fn alacritty_theme(path: &Path) -> Option<GhosttyTheme> {
+    alacritty_colors(path).into_theme()
+}
+
+fn alacritty_colors(path: &Path) -> Colors {
     let mut c = Colors::default();
     alacritty_read(path, &mut c, 0);
-    c.into_theme()
+    c
 }
 
 fn alacritty_read(path: &Path, c: &mut Colors, depth: u8) {
@@ -855,6 +1127,10 @@ fn parse_alacritty_into(text: &str, c: &mut Colors) {
         let Some((k, v)) = toml_kv(line) else {
             continue;
         };
+        if section == "window" && k == "opacity" {
+            c.opacity = parse_opacity(&v);
+            continue;
+        }
         let Some(color) = parse_color(&v) else {
             continue;
         };
@@ -893,6 +1169,10 @@ pub fn parse_alacritty_toml(text: &str) -> Option<GhosttyTheme> {
 /// foot's `foot.ini`: `[colors]` (or foot 1.24's `[colors-dark]`) with `background`,
 /// `foreground`, `regular0…7`, `bright0…7`, `selection-background/foreground`, `cursor`.
 pub fn parse_foot_ini(text: &str) -> Option<GhosttyTheme> {
+    foot_colors(text).into_theme()
+}
+
+fn foot_colors(text: &str) -> Colors {
     let mut c = Colors::default();
     let mut in_colors = false;
     for raw_line in text.lines() {
@@ -912,6 +1192,10 @@ pub fn parse_foot_ini(text: &str) -> Option<GhosttyTheme> {
         };
         let k = k.trim();
         let v = v.split('#').next().unwrap_or("").trim();
+        if k == "alpha" {
+            c.opacity = parse_opacity(v);
+            continue;
+        }
         if k == "cursor" {
             // `cursor=<text> <cursor>`
             c.cursor = v.split_whitespace().nth(1).and_then(parse_color);
@@ -934,7 +1218,7 @@ pub fn parse_foot_ini(text: &str) -> Option<GhosttyTheme> {
             }
         }
     }
-    c.into_theme()
+    c
 }
 
 /// GTK-style `@define-color name value;` lines (walker, waybar, swayosd, mako css).
@@ -1069,6 +1353,17 @@ const SEL_FG_NAMES: &[&str] = &[
     "selected-normal-foreground",
 ];
 
+/// Names for the palette slots Launch draws with (1 red … 6 cyan): terminal numbers, plain
+/// colour names, then Catppuccin's and Rosé Pine's.
+const PALETTE_NAMES: [&[&str]; 6] = [
+    &["color1", "red", "love"],
+    &["color2", "green", "pine"],
+    &["color3", "yellow", "gold"],
+    &["color4", "blue", "foam"],
+    &["color5", "magenta", "purple", "mauve", "iris"],
+    &["color6", "cyan", "teal", "rose"],
+];
+
 /// Resolves a variable, following `@name` / `var(--name)` references.
 fn resolve_var(vars: &[(String, String)], name: &str) -> Option<Rgb> {
     let mut name = name.to_owned();
@@ -1086,13 +1381,18 @@ fn resolve_var(vars: &[(String, String)], name: &str) -> Option<Rgb> {
 fn theme_from_vars(vars: &[(String, String)]) -> Option<(GhosttyTheme, Option<Rgb>)> {
     let first = |names: &[&str]| names.iter().find_map(|n| resolve_var(vars, n));
     let accent = first(ACCENT_NAMES);
+    let mut palette = [None; 16];
+    for (slot, names) in palette[1..].iter_mut().zip(PALETTE_NAMES) {
+        *slot = first(names);
+    }
     let c = Colors {
         bg: first(BG_NAMES),
         fg: first(FG_NAMES),
         sel_bg: accent,
         sel_fg: first(SEL_FG_NAMES),
         cursor: accent,
-        ..Colors::default()
+        palette,
+        opacity: None,
     };
     Some((c.into_theme()?, accent))
 }
@@ -1143,6 +1443,7 @@ pub fn parse_base16(text: &str) -> Option<(GhosttyTheme, Rgb)> {
             b(0xC),
             b(0x7),
         ],
+        opacity: None,
     };
     Some((c.into_theme()?, accent))
 }
@@ -1547,7 +1848,7 @@ mod tests {
 
         // Switching Omarchy themes re-points the symlink, which the fingerprint sees even
         // when the new files carry the same mtimes.
-        let before = fingerprint(&env, None);
+        let before = Fingerprint::new(&env, &[], None);
         let other = env.config_home.join("omarchy/themes/gruvbox");
         write(
             &other.join("ghostty.conf"),
@@ -1555,8 +1856,10 @@ mod tests {
         );
         std::fs::remove_file(env.omarchy_theme_dir()).unwrap();
         std::os::unix::fs::symlink(&other, env.omarchy_theme_dir()).unwrap();
-        assert_ne!(before, fingerprint(&env, None));
-        assert_ne!(fingerprint(&env, None), fingerprint(&env, Some(RED)));
+        assert!(!before.is_current(&env, None));
+        let after = Fingerprint::new(&env, &[], None);
+        assert!(after.is_current(&env, None));
+        assert!(!after.is_current(&env, Some(RED)));
         let found = detect(&env, None, Some(RED), &no_ghostty).unwrap();
         assert_eq!(found.source, "Omarchy · gruvbox");
         assert_eq!(found.accent, Some(RED));
@@ -1583,6 +1886,139 @@ mod tests {
         let found = detect(&env, None, None, &lookup_theme).unwrap();
         assert_eq!(found.source, "pywal");
         assert_eq!(found.theme.background, Rgb::new(0x22, 0x22, 0x22));
+    }
+
+    #[test]
+    fn hyprland_palette_from_sourced_conf() {
+        let (_root, env) = temp_env("hypr-conf");
+        let dir = env.config_home.join("hypr");
+        write(
+            &dir.join("hyprland.conf"),
+            "source = themes/current.conf\ngeneral {\n  col.active_border = $iris\n}\n",
+        );
+        // Rosé Pine's Hyprland file: `0xaarrggbb` values.
+        write(
+            &dir.join("themes/current.conf"),
+            "$base = 0xff191724 # base\n$text = 0xffe0def4\n$love = 0xffeb6f92\n\
+             $iris = 0xffc4a7e7\n$accent = $iris\n",
+        );
+        let found = detect(&env, None, None, &no_ghostty).unwrap();
+        assert_eq!(found.source, "Hyprland");
+        assert_eq!(found.theme.background, Rgb::new(0x19, 0x17, 0x24));
+        assert_eq!(found.theme.foreground, Rgb::new(0xe0, 0xde, 0xf4));
+        assert_eq!(found.theme.palette[1], Rgb::new(0xeb, 0x6f, 0x92));
+        assert_eq!(found.accent, Some(Rgb::new(0xc4, 0xa7, 0xe7)));
+    }
+
+    #[test]
+    fn hyprland_palette_from_lua_modules() {
+        let (_root, env) = temp_env("hypr-lua");
+        let dir = env.config_home.join("hypr");
+        write(
+            &dir.join("hyprland.lua"),
+            "package.loaded[\"core.colors\"] = nil\nrequire(\"core.look\") -- styling\n\
+             -- require(\"core.old\")\n",
+        );
+        write(
+            &dir.join("core/look.lua"),
+            "local c = require('core.colors')\nhl.config({ general = { col = { \
+             active_border = c.blue } } })\n",
+        );
+        write(
+            &dir.join("core/colors.lua"),
+            "local M = { background = \"rgb(1e1e2e)\", foreground = \"rgba(cdd6f4ff)\" }\n\
+             M.blue = \"rgb(89b4fa)\"\n[\"red\"] = 0xfff38ba8,\nreturn M\n",
+        );
+        write(&dir.join("core/old.lua"), "background = \"rgb(ffffff)\"\n");
+        let found = detect(&env, Some(Source::Hyprland), None, &no_ghostty).unwrap();
+        assert_eq!(found.theme.background, Rgb::new(0x1e, 0x1e, 0x2e));
+        assert_eq!(found.theme.foreground, Rgb::new(0xcd, 0xd6, 0xf4));
+        assert_eq!(found.theme.palette[1], Rgb::new(0xf3, 0x8b, 0xa8));
+        assert_eq!(found.theme.palette[4], Rgb::new(0x89, 0xb4, 0xfa));
+    }
+
+    #[test]
+    fn hyprland_options_alone_are_not_a_palette() {
+        let (_root, env) = temp_env("hypr-options");
+        write(
+            &env.config_home.join("hypr/hyprland.lua"),
+            "hl.config({ general = { col = {\n\
+             active_border = { colors = { \"rgba(33ccffee)\", \"rgba(00ff99ee)\" }, angle = 45 },\n\
+             inactive_border = \"rgba(595959aa)\",\n} },\n\
+             decoration = { shadow = { color = 0xee1a1a1a } } })\n",
+        );
+        assert!(detect(&env, None, None, &no_ghostty).is_none());
+    }
+
+    #[test]
+    fn fingerprint_sees_changes_in_included_files() {
+        let (_root, env) = temp_env("includes");
+        let dir = env.config_home.join("kitty");
+        write(&dir.join("kitty.conf"), "include theme.conf\n");
+        let theme = dir.join("theme.conf");
+        write(&theme, "background #282828\nforeground #ebdbb2\n");
+        let (found, read) = record_reads(|| detect(&env, None, None, &no_ghostty));
+        assert!(found.is_some());
+        assert!(read.iter().any(|r| r.path == theme));
+
+        let before = Fingerprint::new(&env, &read, None);
+        assert!(before.is_current(&env, None));
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&theme)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(!before.is_current(&env, None));
+    }
+
+    #[test]
+    fn opacity_comes_from_the_source_else_the_terminal() {
+        let (_root, env) = temp_env("opacity");
+        write(
+            &env.config_home.join("kitty/kitty.conf"),
+            "background #1e1e2e\nforeground #cdd6f4\nbackground_opacity 0.50\n",
+        );
+        let opacity = |source| {
+            let found = detect(&env, source, None, &no_ghostty).unwrap();
+            found.theme.opacity
+        };
+        assert_eq!(opacity(None), Some(50));
+        // A palette in Hyprland's config takes over the colours, not the opacity.
+        write(
+            &env.config_home.join("hypr/hyprland.conf"),
+            "$base = rgb(191724)\n$text = rgb(e0def4)\n",
+        );
+        assert_eq!(opacity(Some(Source::Hyprland)), Some(50));
+
+        assert_eq!(foot_colors("[colors]\nalpha=0.8\n").opacity, Some(80));
+        let mut c = Colors::default();
+        parse_alacritty_into("[window]\nopacity = 0.9\n", &mut c);
+        assert_eq!(c.opacity, Some(90));
+    }
+
+    #[test]
+    fn gtk_font_and_icon_theme() {
+        let (_root, env) = temp_env("gtk-settings");
+        assert_eq!(gtk_font(&env), None);
+        write(
+            &env.config_home.join("gtk-3.0/settings.ini"),
+            "[Settings]\ngtk-icon-theme-name=WhiteSur-dark\n\
+             gtk-font-name=JetBrainsMono Nerd Font Medium 12\n",
+        );
+        assert_eq!(gtk_font(&env).as_deref(), Some("JetBrainsMono Nerd Font"));
+        assert_eq!(gtk_icon_theme(&env).as_deref(), Some("WhiteSur-dark"));
+        for (raw, family) in [
+            ("Cantarell 11", "Cantarell"),
+            ("Noto Sans Bold Italic 10.5", "Noto Sans"),
+            ("Inter, Medium 11", "Inter"),
+            ("Source Sans 3 Regular 11", "Source Sans 3"),
+            ("Ubuntu", "Ubuntu"),
+        ] {
+            assert_eq!(font_family(raw).as_deref(), Some(family), "{raw}");
+        }
+        assert_eq!(font_family(" 12"), None);
     }
 
     #[test]

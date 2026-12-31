@@ -224,7 +224,7 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
         .h_full()
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(p.bg)
+        .fill(p.panel)
         .border(1.0, p.border)
         .child(header)
         .child(el().h(1.0).w_full().fill(p.separator))

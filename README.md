@@ -29,7 +29,7 @@ Hit `Option+Space` and start typing.
 - **Caffeinate**: keep the Mac awake for a while.
 - **Virtual notch**: status, toasts, volume and brightness, and a now-playing card for Music, Spotify and YouTube Music in a browser, drawn around the camera notch.
 
-It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. You can bring over snippets and quicklinks from Raycast's JSON exports.
+It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. On Linux, **Match system appearance** follows your desktop's own colours and changes with them: a palette in your Hyprland config, pywal, your terminal, GTK and others. It also takes your GTK font and your terminal's background opacity. You can bring over snippets and quicklinks from Raycast's JSON exports.
 
 Everything lives in `~/Library/Application Support/Launch`.
 
@@ -102,15 +102,15 @@ Hyprland first.
 
 What the script does:
 
-1. Installs the missing build and runtime packages with `sudo pacman -Syu --needed` (it asks first). Arch doesn't support partial upgrades, so it syncs and upgrades the system too; skipping that on an out-of-date system is what makes mirrors answer 404. Nothing is installed if you already have everything.
-2. Uses your Rust toolchain if you have one, otherwise installs `rustup`. The pinned toolchain comes from `rust-toolchain.toml`.
+1. Installs the missing build and runtime packages with `sudo pacman -S --needed` (it asks first). If updates are already pending it runs `pacman -Syu` instead, because Arch doesn't support partial upgrades. Nothing is installed if you already have everything.
+2. Uses your Rust toolchain if you have one (including one from rustup.rs in `~/.cargo`), otherwise installs `rustup`. The pinned toolchain comes from `rust-toolchain.toml`.
 3. Clones `main` into `~/.cache/launch-src` and builds a release binary (a few minutes the first time).
 4. Installs `~/.local/bin/launch`, the desktop entry `dev.launch.app.desktop` and the icon, then prints the Hyprland binds.
 
 Then:
 
 - If `~/.local/bin` wasn't on your `PATH`, the script adds it to your shell's startup file (`~/.bashrc`, `~/.zshrc` or fish `conf.d`; `LAUNCH_NO_PATH=1` skips this). Open a new terminal before running `launch`. The binds it prints always use the full path, which works whatever `PATH` Hyprland has.
-- Add the key binds, autostart and window rule to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`), the installer prints this with your path filled in and saves it as `~/.local/share/launch/hyprland.example.lua`:
+- Add the key binds, autostart and window rule to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`), the installer saves this with your path filled in, so one line is enough: `dofile(os.getenv("HOME") .. "/.local/share/launch/hyprland.example.lua")`. Or copy what you want from it:
 
   ```lua
   -- The full path, because Hyprland's PATH usually lacks ~/.local/bin.
@@ -135,7 +135,6 @@ Then:
       center = true,
       pin = true,
       border_size = 0,
-      rounding = 0,
       no_shadow = true,
       no_anim = true,
   })
@@ -155,7 +154,7 @@ Run the same line again to update. Settings for the script:
 | `LAUNCH_SRC=/path/to/clone` | Build an existing checkout instead of cloning |
 | `LAUNCH_SKIP_DEPS=1` | Don't install packages (pacman / apt) |
 | `LAUNCH_NO_DESKTOP_SETUP=1` | GNOME: no autostart entry or shortcuts |
-| `LAUNCH_NO_UPGRADE=1` | Arch: install missing packages without upgrading (only if the system is current) |
+| `LAUNCH_NO_UPGRADE=1` | Arch: never upgrade the system, even when updates are pending |
 
 For example: `curl -fsSL …/install.sh | LAUNCH_REF=dev bash`. From a clone: `./packaging/linux/install.sh`.
 
@@ -247,6 +246,9 @@ Launch stands on a lot of other people's work. Thank you.
 - [Raycast](https://www.raycast.com): the overall launcher model — command list, action panel, snippets, quicklinks, clipboard history — and the JSON export format Launch can import. Launch isn't affiliated with Raycast.
 - [Ghostty](https://ghostty.org) by Mitchell Hashimoto: Launch reads Ghostty's theme and config format, so any Ghostty theme works here.
 - [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme) by enkia: the default theme's palette.
+- [Rosé Pine](https://rosepinetheme.com) and [Catppuccin](https://catppuccin.com): the bundled Rosé Pine and Catppuccin Mocha palettes.
+- [Hyprland](https://hypr.land): the cyan-to-green border behind the Hypr Aurora theme.
+- [Orchis](https://github.com/vinceliuice/Orchis-theme) by vinceliuice: the GTK theme behind Orchis Dark's colours.
 - [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes): the bundled Adventure palette, and the theme collection Ghostty ships.
 - Night City: a cyberpunk palette in the spirit of CD PROJEKT RED's *Cyberpunk 2077*. Not affiliated.
 - Apple's Dynamic Island: the idea of living status around the camera housing, behind the virtual notch.
