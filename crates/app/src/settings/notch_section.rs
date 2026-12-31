@@ -69,15 +69,34 @@ const LINUX: bool = cfg!(target_os = "linux");
 const WINDOWS: bool = cfg!(target_os = "windows");
 
 /// A Waybar module that opens the panel (`~/.config/waybar/config.jsonc`).
-pub(crate) const WAYBAR_MODULE: &str = r#""custom/launch": {
+fn waybar_module(launch: &str) -> String {
+    let command = serde_json::Value::from(format!("{launch} --panel"));
+    format!(
+        r#""custom/launch": {{
   "format": "󰀻",
   "tooltip-format": "Launch",
-  "on-click": "launch --panel"
-}"#;
+  "on-click": {command}
+}}"#
+    )
+}
 
 /// A Hyprland (Lua config) binding for the panel.
-pub(crate) const HYPRLAND_PANEL_BIND: &str =
-    r#"hl.bind("SUPER + N", hl.dsp.exec_cmd("launch --panel"))"#;
+fn hyprland_panel_bind(launch: &str) -> String {
+    let command = serde_json::Value::from(format!("{launch} --panel"));
+    format!(r#"hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd({command}))"#)
+}
+
+/// How a bar or key binding should start this Launch.
+fn launch_command() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        crate::hyprland::launch_command()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "launch".to_owned()
+    }
+}
 
 #[cfg(target_os = "linux")]
 pub(super) const ROW_LABELS: &[&str] = &[
@@ -334,6 +353,9 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         p,
     ));
     if LINUX {
+        let launch = launch_command();
+        let module = waybar_module(&launch);
+        let bind = hyprland_panel_bind(&launch);
         main_rows.push(setting_row(
             "Open from your bar",
             Some(
@@ -341,17 +363,22 @@ pub(super) fn render_notch_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                  Waybar module for ~/.config/waybar/config.jsonc"
                     .to_owned(),
             ),
-            super::small_button("notch-copy-waybar", "Copy Waybar module", p, |_, tx| {
-                tx.copy(WAYBAR_MODULE.to_owned());
-            }),
+            super::small_button(
+                "notch-copy-waybar",
+                "Copy Waybar module",
+                p,
+                move |_, tx| {
+                    tx.copy(module.clone());
+                },
+            ),
             true,
             p,
         ));
         main_rows.push(setting_row(
             "Key binding",
-            Some(format!("Hyprland: {HYPRLAND_PANEL_BIND}")),
-            super::small_button("notch-copy-bind", "Copy", p, |_, tx| {
-                tx.copy(HYPRLAND_PANEL_BIND.to_owned());
+            Some(format!("Hyprland: {bind}")),
+            super::small_button("notch-copy-bind", "Copy", p, move |_, tx| {
+                tx.copy(bind.clone());
             }),
             true,
             p,

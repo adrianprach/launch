@@ -79,6 +79,13 @@ curl -fsSL https://raw.githubusercontent.com/adrianprach/launch/main/packaging/l
 
 The old `install-arch.sh` link still works.
 
+That builds from source. To skip the build (x86_64; Arch, Ubuntu 24.04+ or Debian 13+), download `Launch-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/adrianprach/launch/releases) when the release has one, then:
+
+```bash
+tar xzf Launch-*-linux-x86_64.tar.gz
+./Launch-*-linux-x86_64/packaging/linux/install.sh
+```
+
 #### Ubuntu / Debian (GNOME)
 
 Ubuntu 24.04 LTS or later (26.04 recommended), Debian 13 or later, on a Wayland session. The script:
@@ -102,18 +109,40 @@ What the script does:
 
 Then:
 
-- If `~/.local/bin` wasn't on your `PATH`, the script adds it to your shell's startup file (`~/.bashrc`, `~/.zshrc` or fish `conf.d`; `LAUNCH_NO_PATH=1` skips this). Open a new terminal before running `launch`. The binds it prints then use the full path `~/.local/bin/launch`, which works whatever `PATH` Hyprland has.
-- Add the binds to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`):
+- If `~/.local/bin` wasn't on your `PATH`, the script adds it to your shell's startup file (`~/.bashrc`, `~/.zshrc` or fish `conf.d`; `LAUNCH_NO_PATH=1` skips this). Open a new terminal before running `launch`. The binds it prints always use the full path, which works whatever `PATH` Hyprland has.
+- Add the key binds, autostart and window rule to your Hyprland config. On Hyprland 0.57+ (`~/.config/hypr/hyprland.lua`), the installer prints this with your path filled in and saves it as `~/.local/share/launch/hyprland.example.lua`:
 
   ```lua
-  hl.bind("ALT + SPACE", hl.dsp.exec_cmd("launch --toggle"))
-  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd("launch --clipboard"))
-  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd("launch --snippets"))
-  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd("launch --panel"))
+  -- The full path, because Hyprland's PATH usually lacks ~/.local/bin.
+  local launch = os.getenv("HOME") .. "/.local/bin/launch"
+
+  hl.bind("ALT + SPACE", hl.dsp.exec_cmd(launch .. " --toggle"), { description = "Launch" })
+  hl.bind("ALT + SHIFT + V", hl.dsp.exec_cmd(launch .. " --clipboard"), { description = "Launch: clipboard history" })
+  hl.bind("ALT + SHIFT + S", hl.dsp.exec_cmd(launch .. " --snippets"), { description = "Launch: snippets" })
+  hl.bind("ALT + SHIFT + P", hl.dsp.exec_cmd(launch .. " --panel"), { description = "Launch: panel" })
+
+  -- Start with the session.
+  hl.on("hyprland.start", function()
+      hl.exec_cmd(launch)
+  end)
+
+  -- The launcher draws its own rounded panel: float it centred, without Hyprland's border, shadow
+  -- or animation. The title keeps Launch's Settings and Notes windows out of the rule.
+  hl.window_rule({
+      name = "launch-panel",
+      match = { class = "^dev\\.launch\\.app$", title = "^Launch$" },
+      float = true,
+      center = true,
+      pin = true,
+      border_size = 0,
+      rounding = 0,
+      no_shadow = true,
+      no_anim = true,
+  })
   ```
 
   Older `hyprland.conf` syntax is in [packaging/linux/hyprland-binds.example.conf](packaging/linux/hyprland-binds.example.conf).
-- Start `launch &` once (or on login) and press Alt+Space.
+- Start `launch &` once (it starts by itself from the next login) and press Alt+Space.
 
 Optional extras: `hyprpolkitagent` (Shut Down / Restart ask for your password while another session is open), `hyprsunset` (night light), `hyprpaper` (wallpapers), `hyprlock` / `hypridle` (lock screen).
 

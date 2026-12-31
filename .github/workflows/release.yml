@@ -368,3 +368,60 @@ jobs:
               echo "::warning::The Windows release files are unsigned (Windows signing secrets not configured)."
           fi
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber windows-release/*
+
+  # Linux x86_64: a tarball with the binary and the installer that sets it up.
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              build-essential clang pkg-config libssl-dev wayland-protocols libwayland-dev \
+              libxkbcommon-dev libfontconfig-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (lean release feature set)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (with headless tooling feature)
+        run: cargo clippy --workspace --all-targets --features launch-app/tooling -- -D warnings
+      - name: Workspace release tests
+        run: |
+          export LAUNCH_DATA_DIR="$RUNNER_TEMP/launch-test-data"
+          mkdir -p "$LAUNCH_DATA_DIR"
+          cargo test --workspace --release
+      - name: Build and package
+        run: |
+          cargo build --release -p launch-app
+          ./scripts/package-linux.sh
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test -f "target/release/Launch-${GITHUB_REF_NAME#v}-linux-x86_64.tar.gz"
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-linux-release
+          path: |
+            target/release/Launch-*-linux-x86_64.tar.gz
+            target/release/SHA256SUMS-linux.txt
+
+  # Adds the Linux files to the GitHub Release the macOS job created for this tag.
+  linux-publish:
+    needs: [release, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: launch-linux-release
+          path: linux-release
+      - name: Upload Linux files to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber linux-release/*

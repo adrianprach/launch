@@ -371,6 +371,29 @@ fn option_number(reply: &str) -> Option<f32> {
         .ok()
 }
 
+/// An on/off `getoption` reply: `bool` (Hyprland 0.57), or a number in older versions.
+fn option_flag(reply: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_str(reply.trim()).ok()?;
+    v.get("bool")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| option_number(reply).map(|n| n != 0.0))
+}
+
+/// The shell command that runs this Launch from a key binding or bar button: its full path,
+/// because Hyprland's `PATH` usually lacks `~/.local/bin`.
+pub fn launch_command() -> String {
+    if cfg!(test) || rune::is_headless() {
+        return "launch".to_owned();
+    }
+    std::env::current_exe().map_or_else(|_| "launch".to_owned(), |exe| exe_command(&exe))
+}
+
+fn exe_command(exe: &Path) -> String {
+    let path = exe.to_string_lossy();
+    // Linux adds this when an update replaced the file while Launch was running.
+    shell_quote(path.strip_suffix(" (deleted)").unwrap_or(&path))
+}
+
 /// Asks Hyprland to close every window of `pid`, as clicking close would (the app may ask to
 /// save). Whether any window was found.
 pub fn close_windows_of(pid: i32) -> Result<bool, String> {
@@ -478,6 +501,36 @@ mod tests {
             Some(12.0)
         );
         assert_eq!(option_number("not json"), None);
+    }
+
+    #[test]
+    fn flags_parse_bool_and_numeric_replies() {
+        let flag = |value: &str| {
+            option_flag(&format!(
+                r#"{{"option": "animations:enabled", {value}, "set": true }}"#
+            ))
+        };
+        assert_eq!(flag(r#""bool": true"#), Some(true));
+        assert_eq!(flag(r#""bool": false"#), Some(false));
+        assert_eq!(flag(r#""int": 1"#), Some(true));
+        assert_eq!(flag(r#""int": 0"#), Some(false));
+        assert_eq!(option_flag("not json"), None);
+    }
+
+    #[test]
+    fn launch_command_is_the_quoted_full_path() {
+        assert_eq!(
+            exe_command(Path::new("/home/dev/.local/bin/launch")),
+            "/home/dev/.local/bin/launch"
+        );
+        assert_eq!(
+            exe_command(Path::new("/home/dev/.local/bin/launch (deleted)")),
+            "/home/dev/.local/bin/launch"
+        );
+        assert_eq!(
+            exe_command(Path::new("/my apps/launch")),
+            "'/my apps/launch'"
+        );
     }
 
     #[test]

@@ -25,6 +25,47 @@ jobs:
       - name: Workspace release tests
         run: cargo test --workspace --release
 
+  # Linux (x86_64-unknown-linux-gnu): the same checks as macOS, plus the release tarball as an
+  # artifact. Ubuntu 24.04's glibc is the oldest the installer supports.
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              build-essential clang pkg-config libssl-dev wayland-protocols libwayland-dev \
+              libxkbcommon-dev libfontconfig-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check shell scripts
+        run: shellcheck packaging/linux/*.sh scripts/package-linux.sh
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (lean release feature set)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (with headless tooling feature)
+        run: cargo clippy --workspace --all-targets --features launch-app/tooling -- -D warnings
+      - name: Workspace release tests
+        run: |
+          export LAUNCH_DATA_DIR="$RUNNER_TEMP/launch-test-data"
+          mkdir -p "$LAUNCH_DATA_DIR"
+          cargo test --workspace --release
+      - name: Build and package
+        run: |
+          cargo build --release -p launch-app
+          ./scripts/package-linux.sh
+      - name: Upload the Linux tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-linux-x86_64
+          path: target/release/Launch-*-linux-x86_64.tar.gz
+          retention-days: 14
+
   # Windows (x86_64-pc-windows-msvc): the same checks as macOS, plus the release exe as an
   # artifact for testing on a real machine. See docs/windows.md.
   windows:
