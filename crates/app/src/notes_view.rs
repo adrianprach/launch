@@ -405,10 +405,14 @@ impl NotesState {
 
     fn restore_frame(&mut self, tx: &mut Tx) {
         if self.frame_restored {
+            self.bring_on_screen();
             return;
         }
         self.frame_restored = true;
-        let frame = self.lock().window_frame();
+        let frame = self
+            .lock()
+            .window_frame()
+            .map(|f| fit_on_screen(f, &screen_areas()));
         match frame {
             Some(f) => {
                 self.me.place(
@@ -431,6 +435,34 @@ impl NotesState {
                     inset: 32.0,
                 },
             ),
+        }
+    }
+
+    /// Moves the window back into view when the display it was on is gone (or it was left hanging
+    /// off an edge), so its titlebar can always be grabbed.
+    fn bring_on_screen(&mut self) {
+        self.capture_frame();
+        let Some(handle) = self.window_handle() else {
+            return;
+        };
+        let (Some(placement), Some(frame)) = (handle.placement(), self.lock().window_frame())
+        else {
+            return;
+        };
+        let fitted = fit_on_screen(frame, &screen_areas());
+        if (fitted.width, fitted.height) != (frame.width, frame.height) {
+            handle.resize_instant((fitted.width, fitted.height));
+        }
+        if fitted != frame {
+            let scale = if placement.scale > 0.0 {
+                placement.scale as f32
+            } else {
+                1.0
+            };
+            handle.set_position((
+                (fitted.x * scale).round() as i32,
+                (fitted.y * scale).round() as i32,
+            ));
         }
     }
 
@@ -502,6 +534,90 @@ impl NotesState {
 
     fn copy_note(&self, tx: &mut Tx) {
         tx.copy(self.editor.text.clone());
+    }
+}
+
+/// Gap left between the note and a screen edge when it has to be moved back into view.
+const SCREEN_MARGIN: f32 = 12.0;
+
+/// Usable `[x, y, width, height]` of each display (menu bar and taskbar left out) in the same
+/// points as `WindowFrame`, the primary display first. Empty on Linux, where the compositor
+/// places windows.
+fn screen_areas() -> Vec<[f32; 4]> {
+    if cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let mut displays = rune::displays();
+    displays.sort_by_key(|d| !d.primary);
+    #[cfg(target_os = "macos")]
+    let screens = launch_macos_ffi::screens();
+    displays
+        .iter()
+        .map(|d| {
+            let scale = if d.scale > 0.0 { d.scale as f32 } else { 1.0 };
+            let ((x, y), (w, h)) = d.work_area();
+            #[cfg(target_os = "macos")]
+            let top = screens
+                .iter()
+                .find(|s| d.native_id() == Some(rune::NativeDisplayId::MacOS(s.display_id)))
+                .map_or(0.0, |s| s.menu_bar_height);
+            #[cfg(not(target_os = "macos"))]
+            let top = 0.0;
+            [
+                x as f32 / scale,
+                y as f32 / scale + top,
+                w as f32 / scale,
+                h as f32 / scale - top,
+            ]
+        })
+        .collect()
+}
+
+/// `frame` as it is when all of it is on screen. Otherwise nudged fully into the display that
+/// shows most of it, or centred on the primary display when less than half of it shows.
+fn fit_on_screen(frame: WindowFrame, areas: &[[f32; 4]]) -> WindowFrame {
+    let visible = |[x, y, w, h]: [f32; 4]| {
+        let width = (frame.x + frame.width).min(x + w) - frame.x.max(x);
+        let height = (frame.y + frame.height).min(y + h) - frame.y.max(y);
+        width.max(0.0) * height.max(0.0)
+    };
+    let size = frame.width * frame.height;
+    // 1 % of slack for rounding between pixels and points.
+    let shown: f32 = areas.iter().copied().map(visible).sum();
+    let best = areas
+        .iter()
+        .copied()
+        .max_by(|a, b| visible(*a).total_cmp(&visible(*b)));
+    let (Some(best), Some(primary)) = (best, areas.first().copied()) else {
+        return frame;
+    };
+    if shown >= size * 0.99 {
+        return frame;
+    }
+    let nudge = visible(best) >= size * 0.5;
+    let [x, y, w, h] = if nudge { best } else { primary };
+    let width = frame
+        .width
+        .min(w - 2.0 * SCREEN_MARGIN)
+        .max(WindowFrame::MIN_WIDTH);
+    let height = frame
+        .height
+        .min(h - 2.0 * SCREEN_MARGIN)
+        .max(WindowFrame::MIN_HEIGHT);
+    let place = |pos: f32, len: f32, start: f32, span: f32| {
+        let low = start + SCREEN_MARGIN;
+        let wanted = if nudge {
+            pos
+        } else {
+            start + (span - len) / 2.0
+        };
+        wanted.min(start + span - SCREEN_MARGIN - len).max(low)
+    };
+    WindowFrame {
+        x: place(frame.x, width, x, w).round(),
+        y: place(frame.y, height, y, h).round(),
+        width,
+        height,
     }
 }
 
@@ -2429,6 +2545,41 @@ mod tests {
         rt.frame(t);
         assert!(!rt.state.action_panel.open);
         assert!(rt.state.editor.focused);
+    }
+
+    #[test]
+    fn note_left_on_an_unplugged_monitor_comes_back_on_screen() {
+        let laptop = [0.0, 32.0, 1512.0, 950.0];
+        let monitor = [1512.0, 0.0, 1920.0, 1080.0];
+        let frame = |x, y, width, height| WindowFrame {
+            x,
+            y,
+            width,
+            height,
+        };
+
+        // Fine where it is: on the monitor, or across both displays.
+        let far = frame(2400.0, 202.0, 497.0, 532.0);
+        assert_eq!(fit_on_screen(far, &[laptop, monitor]), far);
+        let across = frame(1300.0, 202.0, 497.0, 532.0);
+        assert_eq!(fit_on_screen(across, &[laptop, monitor]), across);
+        // The monitor is gone: centred on the laptop.
+        assert_eq!(
+            fit_on_screen(far, &[laptop]),
+            frame(508.0, 241.0, 497.0, 532.0)
+        );
+        // Only partly off: nudged in, clear of the edge and the menu bar.
+        assert_eq!(
+            fit_on_screen(frame(1200.0, 10.0, 400.0, 400.0), &[laptop]),
+            frame(1100.0, 44.0, 400.0, 400.0)
+        );
+        // Bigger than the screen left: shrunk to fit.
+        assert_eq!(
+            fit_on_screen(frame(1600.0, 0.0, 1800.0, 1070.0), &[laptop]),
+            frame(12.0, 44.0, 1488.0, 926.0)
+        );
+        // Displays unknown: left alone.
+        assert_eq!(fit_on_screen(far, &[]), far);
     }
 
     #[cfg(target_os = "macos")]
