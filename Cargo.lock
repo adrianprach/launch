@@ -1731,6 +1731,8 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pulseaudio",
  "rustix 1.1.6",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "windows",
  "windows-registry",
  "zbus",

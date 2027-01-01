@@ -413,6 +413,15 @@ mod imp {
         }
     }
 
+    /// The built-in panel's backlight, whichever display is the primary one.
+    pub(crate) fn panel_level() -> Option<f32> {
+        wmi_level()
+    }
+
+    pub(crate) fn set_panel_level(level: f32) -> bool {
+        wmi_set(level)
+    }
+
     /// Which backend answered last, so a slider drag doesn't probe the other one every step.
     static LAST: AtomicU8 = AtomicU8::new(NONE);
     const NONE: u8 = 0;
@@ -460,7 +469,7 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{brightness, primary_screen, set_brightness};
+pub(crate) use imp::{brightness, panel_level, primary_screen, set_brightness, set_panel_level};
 
 #[cfg(test)]
 mod tests {

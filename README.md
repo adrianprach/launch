@@ -27,6 +27,7 @@ Hit `Option+Space` and start typing.
 - **System Monitor / Kill Process / Open Ports**: see what's using CPU and memory, quit apps, and find and stop whatever is listening on a port.
 - **Spaces** (with [yabai](https://github.com/koekeishiya/yabai)): your desktops and their windows at a glance, grouped by display. Go to a window or a desktop, send windows between desktops with `Ctrl+1`–`9` or by dragging, and rearrange a desktop's tiling: drag windows beside or onto each other, drag split lines, and rotate, flip or balance.
 - **Caffeinate**: keep the Mac awake for a while.
+- **Displays**: brightness, contrast, gamma and colour temperature of every connected display, built in, with no other app or tool needed. Uses the monitor's own controls (DDC/CI) where they answer, and dims in software where they don't. On Linux the monitor's controls need access to `/dev/i2c-*` (the `i2c-dev` module and the `i2c` group), and the software part needs GNOME or a compositor with `wlr-gamma-control`, such as Hyprland. Intel Macs get the software part only.
 - **Virtual notch**: status, toasts, volume and brightness, and a now-playing card for Music, Spotify and YouTube Music in a browser, drawn around the camera notch.
 
 It also ships with a few themes and can load any Ghostty theme, or follow your Ghostty config. On Linux, **Match system appearance** follows your desktop's own colours and changes with them: a palette in your Hyprland config, pywal, your terminal, GTK and others. It also takes your GTK font and your terminal's background opacity. You can bring over snippets and quicklinks from Raycast's JSON exports.
@@ -241,7 +242,7 @@ Pushing a `v*` tag runs the release workflow. It signs when these repo secrets a
 | `macos-ffi` | the only crate allowed `unsafe`, kept to a short, audited list of system calls |
 | `app` | the UI, Settings window, notch and menu-bar icon, and the yabai socket client behind Spaces (macOS) |
 
-Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` covers notch hover tracking, screen/Space notifications, output volume, read-only CPU/memory and socket counters, Dictionary Services, read-only EventKit, and Accessibility tab titles. Each `unsafe` block carries a `// SAFETY:` comment; [AGENTS.md](AGENTS.md) lists everything that's allowed and why.
+Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` covers notch hover tracking, screen/Space notifications, output volume, read-only CPU/memory and socket counters, Dictionary Services, read-only EventKit, Accessibility tab titles, and display brightness and colour. Each `unsafe` block carries a `// SAFETY:` comment; [AGENTS.md](AGENTS.md) lists everything that's allowed and why.
 
 ## Credits and acknowledgements
 

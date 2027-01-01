@@ -27,6 +27,11 @@
 //! - [`tab_titles`]: Accessibility (`AXUIElementCopyAttributeValue`) reads of another app's
 //!   tab buttons, so the notch can find a browser's YouTube Music tab. Web page content is
 //!   never read. Works from any thread; needs Launch's existing Accessibility permission.
+//! - [`displays`]: brightness, contrast and colour of the connected displays. On macOS: gamma
+//!   tables, a click-through dimming window, `DisplayServices` for Apple panels and DDC/CI over
+//!   `IOAVService` (both private, looked up at run time). On Linux: DDC/CI over `/dev/i2c-*`,
+//!   the kernel backlight, and `wlr-gamma-control` or Mutter's D-Bus interface. On Windows:
+//!   `dxva2` DDC/CI, WMI, `SetDeviceGammaRamp` and a click-through dimming window.
 //! - [`clipboard`] / [`foreground`] (Windows): the clipboard history listener
 //!   (`AddClipboardFormatListener` on a message-only window) and raw clipboard reads, and paste
 //!   into the previous app (`GetForegroundWindow` / `SetForegroundWindow`, token elevation,
@@ -55,6 +60,7 @@
 pub mod clipboard;
 #[cfg(target_os = "macos")]
 mod dictionary;
+pub mod displays;
 #[cfg(target_os = "macos")]
 mod events;
 pub mod foreground;
