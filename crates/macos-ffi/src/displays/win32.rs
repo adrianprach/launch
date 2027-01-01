@@ -477,7 +477,9 @@ fn run_shades(commands: &Receiver<Shade>) {
                             }
                         }
                         None => {
-                            windows.remove(&key).map(destroy);
+                            if let Some(window) = windows.remove(&key) {
+                                destroy(window);
+                            }
                         }
                     }
                 }
@@ -558,7 +560,11 @@ fn shade_window() -> Option<HWND> {
             None,
         )
         .ok()?;
-        let _ = SetPropW(window, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+        let _ = SetPropW(
+            window,
+            w!("NonRudeHWND"),
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        );
         Some(window)
     }
 }
@@ -770,7 +776,11 @@ unsafe extern "system" fn watch_window(
 ) -> LRESULT {
     let woke = msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize;
     if msg == WM_DISPLAYCHANGE || woke {
-        ON_CHANGE.with(|f| f.get().inspect(|f| f()));
+        ON_CHANGE.with(|f| {
+            if let Some(f) = f.get() {
+                f();
+            }
+        });
     }
     // SAFETY: the default procedure, with Windows' own arguments.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
