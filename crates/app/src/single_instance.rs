@@ -27,6 +27,11 @@ pub fn command_received() -> bool {
     COMMAND_RECEIVED.load(Ordering::Acquire)
 }
 
+/// Notes that a key binding Launch added to Hyprland itself fired.
+pub fn mark_command_received() {
+    COMMAND_RECEIVED.store(true, Ordering::Release);
+}
+
 /// What a `launch --…` invocation asks the running instance to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -36,15 +41,18 @@ pub enum Command {
     Clipboard,
     /// Open snippets (`--snippets`).
     Snippets,
+    /// Show or hide the sticky note (`--notes`).
+    Notes,
     /// Open or close the notch panel (`--panel`), for a bar button such as a Waybar module.
     Panel,
 }
 
 impl Command {
-    const ALL: [Command; 4] = [
+    const ALL: [Command; 5] = [
         Command::Toggle,
         Command::Clipboard,
         Command::Snippets,
+        Command::Notes,
         Command::Panel,
     ];
 
@@ -53,6 +61,7 @@ impl Command {
             Command::Toggle => "toggle",
             Command::Clipboard => "clipboard",
             Command::Snippets => "snippets",
+            Command::Notes => "notes",
             Command::Panel => "panel",
         }
     }
@@ -69,7 +78,7 @@ impl Command {
         Some((command, token))
     }
 
-    /// The first `--toggle` / `--clipboard` / `--snippets` / `--panel` among the process arguments.
+    /// The first `--toggle` / `--clipboard` / `--snippets` / `--notes` / `--panel` among the process arguments.
     pub fn from_args<S: AsRef<str>>(args: &[S]) -> Option<Self> {
         args.iter()
             .find_map(|a| a.as_ref().strip_prefix("--").and_then(Self::parse))

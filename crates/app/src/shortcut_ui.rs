@@ -210,6 +210,60 @@ fn is_modifier_key(key: PhysicalKeyCode) -> bool {
     )
 }
 
+/// Binds `next` in Hyprland as well: Wayland gives apps no hotkeys of their own there (the
+/// portal's never fire). A no-op elsewhere.
+#[allow(unused_variables)]
+fn sync_hyprland<S: 'static>(
+    owner: &str,
+    label: &str,
+    handle: &AppHandle<S>,
+    next: Option<&Shortcut>,
+    run: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
+) {
+    #[cfg(target_os = "linux")]
+    match next {
+        Some(shortcut) => {
+            let handle = handle.clone();
+            let run = std::sync::Arc::new(run);
+            crate::hyprland::hotkeys::bind(
+                owner,
+                shortcut,
+                label,
+                std::sync::Arc::new(move || {
+                    let run = std::sync::Arc::clone(&run);
+                    handle.update(move |s, tx| run(s, tx));
+                }),
+            );
+        }
+        None => crate::hyprland::hotkeys::unbind(owner),
+    }
+}
+
+/// Refuses keys the user's Hyprland config already binds: Launch would never get them.
+#[allow(unused_variables)]
+fn check_hyprland(next: Option<&Shortcut>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(shortcut) = next
+        && let Some(owner) = crate::hyprland::hotkeys::conflict(shortcut)
+    {
+        return Err(format!(
+            "{} is already bound in Hyprland ({owner}).",
+            join_keycaps(&shortcut.keycaps())
+        ));
+    }
+    Ok(())
+}
+
+/// Errors from Rune's own registration that don't matter: in tests, and on Hyprland, which binds
+/// the keys itself (`sync_hyprland`) with or without a desktop portal.
+fn tolerated(err: &ShortcutError) -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::hyprland::hotkeys::active() {
+        return true;
+    }
+    matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
+}
+
 type ShortcutAccessFn<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderModel>;
 type ShortcutChangeFn<S> = Rc<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), String>>;
 
@@ -413,11 +467,12 @@ fn rebind_map_entry<K: Eq + std::hash::Hash>(
     {
         return Ok(());
     }
+    check_hyprland(next)?;
 
     let new_binding = if let Some(shortcut) = next {
         match register(shortcut.clone()) {
             Ok(id) => Some((shortcut.clone(), id)),
-            Err(ShortcutError::NotRunning) if cfg!(test) || rune::is_headless() => None,
+            Err(err) if tolerated(&err) => None,
             Err(err) => return Err(format_register_error(handle, &err, Some(shortcut))),
         }
     } else {
@@ -430,7 +485,7 @@ fn rebind_map_entry<K: Eq + std::hash::Hash>(
         if let Some((_, new_id)) = new_binding {
             let _ = handle.unregister_shortcut(new_id);
         }
-        if !(matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())) {
+        if !tolerated(&err) {
             map.insert(key, (old_sc, old_id));
             return Err(format_register_error(handle, &err, next));
         }
@@ -444,15 +499,13 @@ fn rebind_map_entry<K: Eq + std::hash::Hash>(
 
 /// Rebinds a mutex-held `(Shortcut, ShortcutId)` slot without holding the mutex across Rune IPC.
 pub(crate) fn rebind_shortcut_slot<S: 'static>(
+    name: &str,
     handle: &AppHandle<S>,
     slot: &Mutex<Option<(Shortcut, ShortcutId)>>,
     next: Option<&Shortcut>,
-    handler: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
+    handler: impl Fn(&mut S, &mut Tx) + Clone + Send + Sync + 'static,
     unregister_err_msg: &str,
 ) -> Result<(), String> {
-    let tolerate = |err: &ShortcutError| {
-        matches!(err, ShortcutError::NotRunning) && (cfg!(test) || rune::is_headless())
-    };
     if let Some(sc) = next {
         let already_bound = slot
             .lock()
@@ -463,10 +516,11 @@ pub(crate) fn rebind_shortcut_slot<S: 'static>(
             return Ok(());
         }
     }
+    check_hyprland(next)?;
     let new_binding = match next {
-        Some(sc) => match handle.register_shortcut(sc.clone(), handler) {
+        Some(sc) => match handle.register_shortcut(sc.clone(), handler.clone()) {
             Ok(id) => Some((sc.clone(), id)),
-            Err(err) if tolerate(&err) => None,
+            Err(err) if tolerated(&err) => None,
             Err(err) => return Err(format_register_error(handle, &err, Some(sc))),
         },
         None => None,
@@ -474,7 +528,7 @@ pub(crate) fn rebind_shortcut_slot<S: 'static>(
     let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((old_sc, old_id)) = old
         && let Err(err) = handle.unregister_shortcut(old_id)
-        && !tolerate(&err)
+        && !tolerated(&err)
     {
         if let Some((_, new_id)) = new_binding {
             let _ = handle.unregister_shortcut(new_id);
@@ -483,6 +537,7 @@ pub(crate) fn rebind_shortcut_slot<S: 'static>(
         return Err(unregister_err_msg.to_owned());
     }
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = new_binding;
+    sync_hyprland(name, name, handle, next, handler);
     Ok(())
 }
 
@@ -510,7 +565,15 @@ impl ShortcutRegistry {
             AppShortcutSlot::Caffeinate => {
                 handle.register_shortcut(sc, crate::toggle_caffeinate_launcher)
             }
-        })
+        })?;
+        let (label, run): (_, fn(&mut Launcher, &mut Tx)) = match slot {
+            AppShortcutSlot::Launcher => ("Launcher", crate::toggle_launcher),
+            AppShortcutSlot::Clipboard => ("Clipboard history", crate::open_clipboard_launcher),
+            AppShortcutSlot::Snippets => ("Snippets", crate::open_snippets_launcher),
+            AppShortcutSlot::Caffeinate => ("Caffeinate", crate::toggle_caffeinate_launcher),
+        };
+        sync_hyprland(label, label, handle, next, run);
+        Ok(())
     }
 
     pub fn rebind_snippet(
@@ -530,10 +593,26 @@ impl ShortcutRegistry {
                     launcher.trigger_snippet_by_shortcut(&target_id, tx);
                 })
             },
-        )
+        )?;
+        let target_id = snippet_id.to_owned();
+        sync_hyprland(
+            &format!("snippet:{snippet_id}"),
+            "Snippet",
+            handle,
+            next,
+            move |launcher, tx| launcher.trigger_snippet_by_shortcut(&target_id, tx),
+        );
+        Ok(())
     }
 
     pub fn unregister_snippet(&mut self, handle: &AppHandle<Launcher>, snippet_id: &str) {
+        sync_hyprland::<Launcher>(
+            &format!("snippet:{snippet_id}"),
+            "",
+            handle,
+            None,
+            |_, _| {},
+        );
         if let Some((_, old_id)) = self.snippet_ids.remove(snippet_id) {
             let _ = handle.unregister_shortcut(old_id);
         }
@@ -556,10 +635,26 @@ impl ShortcutRegistry {
                     launcher.trigger_command_by_shortcut(&target_id, tx);
                 })
             },
-        )
+        )?;
+        let target_id = command_id.to_owned();
+        sync_hyprland(
+            &format!("command:{command_id}"),
+            command_id.rsplit(':').next().unwrap_or(command_id),
+            handle,
+            next,
+            move |launcher, tx| launcher.trigger_command_by_shortcut(&target_id, tx),
+        );
+        Ok(())
     }
 
     pub fn unregister_command(&mut self, handle: &AppHandle<Launcher>, command_id: &str) {
+        sync_hyprland::<Launcher>(
+            &format!("command:{command_id}"),
+            "",
+            handle,
+            None,
+            |_, _| {},
+        );
         if let Some((_, old_id)) = self.command_ids.remove(command_id) {
             let _ = handle.unregister_shortcut(old_id);
         }
@@ -581,6 +676,65 @@ pub fn format_shortcut_hint(accel: &str) -> String {
 /// ("Ctrl+Space", not "CtrlSpace").
 pub(crate) fn join_keycaps(caps: &[String]) -> String {
     caps.join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+/// Text that names keys by their Mac symbols, in this system's words: `⌘⇧C` stays on macOS and
+/// reads `Ctrl+Shift+C` elsewhere (Launch's ⌘ shortcuts are Ctrl ones there).
+pub(crate) fn key_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") {
+        text.into()
+    } else {
+        key_words(text)
+    }
+}
+
+fn key_words(text: &str) -> std::borrow::Cow<'_, str> {
+    let modifier = |c| match c {
+        '⌘' | '⌃' => Some("Ctrl"),
+        '⌥' => Some("Alt"),
+        '⇧' => Some("Shift"),
+        _ => None,
+    };
+    if !text.contains(|c| c == '⌫' || modifier(c).is_some()) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(word) = modifier(c) {
+            out.push_str(word);
+            if chars.peek().is_some_and(|next| !next.is_whitespace()) {
+                out.push('+');
+            }
+        } else if c == '⌫' {
+            out.push_str("Del");
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// The keycaps of a joined hint (`⌥⇧V`, `Alt+Shift+V`, `Ctrl++`).
+pub(crate) fn split_hint(hint: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        return hint
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(String::from)
+            .collect();
+    }
+    let hint = key_words(hint);
+    let (mods, plus_key) = match hint.strip_suffix("++") {
+        Some(mods) => (mods, true),
+        None => (hint.as_ref(), false),
+    };
+    mods.split('+')
+        .map(str::trim)
+        .filter(|cap| !cap.is_empty())
+        .map(str::to_owned)
+        .chain(plus_key.then(|| "+".to_owned()))
+        .collect()
 }
 
 fn friendly_shortcut_error(error: &ShortcutError, shortcut: Option<&Shortcut>) -> String {
@@ -627,4 +781,26 @@ pub(crate) fn format_register_error<S: 'static>(
         );
     }
     friendly_shortcut_error(error, shortcut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_symbols_become_words_off_the_mac() {
+        assert_eq!(key_words("⌘"), "Ctrl");
+        assert_eq!(key_words("⌘K"), "Ctrl+K");
+        assert_eq!(
+            key_words("Press ⌘⇧C, or ⌥↵."),
+            "Press Ctrl+Shift+C, or Alt+↵."
+        );
+        assert_eq!(key_words("⌘⌫"), "Ctrl+Del");
+        assert_eq!(key_words("Super+K"), "Super+K");
+        if cfg!(not(target_os = "macos")) {
+            assert_eq!(split_hint("Alt+Shift+Space"), ["Alt", "Shift", "Space"]);
+            assert_eq!(split_hint("Ctrl++"), ["Ctrl", "+"]);
+            assert_eq!(split_hint("⌥⇧V"), ["Alt", "Shift", "V"]);
+        }
+    }
 }

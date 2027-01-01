@@ -218,6 +218,17 @@ fn parse_workspaces(reply: &str) -> Vec<Workspace> {
     out
 }
 
+/// The selector of the workspace the user is on.
+pub fn current_workspace() -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&query("j/activeworkspace")?).ok()?;
+    let workspace = Workspace {
+        id: v.get("id")?.as_i64()?,
+        name: v.get("name")?.as_str()?.to_owned(),
+        ..Workspace::default()
+    };
+    Some(workspace.selector())
+}
+
 /// Switches to a workspace (selector from [`Workspace::selector`]).
 pub fn focus_workspace(selector: &str) -> Result<(), String> {
     let socket = socket().ok_or("needs Hyprland")?;

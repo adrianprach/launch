@@ -44,6 +44,8 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 rune = { workspace = true, features = ["dbus", "svg", "native-file-dialog"] }
+# Which key types which character, to match snippet keywords in Hyprland.
+xkbcommon = "0.9"
 
 # Windows: Rune's native Win32 file/folder dialogs (`rfd`).
 [target.'cfg(target_os = "windows")'.dependencies]

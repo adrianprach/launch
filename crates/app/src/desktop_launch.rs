@@ -63,12 +63,16 @@ pub enum Target<'a> {
     Path(PathBuf),
 }
 
-/// Opens a link or file, with the program `app` when it names one on `PATH`.
+/// Opens a link or file with `app`: a `.desktop` file, or a program on `PATH`. Anything else
+/// (a macOS bundle id from an imported quicklink) opens in the default app.
 pub fn open(target: Target<'_>, app: Option<&str>) -> Result<(), String> {
     let text = match &target {
         Target::Url(url) => (*url).to_owned(),
         Target::Path(path) => path.to_string_lossy().into_owned(),
     };
+    if let Some(path) = app.map(Path::new).filter(|a| is_desktop_file(a)) {
+        return open_in_app(path, &text);
+    }
     if crate::hyprland::socket().is_some() {
         return crate::hyprland::run(&crate::hyprland::open_command(&text, app));
     }
@@ -79,6 +83,40 @@ pub fn open(target: Target<'_>, app: Option<&str>) -> Result<(), String> {
         Target::Url(url) => linux_session::open_uri(url, None),
         Target::Path(path) => linux_session::open_path(&path, None),
     }
+}
+
+fn is_desktop_file(path: &Path) -> bool {
+    path.is_absolute() && path.extension().is_some_and(|e| e == "desktop")
+}
+
+/// Has the app at `path` open `target`, through its `Exec` line.
+fn open_in_app(path: &Path, target: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| format!("{} isn't installed", desktop_file_id(path)))?;
+    let entry = DesktopEntry::parse(&text, &locale_fallbacks())
+        .ok_or_else(|| format!("{}: not a desktop entry", path.display()))?;
+    let argv = entry
+        .argv_opening(target)
+        .ok_or_else(|| format!("{}: no Exec line", entry.name))?;
+    let line = argv
+        .iter()
+        .map(|w| launch_search::desktop_entries::shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if entry.terminal {
+        let line = crate::hyprland::in_terminal(&line)
+            .ok_or_else(|| format!("{} needs a terminal, and none was found", entry.name))?;
+        return if crate::hyprland::socket().is_some() {
+            crate::hyprland::run(&line)
+        } else {
+            let argv = ["/bin/sh".to_owned(), "-c".to_owned(), line];
+            linux_session::start_transient(&desktop_file_id(path), &argv, None)
+        };
+    }
+    if crate::hyprland::socket().is_some() {
+        return crate::hyprland::run(&line);
+    }
+    linux_session::start_transient(&desktop_file_id(path), &argv, None)
 }
 
 #[cfg(test)]
@@ -94,5 +132,9 @@ mod tests {
             "org.gnome.Nautilus"
         );
         assert_eq!(desktop_file_id(Path::new("firefox.desktop")), "firefox");
+        assert!(is_desktop_file(Path::new(
+            "/usr/share/applications/a.desktop"
+        )));
+        assert!(!is_desktop_file(Path::new("com.apple.Safari")));
     }
 }

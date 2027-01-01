@@ -723,6 +723,7 @@ impl NotchLink {
         next: Option<&rune::Shortcut>,
     ) -> Result<(), String> {
         crate::shortcut_ui::rebind_shortcut_slot(
+            "Notch panel",
             launcher,
             &self.inner.shortcut,
             next,

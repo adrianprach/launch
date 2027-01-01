@@ -3,15 +3,19 @@
 //! Each list builds [`HyprRow`]s; filtering, keys, the ⌘K panel and rendering are shared.
 //! Headless scenes and tests use sample data, never the running Hyprland.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 
 use rune::{
-    Color, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text,
+    text_input,
 };
 
 use crate::hyprland::windows::{WindowAction, Workspace, workspace_label};
-use crate::hyprland::{self, Client, binds, config, devices, paper, sunset, windows};
+use crate::hyprland::{
+    self, Client, binds, config, devices, options, paper, sunset, thumbs, windows,
+};
 use crate::icons::{Glyph, render_tile_glyph};
 use crate::theme::Palette;
 use crate::{Launcher, LauncherMode, PanelActionId, PanelActionItem, is_cmd_char};
@@ -43,6 +47,8 @@ pub(crate) enum HyprList {
     WindowActions,
     Layouts,
     Wallpapers,
+    /// Hyprland's own options, changed live.
+    Settings,
     ConfigErrors,
 }
 
@@ -55,6 +61,7 @@ impl HyprList {
             HyprList::WindowActions => "Window Actions",
             HyprList::Layouts => "Keyboard Layouts",
             HyprList::Wallpapers => "Wallpapers",
+            HyprList::Settings => "Hyprland Settings",
             HyprList::ConfigErrors => "Hyprland Config",
         }
     }
@@ -67,6 +74,7 @@ impl HyprList {
             HyprList::WindowActions => "Search window actions…",
             HyprList::Layouts => "Search layouts…",
             HyprList::Wallpapers => "Search wallpapers…",
+            HyprList::Settings => "Search Hyprland settings…",
             HyprList::ConfigErrors => "Search config errors…",
         }
     }
@@ -80,7 +88,7 @@ impl HyprList {
             }
             HyprList::Workspaces => matches!(topic, Topic::Workspaces | Topic::Windows),
             HyprList::Layouts => topic == Topic::Layout,
-            HyprList::Binds | HyprList::ConfigErrors => topic == Topic::Config,
+            HyprList::Binds | HyprList::Settings | HyprList::ConfigErrors => topic == Topic::Config,
             HyprList::Wallpapers => false,
         }
     }
@@ -95,7 +103,13 @@ pub(crate) enum RowAction {
     /// Show or hide a scratchpad.
     Special(String),
     Layout(usize),
-    Wallpaper(PathBuf),
+    /// Show an image on the monitors it suits, or on the named ones.
+    Wallpaper(PathBuf, Option<Vec<String>>),
+    NextWallpaper,
+    /// Set a Hyprland option (key, Lua value) and keep it.
+    SetOption(&'static str, String),
+    /// Go back to what the config files say, for one option or all.
+    ResetOption(Option<&'static str>),
     /// A shell command line, run by Hyprland.
     Run(String),
     Copy(String),
@@ -209,6 +223,8 @@ pub(crate) struct HyprUi {
     pub(crate) target: Option<Client>,
     /// Where the list came from, so an event can tell it is stale.
     seen: u64,
+    /// Previews of the wallpapers on screen.
+    thumbs: RefCell<Option<crate::ImageLru<PathBuf>>>,
     /// The previous list, for Esc from Window Actions opened on a picked window.
     back_to: Option<HyprList>,
 }
@@ -268,6 +284,14 @@ impl Source {
             hyprland::monitors().into_iter().map(|m| m.name).collect()
         } else {
             vec!["eDP-1".to_owned()]
+        }
+    }
+
+    fn options(&self) -> Vec<(&'static options::HyprOption, String)> {
+        if self.live {
+            options::current()
+        } else {
+            options::sample()
         }
     }
 
@@ -400,7 +424,7 @@ fn build_rows(
     list: HyprList,
     target: Option<&Client>,
     src: &Source,
-    wallpaper_dir: Option<&std::path::Path>,
+    prefs: &launch_core::UserPrefs,
 ) -> Vec<HyprRow> {
     match list {
         HyprList::Windows => src
@@ -594,33 +618,103 @@ fn build_rows(
                 })
                 .collect()
         }
-        HyprList::Wallpapers => src
-            .wallpapers(wallpaper_dir)
-            .into_iter()
-            .map(|path| {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let folder = path.parent().map(tilde).unwrap_or_default();
-                HyprRow::new(
-                    format!("wp-{}", path.display()),
-                    name,
-                    (
-                        "Set Wallpaper".to_owned(),
-                        RowAction::Wallpaper(path.clone()),
-                    ),
-                )
-                .subtitle(folder)
-                .icon(RowIcon::Glyph(Glyph::Image))
-                .more(
-                    "Copy Path",
-                    RowAction::Copy(path.display().to_string()),
-                    false,
-                )
-                .indexed("")
-            })
-            .collect(),
+        HyprList::Wallpapers => {
+            let monitors = src.monitors();
+            src.wallpapers(prefs.wallpaper_dir.as_deref())
+                .into_iter()
+                .map(|path| {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let folder = path.parent().map(tilde).unwrap_or_default();
+                    let mut r = HyprRow::new(
+                        format!("wp-{}", path.display()),
+                        name,
+                        (
+                            "Set Wallpaper".to_owned(),
+                            RowAction::Wallpaper(path.clone(), None),
+                        ),
+                    )
+                    .subtitle(folder)
+                    .icon(RowIcon::Glyph(Glyph::Image));
+                    if monitors.len() > 1 {
+                        for m in &monitors {
+                            r = r.more(
+                                format!("Set on {m}"),
+                                RowAction::Wallpaper(path.clone(), Some(vec![m.clone()])),
+                                false,
+                            );
+                        }
+                        r = r.more(
+                            "Set on Every Monitor",
+                            RowAction::Wallpaper(path.clone(), Some(monitors.clone())),
+                            false,
+                        );
+                    }
+                    r.more("Next Wallpaper", RowAction::NextWallpaper, false)
+                        .more(
+                            "Copy Path",
+                            RowAction::Copy(path.display().to_string()),
+                            false,
+                        )
+                        .indexed("")
+                })
+                .collect()
+        }
+        HyprList::Settings => {
+            let changed = &prefs.hyprland_options;
+            src.options()
+                .into_iter()
+                .map(|(o, value)| {
+                    let up = o.stepped(&value, true);
+                    let down = o.stepped(&value, false);
+                    let verb = match o.kind {
+                        options::Kind::Toggle if value == "true" => "Turn Off",
+                        options::Kind::Toggle => "Turn On",
+                        options::Kind::Number { .. } => "Increase",
+                        options::Kind::Choice(_) => "Next",
+                    };
+                    let mut r = HyprRow::new(
+                        format!("opt-{}", o.key),
+                        o.title,
+                        (verb.to_owned(), RowAction::SetOption(o.key, up)),
+                    )
+                    .subtitle(o.key)
+                    .icon(RowIcon::Glyph(Glyph::Gear))
+                    .section(o.section);
+                    if changed.contains_key(o.key) {
+                        r = r.badge("Changed");
+                    }
+                    r = r.badge(o.label(&value));
+                    match o.kind {
+                        options::Kind::Toggle => {}
+                        options::Kind::Number { .. } => {
+                            r = r.more("Decrease", RowAction::SetOption(o.key, down), false);
+                        }
+                        options::Kind::Choice(_) => {
+                            r = r.more("Previous", RowAction::SetOption(o.key, down), false);
+                        }
+                    }
+                    r = r.more("Copy as Lua", RowAction::Copy(o.lua_line(&value)), false);
+                    if changed.contains_key(o.key) {
+                        r = r.more(
+                            "Reset to Your Config",
+                            RowAction::ResetOption(Some(o.key)),
+                            false,
+                        );
+                    }
+                    if !changed.is_empty() {
+                        r = r.more(
+                            "Reset All to Your Config",
+                            RowAction::ResetOption(None),
+                            true,
+                        );
+                    }
+                    r.indexed(o.section)
+                })
+                .collect()
+        }
         HyprList::ConfigErrors => {
             let mut rows = vec![
                 HyprRow::new(
@@ -689,9 +783,14 @@ fn context_line(s: &Launcher) -> String {
             if paper::available() || !Source::new().live {
                 plural("1 image", "images")
             } else {
-                "hyprpaper isn't running, so wallpapers can't be set".to_owned()
+                "Neither hyprpaper nor awww is running, so wallpapers can't be set".to_owned()
             }
         }
+        HyprList::Settings => match s.prefs.hyprland_options.len() {
+            0 => "← → change a setting. Your config files stay as they are".to_owned(),
+            1 => "1 setting changed here".to_owned(),
+            n => format!("{n} settings changed here"),
+        },
         HyprList::ConfigErrors => match n.saturating_sub(1) {
             0 => "No config errors".to_owned(),
             1 => "1 config error".to_owned(),
@@ -713,6 +812,7 @@ fn empty_message(s: &Launcher) -> &'static str {
         HyprList::Wallpapers => {
             "No images in ~/Pictures/Wallpapers or the folder chosen in Settings"
         }
+        HyprList::Settings => "Hyprland didn't answer",
         HyprList::ConfigErrors => "No config errors",
     }
 }
@@ -774,12 +874,7 @@ impl Launcher {
     pub(crate) fn reload_hypr_rows(&mut self) {
         let key = picked_row(self).map(|r| r.key.clone());
         let src = Source::new();
-        self.hypr.rows = build_rows(
-            self.hypr.list,
-            self.hypr.target.as_ref(),
-            &src,
-            self.prefs.wallpaper_dir.as_deref(),
-        );
+        self.hypr.rows = build_rows(self.hypr.list, self.hypr.target.as_ref(), &src, &self.prefs);
         self.hypr.seen = self.hypr_revision(self.hypr.list);
         let rows = visible_rows(self);
         self.hypr.picked = key
@@ -832,9 +927,60 @@ impl Launcher {
         }
     }
 
+    /// Sets a Hyprland option now and keeps it for the next start and config reload.
+    fn set_hypr_option(
+        &mut self,
+        key: &str,
+        value: &str,
+        live: bool,
+    ) -> Result<Option<String>, String> {
+        let option = options::option(key).ok_or("Unknown setting")?;
+        if live {
+            options::set(option, value)?;
+        }
+        self.prefs
+            .hyprland_options
+            .insert(key.to_owned(), value.to_owned());
+        self.keep_hypr_options();
+        Ok(None)
+    }
+
+    /// Forgets one changed option, or all, and reloads the config to bring its values back.
+    fn reset_hypr_option(
+        &mut self,
+        key: Option<&str>,
+        live: bool,
+    ) -> Result<Option<String>, String> {
+        match key {
+            Some(key) => {
+                self.prefs.hyprland_options.remove(key);
+            }
+            None => self.prefs.hyprland_options.clear(),
+        }
+        self.keep_hypr_options();
+        if live {
+            // The other changes are set again right away, not only once the event arrives, so
+            // the list reads the final values.
+            config::reload()?;
+            options::reapply();
+        }
+        Ok(Some("Back to your config".to_owned()))
+    }
+
+    fn keep_hypr_options(&mut self) {
+        self.invalidate_hypr_show_cache();
+        options::set_overrides(&self.prefs.hyprland_options);
+        let kept = self.prefs.hyprland_options.clone();
+        self.settings
+            .update(move |st, _| st.prefs.hyprland_options = kept);
+        self.save_prefs_now();
+    }
+
     fn run_hypr_action(&mut self, action: RowAction, tx: &mut Tx) {
         let live = Source::new().live;
         let result: Result<Option<String>, String> = match &action {
+            RowAction::SetOption(key, value) => self.set_hypr_option(key, value, live),
+            RowAction::ResetOption(key) => self.reset_hypr_option(*key, live),
             RowAction::ActionsFor(c) => {
                 self.hypr.back_to = Some(self.hypr.list);
                 self.hypr.list = HyprList::WindowActions;
@@ -861,14 +1007,11 @@ impl Launcher {
             RowAction::Layout(i) => {
                 devices::switch_to(*i).map(|()| Some("Layout switched".to_owned()))
             }
-            RowAction::Wallpaper(path) => paper::set_wallpaper(path).map(|()| {
-                Some(format!(
-                    "Wallpaper set to {}",
-                    path.file_name()
-                        .map(|n| n.to_string_lossy())
-                        .unwrap_or_default()
-                ))
-            }),
+            RowAction::Wallpaper(path, on) => paper::set_wallpaper(path, on.as_deref())
+                .map(|on| Some(format!("Wallpaper set on {}", on.join(", ")))),
+            RowAction::NextWallpaper => {
+                paper::next_wallpaper().map(|()| Some("Next wallpaper".to_owned()))
+            }
             RowAction::ReloadConfig => config::reload().map(|()| {
                 self.hypr_config_errors = config::errors().len();
                 self.invalidate_hypr_show_cache();
@@ -970,12 +1113,14 @@ pub(crate) fn run_quick_command(cmd: launch_core::HyprCommand) -> Result<String,
                 sunset::set_temperature(kelvin).map(|()| format!("Night light on ({kelvin} K)"))
             }
         }
+        HyprCommand::NextWallpaper => paper::next_wallpaper().map(|()| String::new()),
         HyprCommand::SwitchWindows
         | HyprCommand::KeyBindings
         | HyprCommand::Workspaces
         | HyprCommand::WindowActions
         | HyprCommand::KeyboardLayouts
         | HyprCommand::Wallpapers
+        | HyprCommand::Settings
         | HyprCommand::ConfigErrors => Err("Opens a list".to_owned()),
     }
 }
@@ -990,6 +1135,7 @@ pub(crate) fn list_for(cmd: launch_core::HyprCommand) -> Option<HyprList> {
         HyprCommand::WindowActions => HyprList::WindowActions,
         HyprCommand::KeyboardLayouts => HyprList::Layouts,
         HyprCommand::Wallpapers => HyprList::Wallpapers,
+        HyprCommand::Settings => HyprList::Settings,
         HyprCommand::ConfigErrors => HyprList::ConfigErrors,
         _ => return None,
     })
@@ -1030,6 +1176,20 @@ pub(crate) fn execute_hypr_action(s: &mut Launcher, index: usize, tx: &mut Tx) {
     }
 }
 
+/// What → (up) or ← does on a settings row.
+fn arrow_action(r: &HyprRow, up: bool) -> Option<RowAction> {
+    let back = r.more.iter().find_map(|(_, action, _)| match action {
+        RowAction::SetOption(..) => Some(action.clone()),
+        _ => None,
+    });
+    // An on/off switch has one step either way.
+    if up {
+        Some(r.primary.1.clone())
+    } else {
+        back.or_else(|| Some(r.primary.1.clone()))
+    }
+}
+
 // ----- keyboard handling ---------------------------------------------------------------------
 
 pub(crate) fn handle_hypr_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1042,6 +1202,16 @@ pub(crate) fn handle_hypr_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> b
         s.reload_hypr_rows();
         return true;
     }
+    // ← → change the picked setting, while they have no text to move through.
+    if s.hypr.list == HyprList::Settings
+        && s.hypr.query.text.is_empty()
+        && matches!(ev.key, Key::Left | Key::Right)
+    {
+        if let Some(action) = picked_row(s).and_then(|r| arrow_action(r, ev.key == Key::Right)) {
+            s.run_hypr_action(action, tx);
+        }
+        return true;
+    }
     let step = if crate::is_nav_down(ev, s.prefs.nav_style) {
         Some(1)
     } else if crate::is_nav_up(ev, s.prefs.nav_style) {
@@ -1049,6 +1219,30 @@ pub(crate) fn handle_hypr_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> b
     } else {
         None
     };
+    if s.hypr.list == HyprList::Wallpapers {
+        if is_cmd_char(ev, 'n') {
+            s.run_hypr_action(RowAction::NextWallpaper, tx);
+            return true;
+        }
+        let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+        let step = match ev.key {
+            Key::Left if plain => Some(-1),
+            Key::Right if plain => Some(1),
+            _ => step.map(|s| s * WALL_COLS as isize),
+        };
+        if let Some(step) = step {
+            let n = visible_rows(s).len();
+            let next = s.hypr.picked as isize + step;
+            if (0..n as isize).contains(&next) {
+                s.hypr.picked = next as usize;
+            } else if step > 1 && n > 0 {
+                // Down from the row above a short last row.
+                s.hypr.picked = n - 1;
+            }
+            tx.scroll_into_view(wall_row_key(s.hypr.picked / WALL_COLS));
+            return true;
+        }
+    }
     if let Some(step) = step {
         let n = visible_rows(s).len();
         if n > 0 {
@@ -1096,6 +1290,146 @@ fn render_icon(s: &Launcher, icon: &RowIcon, size: f32, p: &Palette) -> El {
     };
     let (bg, fg) = p.tile_pair(HYPR_TILE);
     render_tile_glyph(glyph, size, 6.0, bg, fg)
+}
+
+const WALL_COLS: usize = 4;
+const WALL_TILE_H: f32 = 104.0;
+const WALL_GAP: f32 = 10.0;
+/// Previews kept decoded while the grid is open (about 0.5 MB each).
+const WALL_THUMBS: usize = 60;
+
+fn wall_row_key(row: usize) -> String {
+    format!("wall-row-{row}")
+}
+
+fn render_wallpaper_grid(count: usize, scale: f32, p: &Palette) -> El {
+    let p_row = *p;
+    col()
+        .key("hypr-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .py(10.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_margin(10.0)
+        .child(
+            col()
+                .key("wallpaper-grid")
+                .role("grid")
+                .label("Wallpapers")
+                .w_full()
+                .px(14.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count.div_ceil(WALL_COLS),
+                    ((WALL_TILE_H + WALL_GAP) * scale).round(),
+                    |_: &Launcher, row| Cow::Owned(wall_row_key(row)),
+                    move |s: &Launcher, row| render_wallpaper_row(s, row, scale, &p_row),
+                ),
+        )
+}
+
+fn render_wallpaper_row(s: &Launcher, row_idx: usize, scale: f32, p: &Palette) -> El {
+    let rows = visible_rows(s);
+    let picked = s.hypr.picked.min(rows.len().saturating_sub(1));
+    let gap = (WALL_GAP * scale).round();
+    let tile_h = (WALL_TILE_H * scale).round();
+    let mut line = row().key(wall_row_key(row_idx)).w_full().pb(gap).gap(gap);
+    for column in 0..WALL_COLS {
+        let i = row_idx * WALL_COLS + column;
+        line = line.child(match rows.get(i).map(|&at| &s.hypr.rows[at]) {
+            Some(r) => render_wallpaper_tile(s, r, i, i == picked, tile_h, scale, p),
+            None => el()
+                .key(format!("wall-pad-{column}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(tile_h),
+        });
+    }
+    line
+}
+
+fn render_wallpaper_tile(
+    s: &Launcher,
+    r: &HyprRow,
+    i: usize,
+    selected: bool,
+    tile_h: f32,
+    scale: f32,
+    p: &Palette,
+) -> El {
+    let (k_press, k_double, k_menu) = (r.key.clone(), r.key.clone(), r.key.clone());
+    let preview = match &r.primary.1 {
+        RowAction::Wallpaper(path, _) => s.wallpaper_preview(path),
+        _ => None,
+    };
+    let picture = el()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .radius(7.0)
+        .clip_rounded(7.0);
+    let picture = match preview {
+        Some(img) => picture.pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+        None => picture
+            .fill(p.surface)
+            .center()
+            .child(crate::icons::render_glyph(
+                Glyph::Image,
+                (20.0 * scale).round(),
+                p.text_faint,
+            )),
+    };
+    col()
+        .key(format!("hypr-row-{i}"))
+        .role("gridcell")
+        .label(format!("{} {}", r.title, r.subtitle))
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(tile_h)
+        .px(4.0)
+        .py(4.0)
+        .gap(3.0)
+        .radius(10.0)
+        .fill(if selected {
+            p.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.5,
+            if selected {
+                p.accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(p.row_hover(selected))
+        .preserve_focus_on_press(true)
+        .on_press_tx(move |s: &mut Launcher, _| {
+            s.repick_hypr(&k_press);
+        })
+        .on_double_press_tx(move |s: &mut Launcher, tx| {
+            if s.repick_hypr(&k_double) {
+                s.primary_hypr_action(tx);
+            }
+        })
+        .on_secondary_press(move |s: &mut Launcher, press, tx| {
+            s.repick_hypr(&k_menu);
+            s.open_action_panel_at(Some([press.x, press.y]), tx);
+        })
+        .child(picture)
+        .child(
+            text(r.title.clone())
+                .font(TextStyle::new(10.5 * scale, 400.0))
+                .color(p.text_muted)
+                .truncate()
+                .w_full()
+                .min_w(0.0),
+        )
 }
 
 /// Renders the `LauncherMode::Hypr` screen.
@@ -1152,6 +1486,8 @@ pub(crate) fn render_hypr_view(s: &Launcher, p: &Palette) -> El {
                     .font(TextStyle::new(13.0 * scale, 400.0))
                     .color(p.text_muted),
             )
+    } else if s.hypr.list == HyprList::Wallpapers {
+        render_wallpaper_grid(rows.len(), scale, p)
     } else {
         let mut list = col()
             .key("hypr-results")
@@ -1265,6 +1601,25 @@ pub(crate) fn render_hypr_view(s: &Launcher, p: &Palette) -> El {
 }
 
 impl Launcher {
+    /// The wallpaper's preview, once a worker has made it.
+    fn wallpaper_preview(&self, path: &std::path::Path) -> Option<rune::Image> {
+        if !Source::new().live {
+            return None;
+        }
+        let (cache, waker) = (self.icon_cache.as_ref()?, self.watcher_waker.as_ref()?);
+        let mut slot = self.hypr.thumbs.borrow_mut();
+        let thumbs = slot.get_or_insert_with(|| crate::ImageLru::new(WALL_THUMBS));
+        if let Some(img) = thumbs.get(path) {
+            return img.size().is_some().then_some(img);
+        }
+        if let thumbs::Preview::Ready(t) = thumbs::take(path, waker) {
+            thumbs.get_or_load(path.to_path_buf(), |_| {
+                cache.rgba(t.width, t.height, t.rgba)
+            });
+        }
+        None
+    }
+
     /// Picks the row with `key`; whether it was found.
     fn repick_hypr(&mut self, key: &str) -> bool {
         let rows = visible_rows(self);
@@ -1293,11 +1648,12 @@ pub(crate) fn load_binds_scene(s: &mut Launcher) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use launch_core::UserPrefs;
 
     #[test]
     fn rows_build_from_samples() {
         let src = Source { live: false };
-        let wins = build_rows(HyprList::Windows, None, &src, None);
+        let wins = build_rows(HyprList::Windows, None, &src, &UserPrefs::default());
         assert_eq!(wins.len(), 4);
         assert_eq!(wins[0].title, "Hyprland Wiki — Mozilla Firefox");
         assert!(wins[1].badges.contains(&"Floating".to_owned()));
@@ -1307,7 +1663,12 @@ mod tests {
         );
 
         let target = windows::sample_windows().remove(0);
-        let acts = build_rows(HyprList::WindowActions, Some(&target), &src, None);
+        let acts = build_rows(
+            HyprList::WindowActions,
+            Some(&target),
+            &src,
+            &UserPrefs::default(),
+        );
         let labels: Vec<&str> = acts.iter().map(|r| r.title.as_str()).collect();
         assert!(labels.contains(&"Move to Workspace 2"));
         assert!(
@@ -1317,16 +1678,16 @@ mod tests {
         assert!(labels.contains(&"Move to Scratchpad magic"));
         assert_eq!(labels.last(), Some(&"Close Window"));
 
-        let ws = build_rows(HyprList::Workspaces, None, &src, None);
+        let ws = build_rows(HyprList::Workspaces, None, &src, &UserPrefs::default());
         assert_eq!(ws[0].badges, ["Showing"]);
         assert_eq!(ws[3].primary.1, RowAction::Special("special:magic".into()));
 
-        let binds = build_rows(HyprList::Binds, None, &src, None);
+        let binds = build_rows(HyprList::Binds, None, &src, &UserPrefs::default());
         assert_eq!(binds.len(), 6, "mouse binds are left out");
         assert_eq!(binds[0].primary.1, RowAction::Run("foot".into()));
         assert_eq!(binds[0].keycaps, ["SUPER", "Q"]);
 
-        let errors = build_rows(HyprList::ConfigErrors, None, &src, None);
+        let errors = build_rows(HyprList::ConfigErrors, None, &src, &UserPrefs::default());
         assert_eq!(errors[0].primary.1, RowAction::ReloadConfig);
         assert_eq!(errors.len(), 2);
     }
@@ -1334,7 +1695,7 @@ mod tests {
     #[test]
     fn search_matches_every_word() {
         let src = Source { live: false };
-        let rows = build_rows(HyprList::Binds, None, &src, None);
+        let rows = build_rows(HyprList::Binds, None, &src, &UserPrefs::default());
         let hits: Vec<&str> = rows
             .iter()
             .filter(|r| ["super", "term"].iter().all(|w| r.haystack.contains(w)))
@@ -1357,5 +1718,30 @@ mod tests {
         assert!(query_workspace_item("ws 0").is_none());
         assert!(query_workspace_item("ws 100").is_none());
         assert!(query_workspace_item("workspace").is_none());
+    }
+
+    #[test]
+    fn settings_rows_step_both_ways_and_reset_only_what_changed() {
+        let src = Source::new();
+        let mut prefs = UserPrefs::default();
+        let rows = build_rows(HyprList::Settings, None, &src, &prefs);
+        assert!(!rows.is_empty());
+        let resets = |r: &HyprRow| {
+            r.more
+                .iter()
+                .any(|(_, a, _)| matches!(a, RowAction::ResetOption(Some(_))))
+        };
+        assert!(!rows.iter().any(resets));
+        let first = &rows[0];
+        let Some(RowAction::SetOption(key, up)) = arrow_action(first, true) else {
+            panic!("a settings row changes its option");
+        };
+        assert!(matches!(
+            arrow_action(first, false),
+            Some(RowAction::SetOption(k, _)) if k == key
+        ));
+        prefs.hyprland_options.insert(key.to_owned(), up);
+        let rows = build_rows(HyprList::Settings, None, &src, &prefs);
+        assert_eq!(rows.iter().filter(|r| resets(r)).count(), 1);
     }
 }

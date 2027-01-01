@@ -320,7 +320,7 @@ fn linux_facts() -> LinuxFacts {
 fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Vec<El> {
     let bind_hint = format!(
         "Bind a key to `{launch} --toggle` in your compositor (also `--clipboard`, \
-         `--snippets`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd({command}))",
+         `--snippets`, `--notes`). Hyprland: hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd({command}))",
         launch = facts.launch_command,
         command = serde_json::Value::from(format!("{} --toggle", facts.launch_command)),
     );
@@ -328,6 +328,12 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
         (
             "Your compositor's key binding reaches Launch.",
             ("Working", p.success),
+        )
+    } else if facts.hyprland && s.prefs.hyprland_hotkeys {
+        (
+            "Hyprland listens for the hotkeys you set in Launch. Keys your own config binds stay \
+             yours.",
+            ("Via Hyprland", p.success),
         )
     } else if facts.hyprland {
         (bind_hint.as_str(), ("Not used yet", p.text_muted))
@@ -382,11 +388,24 @@ fn render_linux_status(s: &SettingsState, facts: &LinuxFacts, p: &Palette) -> Ve
         clipboard,
         paste,
         open_apps,
-        (
-            "Wayland doesn't let apps see what you type in other apps, so typed keywords \
-             don't expand. Run snippets from the Snippets view.",
-            ("Not on Wayland", p.text_muted),
-        ),
+        if !facts.hyprland {
+            (
+                "Outside Hyprland, apps can't see what you type in other apps, so typed keywords \
+                 don't expand. Run snippets from the Snippets view.",
+                ("Not on Wayland", p.text_muted),
+            )
+        } else if s.prefs.hyprland_key_watch {
+            (
+                "Hyprland tells Launch when you type a snippet's keyword.",
+                ("Via Hyprland", p.success),
+            )
+        } else {
+            (
+                "Turn on \"Let Hyprland watch for keywords\" in Snippets to expand keywords as \
+                 you type.",
+                ("Off", p.text_muted),
+            )
+        },
         (
             "My Schedule reads the macOS calendar; Linux calendars aren't supported yet.",
             ("Not yet", p.text_muted),

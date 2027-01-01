@@ -4,7 +4,9 @@ pub mod store;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
-pub use wayland::history_supported;
+pub use wayland::{
+    Saved, history_supported, read_selected_text, read_text, save, set_source_app, write,
+};
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 

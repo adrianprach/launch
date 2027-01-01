@@ -266,11 +266,11 @@ fn render_presets_group(s: &SettingsState, p: &Palette) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                text(if edits.is_empty() {
+                text(crate::shortcut_ui::key_text(if edits.is_empty() {
                     "No presets: Clipboard History still offers Ask AI…"
                 } else {
                     "Shown on text entries in Clipboard History under ⌘K as “AI: name”."
-                })
+                }))
                 .font(TextStyle::new(11.5, 400.0))
                 .color(p.text_faint)
                 .wrap()

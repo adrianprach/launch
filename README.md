@@ -16,7 +16,7 @@ Hit `Option+Space` and start typing.
 - **System Settings** (macOS): jump straight to a pane or section: `wifi`, `night shift`, `full disk access`, `ssh`.
 - **Calculator**: `20% of 150`, `10 km in miles`, `0xff to bin`, `sqrt(144)`. With currency conversion turned on, `100 usd to eur`, `2m vnd to usd`, `100k dong in usd`, `₹500 to thb` too.
 - **Dates and time**: `next friday`, `days until dec 25`, `in 2h 30m`, `time in tokyo`, `now in london + 14h`, `10am to 5:30pm` (how long between two times). Type `calendar` for a month view.
-- **Dictionary** (Define Word): look a word up in the dictionaries you've enabled in Dictionary.app, offline.
+- **Dictionary** (Define Word): look a word up offline, misspelt or not. macOS uses the dictionaries you've enabled in Dictionary.app; Linux reads StarDict dictionaries.
 - **My Schedule**: today's and upcoming Calendar events (read-only).
 - **Emoji & symbols**: search and paste emoji by name or category.
 - **Quick AI**: ask any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, LM Studio…) and keep a local, searchable chat history. Opt-in.
@@ -142,9 +142,15 @@ Then:
   ```
 
   Older `hyprland.conf` syntax is in [packaging/linux/hyprland-binds.example.conf](packaging/linux/hyprland-binds.example.conf).
+- Launch also gives the running Hyprland what an app can't do by itself on Wayland, without touching your config files:
+  - The sticky note always floats, opens where you left it and comes to the workspace you're on. `launch --notes` shows or hides it.
+  - Hotkeys you set in Launch's Settings are bound in Hyprland. Keys your own config binds stay yours.
+  - Snippet keywords expand as you type once you turn on **Settings → Snippets → Let Hyprland watch for keywords**. The matching runs inside Hyprland; Launch only hears which keyword was typed.
+  - **Hyprland Settings** in Launch changes gaps, borders, blur, mouse and more with ← and →. Launch sets your changes again when it starts, and can go back to your config or copy a line for it.
+  - **Wallpapers** shows previews of the images in your wallpaper folder and sets one through `awww` or `hyprpaper`, on the monitors whose shape it suits. **Next Wallpaper** moves every monitor on to another image.
 - Start `launch &` once (it starts by itself from the next login) and press Alt+Space.
 
-Optional extras: `hyprpolkitagent` (Shut Down / Restart ask for your password while another session is open), `hyprsunset` (night light), `hyprpaper` (wallpapers), `hyprlock` / `hypridle` (lock screen).
+Optional extras: `hyprpolkitagent` (Shut Down / Restart ask for your password while another session is open), `hyprsunset` (night light), `hyprpaper` or `awww` (wallpapers), a StarDict dictionary such as `stardict-wordnet` from the AUR or files in `~/.local/share/stardict/dic` (Define Word), `hyprlock` / `hypridle` (lock screen).
 
 Run the same line again to update. Settings for the script:
 

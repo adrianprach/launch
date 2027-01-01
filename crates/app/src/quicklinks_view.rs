@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use launch_core::{Action, IconRef, ItemId, ItemKind, SearchItem};
 use launch_quicklinks::{
     ExpandInput, OpenTarget, Quicklink, QuicklinkDraft, QuicklinkIcon, QuicklinkStore, WebRow,
-    expand_url, resolve_target, uses_clipboard, web_rows,
+    expand_url, resolve_target, uses_clipboard, uses_selection, web_rows,
 };
-use launch_snippets::{ArgumentSpec, read_clipboard_text};
+use launch_snippets::ArgumentSpec;
 use nucleo_matcher::{Config, Matcher};
 use rune::{
     Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, edit_access, el, row,
@@ -548,8 +548,9 @@ impl Launcher {
     }
 
     /// Expands `q`'s template. The clipboard is read only when the template uses it.
-    /// `{selection}` resolves to empty text: reading another app's selection needs the
-    /// Accessibility API, whose Rust bindings are `unsafe`.
+    /// `{selection}` is the text selected last on Linux (the primary selection); elsewhere it
+    /// resolves to empty text: reading another app's selection needs the Accessibility API,
+    /// whose Rust bindings are `unsafe`.
     pub(crate) fn expand_quicklink(&self, q: &Quicklink, args: &HashMap<String, String>) -> String {
         let now = self.current_now();
         let clipboard = if !uses_clipboard(&q.url_template) {
@@ -557,8 +558,11 @@ impl Launcher {
         } else if cfg!(test) || rune::is_headless() {
             self.fixed_now.as_ref().map(|_| "clipboard".to_owned())
         } else {
-            read_clipboard_text()
+            crate::clipboard_text()
         };
+        let selection = (uses_selection(&q.url_template) && !cfg!(test) && !rune::is_headless())
+            .then(selected_text)
+            .flatten();
         let snippets = Arc::clone(&self.snippet_store);
         let lookup = move |name: &str| {
             let store = snippets.lock().unwrap_or_else(|e| e.into_inner());
@@ -570,7 +574,7 @@ impl Launcher {
                 now: &now,
                 arguments: args,
                 clipboard: clipboard.as_deref(),
-                selection: None,
+                selection: selection.as_deref(),
                 snippet_lookup: Some(&lookup),
             },
         )
@@ -619,17 +623,13 @@ impl Launcher {
         let Some(q) = self.quicklink(id) else {
             return;
         };
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             if cfg!(test) || rune::is_headless() {
                 return;
             }
             self.picking_file = true;
-            let options = rune::FileDialogOptions {
-                title: "Open Quicklink With".to_owned(),
-                ..rune::FileDialogOptions::default()
-            }
-            .filter("Applications", &["exe"]);
+            let options = crate::platform_dialogs::app_dialog("Open Quicklink With");
             tx.open_file(options, move |s: &mut Launcher, result, tx| {
                 s.picking_file = false;
                 if let Ok(Some(path)) = result {
@@ -646,7 +646,7 @@ impl Launcher {
                 s.refocus_active_input(Some(tx));
             });
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let Some((bundle_id, _name)) =
                 crate::platform_dialogs::pick_application("Open Quicklink With")
@@ -847,36 +847,27 @@ impl Launcher {
     }
 
     pub(crate) fn pick_editor_app(&mut self, tx: &mut Tx) {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = tx;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             if cfg!(test) || rune::is_headless() {
                 return;
             }
             self.picking_file = true;
-            let options = rune::FileDialogOptions {
-                title: "Open Quicklink With".to_owned(),
-                ..rune::FileDialogOptions::default()
-            }
-            .filter("Applications", &["exe"]);
+            let options = crate::platform_dialogs::app_dialog("Open Quicklink With");
             tx.open_file(options, |s: &mut Launcher, result, tx| {
                 s.picking_file = false;
                 if let Ok(Some(path)) = result
                     && let Some(ed) = s.ql.editor.as_deref_mut()
                 {
-                    let name = path
-                        .file_stem()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| path.display().to_string());
-                    ed.open_with = Some((path.display().to_string(), name));
+                    ed.open_with = Some(crate::platform_dialogs::picked_app(&path));
                 }
                 s.open_me(tx);
                 s.refocus_active_input(Some(tx));
             });
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let Some((bundle_id, name)) =
                 crate::platform_dialogs::pick_application("Open Quicklink With")
@@ -887,6 +878,18 @@ impl Launcher {
                 ed.open_with = Some((bundle_id, name));
             }
         }
+    }
+}
+
+/// The text selected in the app the user came from, where the desktop shares it.
+fn selected_text() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        launch_clipboard::read_selected_text()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -1576,11 +1579,11 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
             .center()
             .px(18.0)
             .child(
-                text(if total == 0 {
+                text(crate::shortcut_ui::key_text(if total == 0 {
                     "No quicklinks yet. Press ⌘N to create one."
                 } else {
                     "No matching quicklinks"
-                })
+                }))
                 .font(TextStyle::new(13.0 * scale, 400.0))
                 .color(p.text_muted)
                 .wrap(),
@@ -1716,9 +1719,11 @@ fn render_detail(s: &Launcher, q: Option<&Quicklink>, scale: f32, p: &Palette) -
         .min_h(0.0);
     let Some(q) = q else {
         return container.center().px(18.0).child(
-            text("Select a quicklink or press ⌘N to create one")
-                .font(TextStyle::new(13.0 * scale, 400.0))
-                .color(p.text_muted),
+            text(crate::shortcut_ui::key_text(
+                "Select a quicklink or press ⌘N to create one",
+            ))
+            .font(TextStyle::new(13.0 * scale, 400.0))
+            .color(p.text_muted),
         );
     };
     let mono = TextStyle::new(12.5 * scale, 400.0)

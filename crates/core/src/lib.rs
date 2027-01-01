@@ -315,6 +315,8 @@ pub enum HyprCommand {
     WindowActions,
     KeyboardLayouts,
     Wallpapers,
+    NextWallpaper,
+    Settings,
     ConfigErrors,
     ToggleScratchpad,
     FocusWorkspace(u32),
@@ -333,6 +335,8 @@ impl HyprCommand {
             Self::WindowActions => "Window Actions",
             Self::KeyboardLayouts => "Switch Layout",
             Self::Wallpapers => "Choose Wallpaper",
+            Self::NextWallpaper => "Next Wallpaper",
+            Self::Settings => "Change Settings",
             Self::ConfigErrors => "Show Config",
             Self::ToggleScratchpad => "Toggle Scratchpad",
             Self::FocusWorkspace(_) => "Go to Workspace",
@@ -931,6 +935,14 @@ pub fn default_clipboard_blacklist() -> Vec<String> {
             "KeePassXC.exe".to_owned(),
             "KeePass.exe".to_owned(),
         ]
+    } else if cfg!(target_os = "linux") {
+        // Desktop-file IDs (or window classes, for apps without one), in any case.
+        vec![
+            "org.keepassxc.KeePassXC".to_owned(),
+            "1Password".to_owned(),
+            "Bitwarden".to_owned(),
+            "com.bitwarden.desktop".to_owned(),
+        ]
     } else {
         vec![
             "com.apple.keychainaccess".to_owned(),
@@ -1101,6 +1113,14 @@ pub struct UserPrefs {
     pub hyprland_accent: bool,
     /// Linux: follow Hyprland's corner rounding (launcher, notch) and outer gap (notch panel).
     pub hyprland_shape: bool,
+    /// Linux: bind Launch's hotkeys in the running Hyprland, where the keys are free.
+    pub hyprland_hotkeys: bool,
+    /// Linux: the user allowed Hyprland to watch for snippet keywords (its own consent, like
+    /// macOS' Input Monitoring; off until asked for).
+    pub hyprland_key_watch: bool,
+    /// Linux: Hyprland options changed from Launch, option → Lua value, put back after each
+    /// config reload.
+    pub hyprland_options: BTreeMap<String, String>,
     pub window_position: WindowPosition,
     /// The launcher panel's width in points, set by dragging its side edges.
     pub launcher_width: u32,
@@ -1195,6 +1215,9 @@ impl Default for UserPrefs {
             launcher_style: LauncherStyle::Standard,
             hyprland_accent: true,
             hyprland_shape: true,
+            hyprland_hotkeys: true,
+            hyprland_key_watch: false,
+            hyprland_options: BTreeMap::new(),
             launcher_width: LAUNCHER_DEFAULT_WIDTH,
             panel_opacity: None,
             desktop_font: true,
@@ -1350,6 +1373,18 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         .unwrap_or(defaults.launcher_style);
     let hyprland_accent = json_bool(obj, "hyprland_accent").unwrap_or(defaults.hyprland_accent);
     let hyprland_shape = json_bool(obj, "hyprland_shape").unwrap_or(defaults.hyprland_shape);
+    let hyprland_hotkeys = json_bool(obj, "hyprland_hotkeys").unwrap_or(defaults.hyprland_hotkeys);
+    let hyprland_key_watch =
+        json_bool(obj, "hyprland_key_watch").unwrap_or(defaults.hyprland_key_watch);
+    let hyprland_options = obj
+        .get("hyprland_options")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
     let window_position = json_str(obj, "window_position")
         .and_then(WindowPosition::from_id)
         .unwrap_or(defaults.window_position);
@@ -1485,6 +1520,9 @@ pub fn load_prefs(dir: &std::path::Path) -> UserPrefs {
         launcher_style,
         hyprland_accent,
         hyprland_shape,
+        hyprland_hotkeys,
+        hyprland_key_watch,
+        hyprland_options,
         window_position,
         launcher_width,
         panel_opacity,
@@ -1546,6 +1584,10 @@ struct SettingsFile<'a> {
     launcher_style: LauncherStyle,
     hyprland_accent: bool,
     hyprland_shape: bool,
+    hyprland_hotkeys: bool,
+    hyprland_key_watch: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    hyprland_options: &'a BTreeMap<String, String>,
     window_position: WindowPosition,
     launcher_width: u32,
     panel_opacity: Option<u8>,
@@ -1639,6 +1681,9 @@ pub fn save_prefs(dir: &std::path::Path, prefs: &UserPrefs) -> std::io::Result<(
         launcher_style: prefs.launcher_style,
         hyprland_accent: prefs.hyprland_accent,
         hyprland_shape: prefs.hyprland_shape,
+        hyprland_hotkeys: prefs.hyprland_hotkeys,
+        hyprland_key_watch: prefs.hyprland_key_watch,
+        hyprland_options: &prefs.hyprland_options,
         window_position: prefs.window_position,
         launcher_width: clamp_launcher_width(prefs.launcher_width),
         panel_opacity: prefs.panel_opacity,
@@ -1956,6 +2001,9 @@ mod prefs_tests {
             launcher_style: LauncherStyle::Minimal,
             hyprland_accent: false,
             hyprland_shape: false,
+            hyprland_hotkeys: false,
+            hyprland_key_watch: true,
+            hyprland_options: BTreeMap::from([("general.gaps_in".to_owned(), "4".to_owned())]),
             window_position: WindowPosition::Top,
             launcher_width: 900,
             panel_opacity: Some(85),

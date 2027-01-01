@@ -1040,9 +1040,11 @@ pub(crate) fn render_sleep_view(s: &Launcher, p: &Palette) -> El {
     let rows = visible(s);
     let body = if s.prefs.sleep_routines.is_empty() {
         empty_state(
-            "No sleep routines yet.\nPress ↵ to add “Bedtime”: every day at 23:30, quit your \
+            &crate::shortcut_ui::key_text(
+                "No sleep routines yet.\nPress ↵ to add “Bedtime”: every day at 23:30, quit your \
              browsers, pause music and sleep. Change it in Settings (⌘E).\nOr type “30m” and ↵ \
              (or ⌘T) to sleep in 30 minutes, just this once.",
+            ),
             scale,
             p,
         )
@@ -1066,11 +1068,12 @@ pub(crate) fn render_sleep_view(s: &Launcher, p: &Palette) -> El {
     };
 
     let timer_line = s.bedtime.sleep_timer.map(|t| {
-        format!(
+        crate::shortcut_ui::key_text(&format!(
             "Sleep timer: {} ({}) · ⌘T cancels",
             clock(t.run_at, s.prefs.time_format),
             when_label(t.run_at, now(s), s.prefs.time_format)
-        )
+        ))
+        .into_owned()
     });
     let footer_left = s.bedtime.flash.clone().or(timer_line).unwrap_or_else(|| {
         let next = s

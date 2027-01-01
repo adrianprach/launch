@@ -20,8 +20,13 @@ pub mod binds;
 pub mod config;
 pub mod devices;
 pub mod events;
+pub mod expand;
+pub mod hotkeys;
+pub mod notes;
+pub mod options;
 pub mod paper;
 pub mod sunset;
+pub mod thumbs;
 pub mod windows;
 
 /// The running Hyprland instance's runtime folder (`$XDG_RUNTIME_DIR/hypr/<signature>`), where
@@ -104,6 +109,44 @@ pub(crate) fn dispatch(socket: &Path, req: &str) -> Result<(), String> {
     }
 }
 
+/// Runs Lua in Hyprland's config state (`eval`, 0.57+); it answers `ok` or the error.
+pub(crate) fn eval(lua: &str) -> Result<(), String> {
+    let socket = socket().ok_or("needs Hyprland")?;
+    let reply = request(&socket, &format!("eval {lua}")).map_err(|e| e.to_string())?;
+    match reply.trim() {
+        "ok" | "" => Ok(()),
+        other => Err(format!("Hyprland: {other}")),
+    }
+}
+
+/// `s` as a window address (`0x55d0…`), safe to put in a request.
+fn hex_address(s: &str) -> Option<String> {
+    let s = s.trim();
+    let digits = s.strip_prefix("0x").unwrap_or(s);
+    (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("0x{digits}"))
+}
+
+/// Whether the session is locked. Unknown counts as locked: it guards typing into windows.
+fn session_locked() -> bool {
+    query("j/locked")
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|v| v.get("locked")?.as_bool())
+        .unwrap_or(true)
+}
+
+/// The focused window's app, for clipboard history: its desktop-file ID (or the window class
+/// when no installed app matches) and name. `None` when nothing is focused, or Launch is.
+pub fn focused_app() -> Option<(String, String)> {
+    let (_, class) = active_window(&query("j/activewindow")?)?;
+    if class.is_empty() || class == crate::LINUX_APP_ID {
+        return None;
+    }
+    let app = crate::processes::desktop_app_for_class(&class)
+        .and_then(|(name, path)| Some((path.file_stem()?.to_str()?.to_owned(), name)));
+    Some(app.unwrap_or_else(|| (class.clone(), class)))
+}
+
 /// `hl.dsp.exec_cmd(<command>)` with the command in a Lua long string, so nothing in it needs
 /// escaping.
 pub fn exec_request(command: &str) -> String {
@@ -130,11 +173,16 @@ pub fn desktop_command(path: &Path) -> Result<String, String> {
     if !entry.terminal {
         return Ok(command);
     }
+    in_terminal(&command)
+        .ok_or_else(|| format!("{} needs a terminal, and none was found", entry.name))
+}
+
+/// `command` run in the user's terminal; `None` when there is none.
+pub fn in_terminal(command: &str) -> Option<String> {
     let terminal_env = std::env::var("TERMINAL")
         .ok()
         .filter(|t| !t.trim().is_empty());
-    terminal_command(&command, terminal_env.as_deref(), on_path)
-        .ok_or_else(|| format!("{} needs a terminal, and none was found", entry.name))
+    terminal_command(command, terminal_env.as_deref(), on_path)
 }
 
 /// Wraps `command` for a terminal: `$TERMINAL -e`, else the first of `xdg-terminal-exec` and
@@ -200,6 +248,9 @@ pub struct Client {
     pub workspace_id: i64,
     pub workspace_name: String,
     pub monitor: i64,
+    /// Its position and size, in logical pixels.
+    pub at: (i64, i64),
+    pub size: (i64, i64),
     pub floating: bool,
     pub pinned: bool,
     /// Fullscreen or maximized.
@@ -225,6 +276,10 @@ fn parse_clients(json: &str) -> Vec<Client> {
             let text = |key: &str| c.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let flag = |key: &str| c.get(key).and_then(serde_json::Value::as_bool) == Some(true);
             let workspace = c.get("workspace");
+            let pair = |key: &str| {
+                let at = |i: usize| c.get(key)?.get(i)?.as_i64();
+                at(0).zip(at(1)).unwrap_or_default()
+            };
             Some(Client {
                 address: c.get("address")?.as_str()?.to_owned(),
                 pid: i32::try_from(c.get("pid")?.as_i64()?)
@@ -245,6 +300,8 @@ fn parse_clients(json: &str) -> Vec<Client> {
                     .get("monitor")
                     .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0),
+                at: pair("at"),
+                size: pair("size"),
                 floating: flag("floating"),
                 pinned: flag("pinned"),
                 // `fullscreen` is a mode number in current Hyprland (0 = none), a bool before.
@@ -269,6 +326,11 @@ fn parse_clients(json: &str) -> Vec<Client> {
 pub struct Monitor {
     pub id: u32,
     pub name: String,
+    /// The monitor's top-left corner in the desktop.
+    pub origin: (f32, f32),
+    /// The usable area's top-left corner in the desktop.
+    pub x: f32,
+    pub y: f32,
     pub width: f32,
     pub height: f32,
     pub focused: bool,
@@ -301,9 +363,13 @@ fn parse_monitors(json: &str) -> Vec<Monitor> {
                 .map(|r| r.iter().filter_map(serde_json::Value::as_f64).collect())
                 .unwrap_or_default();
             let at = |i: usize| reserved.get(i).copied().unwrap_or(0.0);
+            let (x, y) = (num("x").unwrap_or(0.0), num("y").unwrap_or(0.0));
             Some(Monitor {
                 id: u32::try_from(m.get("id")?.as_u64()?).ok()?,
                 name: m.get("name")?.as_str()?.to_owned(),
+                origin: (x as f32, y as f32),
+                x: (x + at(0)) as f32,
+                y: (y + at(1)) as f32,
                 width: (w - at(0) - at(2)).max(1.0) as f32,
                 height: (h - at(1) - at(3)).max(1.0) as f32,
                 focused: m.get("focused").and_then(serde_json::Value::as_bool) == Some(true),
@@ -429,6 +495,51 @@ pub fn paste_into_active_window() {
     after_launch_loses_focus("launch-paste", |socket, address, class| {
         dispatch(socket, &paste_request(address, class))
     });
+}
+
+/// Hides behind the caller: once Launch's panel has gone, puts `rendered` into the window that
+/// gets focus, leaving the cursor where the snippet wants it. With `restore` the clipboard is
+/// put back afterwards.
+pub fn paste_rendered(rendered: launch_snippets::RenderedSnippet, restore: bool) {
+    after_launch_loses_focus("launch-snippet-paste", move |_, address, class| {
+        insert_text(address, class, &rendered, 0, restore)
+    });
+}
+
+/// Deletes `backspaces` characters in the window at `address`, pastes `rendered` there and
+/// moves the cursor to its `{cursor}`. Blocks until done.
+fn insert_text(
+    address: &str,
+    class: &str,
+    rendered: &launch_snippets::RenderedSnippet,
+    backspaces: usize,
+    restore: bool,
+) -> Result<(), String> {
+    // Launch's own copies stay out of clipboard history.
+    let _guard = launch_core::ClipboardOpGuard::acquire();
+    let saved = restore.then(launch_clipboard::save).flatten();
+    launch_clipboard::write(&rendered.plain, rendered.html.as_deref(), restore)?;
+    if backspaces > 0 {
+        eval(&expand::press_script(address, "", "BackSpace", backspaces))?;
+    }
+    let socket = socket().ok_or("needs Hyprland")?;
+    dispatch(&socket, &paste_request(address, class))?;
+    if rendered.cursor_rewind_chars > 0 {
+        std::thread::sleep(Duration::from_millis(120));
+        eval(&expand::press_script(
+            address,
+            "",
+            "Left",
+            rendered.cursor_rewind_chars,
+        ))?;
+    }
+    std::thread::sleep(expand::RESTORE_AFTER);
+    if let Some(saved) = saved {
+        saved.restore();
+        // The watcher hears about it a moment later, while the guard still holds.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// On a background thread, waits (up to two seconds) for focus to leave Launch's panel, then
@@ -583,7 +694,7 @@ mod tests {
     fn monitors_use_the_usable_logical_area() {
         let json = r#"[
             {"id": 0, "name": "eDP-1", "width": 2880, "height": 1800, "scale": 2,
-             "transform": 0, "reserved": [0, 32, 0, 0], "focused": true, "disabled": false},
+             "x": 1440, "y": 0, "transform": 0, "reserved": [0, 32, 0, 0], "focused": true, "disabled": false},
             {"id": 1, "name": "DP-1", "width": 2560, "height": 1440, "scale": 1,
              "transform": 1, "reserved": [0, 0, 0, 0], "focused": false},
             {"id": 2, "name": "HDMI-A-1", "width": 1920, "height": 1080, "disabled": true}
@@ -594,6 +705,9 @@ mod tests {
                 Monitor {
                     id: 0,
                     name: "eDP-1".into(),
+                    origin: (1440.0, 0.0),
+                    x: 1440.0,
+                    y: 32.0,
                     width: 1440.0,
                     height: 868.0,
                     focused: true
@@ -601,6 +715,9 @@ mod tests {
                 Monitor {
                     id: 1,
                     name: "DP-1".into(),
+                    origin: (0.0, 0.0),
+                    x: 0.0,
+                    y: 0.0,
                     width: 1440.0,
                     height: 2560.0,
                     focused: false

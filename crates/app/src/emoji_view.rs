@@ -809,6 +809,7 @@ pub(crate) fn render_emoji_view(s: &Launcher, p: &Palette) -> El {
             }
             _ => "No matching emojis or symbols",
         };
+        let msg = crate::shortcut_ui::key_text(msg);
         el().key("emoji-empty")
             .w_full()
             .grow(1.0)

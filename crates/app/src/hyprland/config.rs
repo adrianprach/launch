@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use super::{get_options, option_flag, query, request, socket};
+use super::{eval, get_options, option_flag, query, request, socket};
 
 /// The config's parse errors; empty when it loaded cleanly (or off Hyprland).
 pub fn errors() -> Vec<String> {
@@ -42,7 +42,7 @@ pub fn reload() -> Result<(), String> {
 
 /// Runs a Lua `hl.config({ … })` call.
 fn set_config(table: &str) -> Result<(), String> {
-    ok_reply(&format!("eval hl.config({table})"))
+    eval(&format!("hl.config({table})"))
 }
 
 /// Animations on → off, off → on. The new state (`true` = on).
