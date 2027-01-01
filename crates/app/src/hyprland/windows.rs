@@ -124,6 +124,15 @@ fn sorted_windows(mut list: Vec<Client>) -> Vec<Client> {
 
 /// The window that had focus before Launch: what window actions apply to.
 pub fn previous_window() -> Option<Client> {
+    let mut list = windows();
+    // Hovering on the way to the launcher gives other windows focus too; skip those.
+    let opened_over = crate::keep_focus::opened_over()
+        .and_then(|address| list.iter().position(|w| w.address == address));
+    (!list.is_empty()).then(|| list.swap_remove(opened_over.unwrap_or(0)))
+}
+
+/// The window with focus, or the last one that had it while one of Launch's own does.
+pub(crate) fn most_recent() -> Option<Client> {
     windows().into_iter().next()
 }
 

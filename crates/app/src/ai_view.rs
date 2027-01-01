@@ -673,8 +673,7 @@ impl Launcher {
             st.ui.section = section;
             st.ui.open_dropdown = None;
         });
-        self.settings.open();
-        self.settings.focus();
+        self.show_settings();
     }
 
     pub(crate) fn set_ai_history_filter(&mut self, filter: AiHistoryFilter) {

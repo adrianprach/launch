@@ -47,6 +47,10 @@ pulseaudio = "0.3.2"
 # Displays: output names and gamma tables over the session's own Wayland socket.
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# Launcher focus on Hyprland: its focus-grab protocol, on the connection winit opened.
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-scanner = "0.31"
 # Notch brightness: logind's Session.SetBrightness on the system bus (Rune already uses zbus).
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 

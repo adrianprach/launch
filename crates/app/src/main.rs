@@ -27,6 +27,8 @@ mod hypr_view;
 #[cfg(target_os = "linux")]
 mod hyprland;
 mod icons;
+#[cfg(target_os = "linux")]
+mod keep_focus;
 mod library;
 mod notch;
 mod notch_host;
@@ -2000,8 +2002,40 @@ impl Launcher {
             st.ui.open_dropdown = None;
             st.request_all_permissions();
         });
+        self.show_settings();
+    }
+
+    /// Shows the Settings window and hands it the keyboard.
+    pub(crate) fn show_settings(&self) {
+        #[cfg(target_os = "linux")]
+        keep_focus::release();
         self.settings.open();
         self.settings.focus();
+    }
+
+    /// Another window took the keyboard.
+    fn on_focus_lost(&mut self, tx: &mut Tx) {
+        #[cfg(target_os = "linux")]
+        if !self.dragging_out
+            && !self.picking_file
+            && let Some(window) = &self.window
+            && keep_focus::keep(window, &self.me)
+        {
+            return;
+        }
+        self.close_on_focus_lost(tx);
+    }
+
+    /// Closes the launcher now that the user has moved on to another window.
+    pub(crate) fn close_on_focus_lost(&mut self, tx: &mut Tx) {
+        if self.dragging_out {
+            self.close_after_drag = true;
+        } else if self.picking_file {
+            // Keep the launcher open while a modal file dialog owns focus.
+        } else {
+            self.last_hidden_at = Some(Instant::now());
+            tx.close_window();
+        }
     }
 
     pub(crate) fn ensure_post_paste_access(&self) -> bool {
@@ -2231,6 +2265,10 @@ impl Launcher {
     }
 
     pub(crate) fn open_me(&mut self, tx: &Tx) {
+        #[cfg(target_os = "linux")]
+        if !self.me.is_visible() {
+            keep_focus::about_to_show();
+        }
         self.check_for_updates_if_due();
         // macOS can tie the panel to one desktop (Space); Rune's own reset on show doesn't free
         // it, so it would open there instead of on the desktop the user is on.
@@ -3012,8 +3050,7 @@ impl Launcher {
                 self.open_me(tx);
             }
             "builtin:settings" => {
-                self.settings.open();
-                self.settings.focus();
+                self.show_settings();
             }
             "builtin:quit-launch" => tx.quit(),
             "builtin:setup-permissions" => self.open_permissions_setup(),
@@ -3022,8 +3059,7 @@ impl Launcher {
                     st.ui.section = settings::SettingsSection::Advanced;
                     st.ui.open_dropdown = None;
                 });
-                self.settings.open();
-                self.settings.focus();
+                self.show_settings();
             }
             "builtin:search-quicklinks" | "builtin:create-quicklink" => {
                 self.recheck_theme_on_show();
@@ -5178,8 +5214,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::UpdateLaunch) => s.pick_update(tx),
         Some(Action::OpenSettings) => {
             s.record_recent(&item.id.0);
-            s.settings.open();
-            s.settings.focus();
+            s.show_settings();
         }
         Some(Action::SetUpPermissions) => {
             s.record_recent(&item.id.0);
@@ -5191,8 +5226,7 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
                 st.ui.section = settings::SettingsSection::Advanced;
                 st.ui.open_dropdown = None;
             });
-            s.settings.open();
-            s.settings.focus();
+            s.show_settings();
         }
         Some(Action::OpenNotes) => {
             s.record_recent(&item.id.0);
@@ -5441,6 +5475,34 @@ fn copy_or_paste_clipboard_item(
 ) -> bool {
     let target_pid = s.paste_target_pid();
     let will_paste = paste && !cfg!(test) && !rune::is_headless() && s.ensure_post_paste_access();
+    // This screen's drag source listens for clipboard offers while it is open. One sent as the
+    // window closes gets lost on the way, and the next one after that breaks the connection to
+    // Hyprland and ends Launch. So close first, and copy once Hyprland no longer sends them here.
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) && !rune::is_headless() && hyprland::socket().is_some() {
+        reset_and_close(s, tx);
+        let launcher = s.me.clone();
+        hyprland::after_panel_closes("launch-copy", move || {
+            launcher.update(move |s, tx| write_clipboard_item(s, tx, item, will_paste));
+            if will_paste {
+                // Rune copies on a thread of its own; pressing paste before it is done pastes
+                // nothing.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                launcher.update(move |s, _| post_paste_after_hide(s, target_pid));
+            }
+        });
+        return true;
+    }
+    write_clipboard_item(s, tx, item, will_paste);
+    reset_and_close(s, tx);
+    if will_paste {
+        post_paste_after_hide(s, target_pid);
+    }
+    true
+}
+
+/// Puts a history item back on the clipboard.
+fn write_clipboard_item(s: &mut Launcher, tx: &mut Tx, item: ClipboardItem, will_paste: bool) {
     // macOS writes the pasteboard itself before posting ⌘V; Linux and Windows copy through Rune
     // as a plain copy does, then send the paste shortcut (Hyprland; SendInput on Windows).
     let native_write = will_paste && cfg!(target_os = "macos");
@@ -5516,12 +5578,6 @@ fn copy_or_paste_clipboard_item(
             }
         }
     }
-
-    reset_and_close(s, tx);
-    if will_paste {
-        post_paste_after_hide(s, target_pid);
-    }
-    true
 }
 
 pub(crate) fn run_selected_snippet(s: &mut Launcher, tx: &mut Tx, paste: bool) -> bool {
@@ -5640,8 +5696,7 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
         return true;
     }
     if ev.is_command(',') {
-        s.settings.open();
-        s.settings.focus();
+        s.show_settings();
         return true;
     }
     if ev.key == Key::Escape {
@@ -5724,8 +5779,7 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
         return true;
     }
     if ev.is_command(',') {
-        s.settings.open();
-        s.settings.focus();
+        s.show_settings();
         return true;
     }
     if ev.key == Key::Escape {
@@ -6747,8 +6801,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
             s.enter_snippets_mode(Some(tx));
         }
         PanelActionId::OpenSettings => {
-            s.settings.open();
-            s.settings.focus();
+            s.show_settings();
         }
         PanelActionId::ClipCopy => {
             copy_or_paste_clipboard_picked(s, tx, false);
@@ -7510,8 +7563,7 @@ fn handle_root_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command(',') {
-        s.settings.open();
-        s.settings.focus();
+        s.show_settings();
         return true;
     }
     false
@@ -9326,18 +9378,17 @@ fn main() {
                     {
                         s.sync_keyword_expander();
                     }
-                } else if s.dragging_out {
-                    s.close_after_drag = true;
-                } else if s.picking_file {
-                    // Keep the launcher open while a modal file dialog owns focus.
                 } else {
-                    s.last_hidden_at = Some(Instant::now());
-                    tx.close_window();
+                    s.on_focus_lost(tx);
                 }
             })
             .on_close(|s, _| {
+                #[cfg(target_os = "linux")]
+                keep_focus::release();
                 s.on_launcher_closed();
             });
+        #[cfg(target_os = "linux")]
+        let launcher_app = launcher_app.on_display_close(keep_focus::disconnect);
 
         let launcher_opts = if cfg!(target_os = "macos") {
             WindowOptions::launcher_panel()

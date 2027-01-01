@@ -354,7 +354,7 @@ pub fn show_options() -> ShowOptions {
 }
 
 /// A numeric `getoption` reply: `int`, `float`, or the first value of `css` ("8 8 8 8").
-fn option_number(reply: &str) -> Option<f32> {
+pub(crate) fn option_number(reply: &str) -> Option<f32> {
     let v: serde_json::Value = serde_json::from_str(reply.trim()).ok()?;
     if let Some(n) = v
         .get("int")
@@ -432,7 +432,9 @@ pub fn paste_into_active_window() {
 }
 
 /// On a background thread, waits (up to two seconds) for focus to leave Launch's panel, then
-/// runs `then` with the socket and the newly focused window's address and class. Errors and a
+/// runs `then` with the socket and the newly focused window's address and class. If the pointer
+/// crossed other windows while Launch was open, the one it opened over gets focus first, not
+/// whichever is under the pointer now. Errors and a
 /// timed-out wait are logged (paste / focus hand-off can't surface in the UI once we're hidden).
 pub(crate) fn after_launch_loses_focus(
     thread: &str,
@@ -441,6 +443,7 @@ pub(crate) fn after_launch_loses_focus(
     let Some(socket) = socket() else {
         return;
     };
+    let mut opened_over = crate::keep_focus::opened_over();
     let name = thread.to_owned();
     let _ = std::thread::Builder::new()
         .name(name.clone())
@@ -448,6 +451,17 @@ pub(crate) fn after_launch_loses_focus(
             for attempt in 0..40 {
                 if attempt > 0 {
                     std::thread::sleep(Duration::from_millis(50));
+                }
+                if let Some(address) = &opened_over {
+                    if clients().iter().any(is_launcher_panel) {
+                        continue;
+                    }
+                    // Fails when that window has closed; the focused one will do then.
+                    let _ = dispatch(
+                        &socket,
+                        &windows::window_request(address, &windows::WindowAction::Focus),
+                    );
+                    opened_over = None;
                 }
                 let Ok(reply) = request(&socket, "j/activewindow") else {
                     eprintln!("{name}: active window query failed");
@@ -464,6 +478,26 @@ pub(crate) fn after_launch_loses_focus(
             }
             eprintln!("{name}: timed out waiting for focus to leave Launch");
         });
+}
+
+/// Runs `then` on a background thread once Hyprland has closed Launch's panel (or after two
+/// seconds).
+pub(crate) fn after_panel_closes(thread: &str, then: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name(thread.to_owned())
+        .spawn(move || {
+            for _ in 0..200 {
+                if !clients().iter().any(is_launcher_panel) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            then();
+        });
+}
+
+fn is_launcher_panel(window: &Client) -> bool {
+    window.class == crate::LINUX_APP_ID && window.title == "Launch"
 }
 
 /// `(address, class)` from a `j/activewindow` reply; `None` when nothing is focused.

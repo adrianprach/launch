@@ -32,6 +32,8 @@
 //!   `IOAVService` (both private, looked up at run time). On Linux: DDC/CI over `/dev/i2c-*`,
 //!   the kernel backlight, and `wlr-gamma-control` or Mutter's D-Bus interface. On Windows:
 //!   `dxva2` DDC/CI, WMI, `SetDeviceGammaRamp` and a click-through dimming window.
+//! - `focus_grab` (Linux): Hyprland's focus-grab protocol on winit's Wayland connection, so the
+//!   launcher keeps the keyboard while the pointer crosses other windows.
 //! - [`clipboard`] / [`foreground`] (Windows): the clipboard history listener
 //!   (`AddClipboardFormatListener` on a message-only window) and raw clipboard reads, and paste
 //!   into the previous app (`GetForegroundWindow` / `SetForegroundWindow`, token elevation,
@@ -63,6 +65,8 @@ mod dictionary;
 pub mod displays;
 #[cfg(target_os = "macos")]
 mod events;
+#[cfg(target_os = "linux")]
+pub mod focus_grab;
 pub mod foreground;
 mod geometry;
 #[cfg(target_os = "linux")]
