@@ -17,13 +17,14 @@ objc2-app-kit = { workspace = true, features = [
     "NSScreen",
     "NSTrackingArea",
     "NSView",
+    "NSWindow",
     "objc2-core-foundation",
 ] }
-objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGDisplayConfiguration", "libc"] }
+objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGWindowLevel", "libc"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "libc"] }
 libc = "0.2"
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CATransaction"] }
 objc2-core-services = { version = "0.3", default-features = false, features = ["std", "DictionaryServices"] }
 objc2-event-kit = { version = "0.3.2", default-features = false, features = [
@@ -40,9 +41,12 @@ objc2-event-kit = { version = "0.3.2", default-features = false, features = [
 
 # Linux backends for the same API (System Monitor, Open Ports): `/proc` reads and safe signals.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "process", "param"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "param"] }
 # Notch sound: the default sink over the PulseAudio protocol (PipeWire's pipewire-pulse too).
 pulseaudio = "0.3.2"
+# Displays: output names and gamma tables over the session's own Wayland socket.
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Notch brightness: logind's Session.SetBrightness on the system bus (Rune already uses zbus).
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 

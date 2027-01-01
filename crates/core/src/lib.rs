@@ -387,6 +387,8 @@ pub enum Action {
     SystemMonitor,
     /// Show listening ports, port forwards and connections.
     OpenPorts,
+    /// Show the connected displays' brightness and colour settings.
+    Displays,
     /// Open Spaces (macOS, yabai): desktops and their windows.
     Spaces,
     /// Open the dictionary screen.

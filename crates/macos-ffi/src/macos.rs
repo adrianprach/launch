@@ -195,7 +195,7 @@ pub(crate) fn observe(
 // Safe queries
 // ---------------------------------------------------------------------------------------------
 
-fn display_id(screen: &NSScreen) -> Option<u32> {
+pub(crate) fn display_id(screen: &NSScreen) -> Option<u32> {
     let desc = screen.deviceDescription();
     let value = desc.objectForKey(&NSString::from_str("NSScreenNumber"))?;
     let number = value.downcast::<NSNumber>().ok()?;

@@ -19,6 +19,8 @@ mod currency_rates;
 mod desktop_launch;
 mod desktop_theme;
 mod dictionary_view;
+mod displays;
+mod displays_view;
 mod emoji_view;
 #[cfg(target_os = "linux")]
 mod hypr_view;
@@ -111,6 +113,7 @@ use caffeinate::{CaffeinateLink, CaffeinateMode, CaffeinateState};
 use caffeinate_view::{CAFFEINATE_TILE, CaffeinateUi};
 use calc_history_view::CalcHistoryUi;
 use dictionary_view::DictionaryUi;
+use displays_view::DisplaysUi;
 use emoji_view::EmojiUi;
 use ports_view::PortsUi;
 use process_view::{ProcessSort, ProcessUi};
@@ -249,6 +252,14 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         subtitle: "Listening ports, port forwards & connections",
         glyph: icons::Glyph::Globe,
         tile_idx: ports_view::PORTS_TILE,
+    },
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    BuiltinCommandMeta {
+        id: displays_view::COMMAND_ID,
+        title: "Displays",
+        subtitle: "Brightness, contrast, gamma & colour of every monitor",
+        glyph: icons::Glyph::Sun,
+        tile_idx: displays_view::DISPLAYS_TILE,
     },
     #[cfg(target_os = "macos")]
     BuiltinCommandMeta {
@@ -568,6 +579,7 @@ pub(crate) enum LauncherMode {
     Caffeinate,
     Processes,
     Ports,
+    Displays,
     Dictionary,
     Schedule,
     Sleep,
@@ -755,6 +767,7 @@ pub struct Launcher {
     pub(crate) caff: CaffeinateUi,
     pub(crate) procs: ProcessUi,
     pub(crate) ports: PortsUi,
+    pub(crate) displays: DisplaysUi,
     pub(crate) dict: DictionaryUi,
     pub(crate) schedule: ScheduleUi,
     pub(crate) bedtime: sleep_view::BedtimeUi,
@@ -1034,6 +1047,27 @@ fn builtin_command_items_with(
                 ],
                 Action::OpenPorts,
                 "P",
+            ),
+            displays_view::COMMAND_ID => (
+                [
+                    "displays",
+                    "brightness",
+                    "monitor brightness",
+                    "screen brightness",
+                    "gamma",
+                    "contrast",
+                    "colour temperature",
+                    "color temperature",
+                    "warmth",
+                    "dim",
+                    "external monitor",
+                    "ddc",
+                    "betterdisplay",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                Action::Displays,
+                "D",
             ),
             #[cfg(target_os = "macos")]
             spaces_view::COMMAND_ID => (
@@ -1855,6 +1889,7 @@ impl Launcher {
             caff: CaffeinateUi::default(),
             procs: ProcessUi::default(),
             ports: PortsUi::default(),
+            displays: DisplaysUi::default(),
             dict: DictionaryUi::default(),
             schedule: ScheduleUi::default(),
             bedtime: sleep_view::BedtimeUi::default(),
@@ -2326,6 +2361,12 @@ impl Launcher {
                     tx.focus_when_shown("ports-query", false);
                 }
             }
+            LauncherMode::Displays => {
+                self.displays.query.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus_when_shown("displays-query", false);
+                }
+            }
             LauncherMode::Dictionary => {
                 self.dict.query.focused = true;
                 if let Some(tx) = tx {
@@ -2422,6 +2463,9 @@ impl Launcher {
                 self.resume_process_sampling(tx.as_deref_mut());
             } else if self.mode == LauncherMode::Ports {
                 self.resume_ports_scan(tx.as_deref_mut());
+            } else if self.mode == LauncherMode::Displays {
+                // The monitor's own buttons may have changed something meanwhile.
+                self.displays.model.refresh();
             } else {
                 #[cfg(target_os = "macos")]
                 if self.mode == LauncherMode::Spaces {
@@ -2493,6 +2537,7 @@ impl Launcher {
         self.caff.picked = 0;
         self.procs.reset();
         self.ports.reset();
+        self.displays.reset();
         self.dict.reset();
         self.emoji.reset_view();
         self.ai.reset_view();
@@ -2730,6 +2775,10 @@ impl Launcher {
             LauncherMode::Ports => {
                 self.ports.query.focused = true;
                 Some("ports-query")
+            }
+            LauncherMode::Displays => {
+                self.displays.query.focused = true;
+                Some("displays-query")
             }
             #[cfg(target_os = "macos")]
             LauncherMode::Spaces => {
@@ -3212,6 +3261,7 @@ impl Launcher {
         self.caff.clear_focus();
         self.procs.query.focused = false;
         self.ports.query.focused = false;
+        self.displays.query.focused = false;
         self.dict.query.focused = false;
         self.bedtime.query.focused = false;
         self.emoji.query.focused = false;
@@ -4207,6 +4257,7 @@ impl Launcher {
         #[cfg(target_os = "macos")]
         self.spaces.set_waker(waker.clone());
         self.procs.set_waker(waker.clone());
+        self.displays.model.start(&self.data_dir, waker.clone());
         self.watcher_waker = Some(waker);
         self.use_latest = !rune::is_headless();
         self.fx
@@ -4967,6 +5018,7 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
     s.caff.picked = 0;
     s.procs.reset();
     s.ports.reset();
+    s.displays.reset();
     s.dict.reset();
     s.emoji.reset_view();
     s.calc.reset_view();
@@ -4979,6 +5031,7 @@ fn reset_and_close_with_policy(s: &mut Launcher, tx: &mut Tx, policy: CloseFocus
         s.mode,
         LauncherMode::Processes
             | LauncherMode::Ports
+            | LauncherMode::Displays
             | LauncherMode::Dictionary
             | LauncherMode::Schedule
             | LauncherMode::Sleep
@@ -5213,6 +5266,10 @@ fn execute_picked(s: &mut Launcher, tx: &mut Tx, alt: bool) {
         Some(Action::OpenPorts) => {
             s.record_recent(&item.id.0);
             s.enter_ports_mode(Some(tx));
+        }
+        Some(Action::Displays) => {
+            s.record_recent(&item.id.0);
+            s.enter_displays_mode(Some(tx));
         }
         #[cfg(target_os = "macos")]
         Some(Action::Spaces) => {
@@ -5936,6 +5993,9 @@ enum PanelActionId {
     PortStop,
     PortForceStop,
     PortReload,
+    DisplayMethod(displays::Method),
+    DisplayReset,
+    DisplayReload,
     DictCopyDefinition,
     DictCopyEntry,
     DictCopyWord,
@@ -6045,6 +6105,7 @@ fn root_primary_action_label(s: &Launcher) -> &'static str {
         Some(Action::KillProcess) => "Choose App",
         Some(Action::SystemMonitor) => "Open Monitor",
         Some(Action::OpenPorts) => "Show Ports",
+        Some(Action::Displays) => "Show Displays",
         Some(Action::Spaces) => "Open Spaces",
         Some(Action::Define) => "Define Word",
         Some(Action::MySchedule) => "My Schedule",
@@ -6622,6 +6683,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
         LauncherMode::Caffeinate => caffeinate_view::caffeinate_panel_actions(s),
         LauncherMode::Processes => process_view::process_panel_actions(s),
         LauncherMode::Ports => ports_view::ports_panel_actions(s),
+        LauncherMode::Displays => displays_view::displays_panel_actions(s),
         LauncherMode::Dictionary => dictionary_view::dictionary_panel_actions(s),
         LauncherMode::Schedule => schedule_view::schedule_panel_actions(s),
         LauncherMode::Sleep => sleep_view::sleep_panel_actions(s),
@@ -6775,6 +6837,11 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
         | PanelActionId::PortForceStop
         | PanelActionId::PortReload) => {
             ports_view::execute_ports_action(s, other, tx);
+        }
+        other @ (PanelActionId::DisplayMethod(_)
+        | PanelActionId::DisplayReset
+        | PanelActionId::DisplayReload) => {
+            displays_view::execute_displays_action(s, other, tx);
         }
         other @ (PanelActionId::DictCopyDefinition
         | PanelActionId::DictCopyEntry
@@ -7246,6 +7313,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         LauncherMode::Caffeinate => caffeinate_view::render_caffeinate_view(s, &p),
         LauncherMode::Processes => process_view::render_process_view(s, &p),
         LauncherMode::Ports => ports_view::render_ports_view(s, &p),
+        LauncherMode::Displays => displays_view::render_displays_view(s, &p),
         LauncherMode::Dictionary => dictionary_view::render_dictionary_view(s, &p),
         LauncherMode::Schedule => schedule_view::render_schedule_view(s, &p),
         LauncherMode::Sleep => sleep_view::render_sleep_view(s, &p),
@@ -7576,6 +7644,16 @@ impl Launcher {
                 }
                 if plain_enter {
                     self.primary_port_action(tx);
+                    return true;
+                }
+                false
+            }
+            LauncherMode::Displays => {
+                if displays_view::handle_displays_key(self, ev, tx) {
+                    return true;
+                }
+                if plain_enter {
+                    self.apply_typed_display_value();
                     return true;
                 }
                 false
@@ -8771,6 +8849,7 @@ fn main() {
                 }
                 if s.poll_process_usage(tx)
                     || s.poll_ports(tx)
+                    || s.poll_displays()
                     || s.poll_dictionary()
                     || s.poll_schedule(tx)
                 {
@@ -9002,6 +9081,7 @@ fn main() {
                 ("kill-process", process_view::load_kill_process_scene),
                 ("system-monitor", process_view::load_system_monitor_scene),
                 ("open-ports", ports_view::load_ports_scene),
+                ("displays", displays_view::load_displays_scene),
                 #[cfg(target_os = "macos")]
                 ("spaces", spaces_view::load_spaces_scene),
                 #[cfg(target_os = "macos")]
@@ -11449,6 +11529,66 @@ mod tests {
                 force: true
             }]
         );
+    }
+
+    #[test]
+    fn displays_opens_and_the_keyboard_moves_sliders() {
+        use displays::Setting;
+
+        let _ = displays::take_sent();
+        let state = test_launcher(apps::sample_apps(), "brightness");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return;
+        }
+        let press = |key| KeyEvent {
+            key,
+            mods: Mods::default(),
+        };
+        assert_eq!(
+            rt.state.picked_app_item().map(|item| item.title.as_str()),
+            Some("Displays")
+        );
+        rt.key(press(Key::Enter));
+        rt.frame(0.016);
+        assert_eq!(rt.state.mode, LauncherMode::Displays);
+
+        // The first slider is every display together; the next one the first display's.
+        rt.key(press(Key::Down));
+        rt.key(press(Key::Right));
+        rt.frame(0.032);
+        let brightness = |rt: &Runtime<Launcher>, i: usize| {
+            rt.state.displays.model.list[i].position(Setting::Brightness)
+        };
+        assert_eq!(brightness(&rt, 0), Some(0.7));
+        assert_eq!(
+            brightness(&rt, 1),
+            Some(1.0),
+            "the others stay as they were"
+        );
+
+        // A typed value, for every display.
+        rt.key(press(Key::Up));
+        rt.state.displays.query = TextEdit::new("30");
+        rt.state.displays.query.focused = true;
+        rt.frame(0.048);
+        rt.key(press(Key::Enter));
+        rt.frame(0.064);
+        for i in 0..3 {
+            let at = brightness(&rt, i).expect("level");
+            assert!((at - 0.3).abs() < 1e-5, "display {i} is at {at}");
+        }
+        assert_eq!(displays::take_sent().len(), 4);
+
+        rt.key(press(Key::Escape));
+        rt.frame(0.08);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
     }
 
     #[test]
