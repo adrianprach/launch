@@ -1,5 +1,6 @@
 //! Displays: brightness, contrast, gamma and colour temperature of every connected display.
-//! ↑↓ pick a slider, ←→ move it (⇧ for small steps), or type a value and press ↵.
+//! ↑↓ pick a slider, ←→ move it (⇧ for small steps), or type a value and press ↵. Only
+//! brightness shows until ⌘E brings in the other settings.
 
 use launch_macos_ffi::displays::Hardware;
 use rune::{
@@ -52,6 +53,7 @@ impl Slider {
     }
 }
 
+/// The sliders on screen.
 fn sliders(m: &DisplaysModel) -> Vec<Slider> {
     let mut out = Vec::new();
     if m.has_group() {
@@ -61,11 +63,30 @@ fn sliders(m: &DisplaysModel) -> Vec<Slider> {
         out.extend(
             Setting::ALL
                 .into_iter()
+                .filter(|s| m.show_all || *s == Setting::Brightness)
                 .filter(|s| d.route(*s) != Route::Nothing)
                 .map(|s| Slider::One(i, s)),
         );
     }
     out
+}
+
+/// Whether any display has more settings than brightness.
+fn has_more_settings(m: &DisplaysModel) -> bool {
+    let more = |d: &Display| {
+        Setting::ALL
+            .into_iter()
+            .any(|s| s != Setting::Brightness && d.route(s) != Route::Nothing)
+    };
+    m.list.iter().any(more)
+}
+
+fn toggle_label(m: &DisplaysModel) -> &'static str {
+    if m.show_all {
+        "Show Only Brightness"
+    } else {
+        "Show All Settings"
+    }
 }
 
 fn picked(s: &Launcher) -> Option<Slider> {
@@ -179,6 +200,27 @@ impl Launcher {
         }
     }
 
+    /// Shows or hides the settings other than brightness, staying on the same display.
+    fn toggle_display_settings(&mut self, tx: &mut Tx) {
+        if !has_more_settings(&self.displays.model) {
+            return;
+        }
+        let before = picked(self);
+        self.displays.model.show_all = !self.displays.model.show_all;
+        let all = sliders(&self.displays.model);
+        let same = all.iter().position(|s| Some(*s) == before);
+        let brightness = || match before? {
+            Slider::All => None,
+            Slider::One(i, _) => all
+                .iter()
+                .position(|s| matches!(s, Slider::One(of, _) if *of == i)),
+        };
+        self.displays.picked = same.or_else(brightness).unwrap_or(0);
+        self.displays.flash = None;
+        self.save_displays();
+        tx.scroll_into_view(format!("display-row-{}", self.displays.picked));
+    }
+
     fn set_picked_method(&mut self, method: Method) {
         if let Some((i, _)) = picked_display(self) {
             self.displays.flash = None;
@@ -231,6 +273,15 @@ pub(crate) fn displays_panel_actions(s: &Launcher) -> (String, Vec<PanelActionIt
             destructive: false,
         });
     }
+    if has_more_settings(&s.displays.model) {
+        actions.push(PanelActionItem {
+            id: PanelActionId::DisplayToggleSettings,
+            group: 1,
+            label: toggle_label(&s.displays.model).to_owned(),
+            keycaps: &["⌘", "E"],
+            destructive: false,
+        });
+    }
     actions.push(PanelActionItem {
         id: PanelActionId::DisplayReload,
         group: 1,
@@ -246,6 +297,7 @@ pub(crate) fn displays_panel_actions(s: &Launcher) -> (String, Vec<PanelActionIt
 pub(crate) fn execute_displays_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
     match action {
         PanelActionId::DisplayMethod(method) => s.set_picked_method(method),
+        PanelActionId::DisplayToggleSettings => s.toggle_display_settings(tx),
         PanelActionId::DisplayReset => s.reset_picked_display(),
         PanelActionId::DisplayReload => s.displays.model.refresh(),
         _ => return,
@@ -262,6 +314,10 @@ pub(crate) fn handle_displays_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) 
     }
     if is_cmd_char(ev, 'r') {
         s.displays.model.refresh();
+        return true;
+    }
+    if is_cmd_char(ev, 'e') {
+        s.toggle_display_settings(tx);
         return true;
     }
     if is_cmd_char(ev, '0') {
@@ -341,6 +397,33 @@ fn render_display_header(d: &Display, scale: f32, p: &Palette) -> El {
             .shrink()
             .min_w(0.0),
     )
+}
+
+/// The header button that shows or hides the settings other than brightness.
+fn render_settings_toggle(m: &DisplaysModel, scale: f32, p: &Palette) -> El {
+    row()
+        .key("displays-toggle-settings")
+        .role("button")
+        .label(toggle_label(m))
+        .h((28.0 * scale).round())
+        .px(8.0)
+        .gap(6.0)
+        .radius(6.0)
+        .center_y()
+        .hover(p.hover)
+        .preserve_focus_on_press(true)
+        .on_press_tx(|s: &mut Launcher, tx| s.toggle_display_settings(tx))
+        .child(
+            text(toggle_label(m))
+                .font(TextStyle::new(12.0 * scale, 500.0))
+                .color(p.text_muted),
+        )
+        .child(
+            row()
+                .gap(3.0)
+                .child(crate::render_keycap("⌘", scale, p))
+                .child(crate::render_keycap("E", scale, p)),
+        )
 }
 
 fn render_slider_row(
@@ -477,7 +560,7 @@ pub(crate) fn render_displays_view(s: &Launcher, p: &Palette) -> El {
     .on_input_key(handle_displays_key)
     .on_submit(|s: &mut Launcher, _| s.apply_typed_display_value());
 
-    let header = row()
+    let mut header = row()
         .key("displays-header")
         .h((56.0 * scale).round())
         .px(18.0)
@@ -492,6 +575,9 @@ pub(crate) fn render_displays_view(s: &Launcher, p: &Palette) -> El {
             |s: &mut Launcher, tx| s.exit_displays_mode(Some(tx)),
         ))
         .child(query);
+    if has_more_settings(model) {
+        header = header.child(render_settings_toggle(model, scale, p));
+    }
 
     let body = if model.list.is_empty() {
         let message = if model.listed {

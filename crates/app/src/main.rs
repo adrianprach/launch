@@ -3028,6 +3028,15 @@ impl Launcher {
         });
     }
 
+    /// Shows the launcher on the screen that `enter` switches to.
+    fn open_screen_from_shortcut(&mut self, tx: &mut Tx, enter: fn(&mut Self, &mut Tx)) {
+        self.recheck_theme_on_show();
+        self.last_hidden_at = None;
+        enter(self, tx);
+        self.place_launcher();
+        self.open_me(tx);
+    }
+
     pub(crate) fn trigger_command_by_shortcut(&mut self, command_id: &str, tx: &mut Tx) {
         if !self.prefs.command_pref(command_id).enabled {
             return;
@@ -3117,6 +3126,43 @@ impl Launcher {
                 self.enter_ai_history_mode(Some(tx));
                 self.place_launcher();
                 self.open_me(tx);
+            }
+            "builtin:open-notes" => {
+                self.notes.open();
+                reset_and_close_for_own_window(self, tx);
+            }
+            "builtin:new-note" => self.new_note_from_launcher(tx),
+            "builtin:sleep-timer" => {
+                let minutes = i64::from(sleep_view::DEFAULT_TIMER_MINUTES);
+                self.start_sleep_timer(self.current_now_secs() + minutes * 60, tx);
+            }
+            "builtin:search-notes" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_notes_mode(Some(tx)));
+            }
+            "builtin:system-monitor" => self.open_screen_from_shortcut(tx, |s, tx| {
+                s.enter_process_mode(ProcessSort::Cpu, Some(tx));
+            }),
+            "builtin:kill-process" => self.open_screen_from_shortcut(tx, |s, tx| {
+                s.enter_process_mode(ProcessSort::Name, Some(tx));
+            }),
+            "builtin:open-ports" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_ports_mode(Some(tx)));
+            }
+            displays_view::COMMAND_ID => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_displays_mode(Some(tx)));
+            }
+            #[cfg(target_os = "macos")]
+            spaces_view::COMMAND_ID => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_spaces_mode(Some(tx)));
+            }
+            "builtin:define-word" => self.open_screen_from_shortcut(tx, |s, tx| {
+                s.enter_dictionary_mode(None, Some(tx));
+            }),
+            "builtin:my-schedule" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_schedule_mode(Some(tx)));
+            }
+            "builtin:sleep-schedule" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_sleep_mode(Some(tx)));
             }
             "system:lock-screen" => {
                 self.run_system_command_from_shortcut(SystemCommand::LockScreen, tx);
@@ -6047,6 +6093,7 @@ enum PanelActionId {
     PortForceStop,
     PortReload,
     DisplayMethod(displays::Method),
+    DisplayToggleSettings,
     DisplayReset,
     DisplayReload,
     DictCopyDefinition,
@@ -6891,6 +6938,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
             ports_view::execute_ports_action(s, other, tx);
         }
         other @ (PanelActionId::DisplayMethod(_)
+        | PanelActionId::DisplayToggleSettings
         | PanelActionId::DisplayReset
         | PanelActionId::DisplayReload) => {
             displays_view::execute_displays_action(s, other, tx);
@@ -10968,6 +11016,51 @@ mod tests {
         assert!(rt.state.items.iter().all(|item| item.id.0 != id));
     }
 
+    /// A command's hotkey shows the same screen as picking it in the launcher does.
+    #[test]
+    fn every_command_with_a_screen_opens_it_from_its_hotkey() {
+        let mut screens = Vec::new();
+        for meta in BUILTIN_COMMANDS {
+            let open = |by_hotkey: bool| {
+                let mut state = test_launcher(apps::sample_apps(), "");
+                state.query = TextEdit::new(meta.title);
+                state.recompute_filter_sync();
+                let pos = (0..state.list_len())
+                    .find(|&i| state.list_item(i).is_some_and(|item| item.id.0 == meta.id));
+                // Commands that don't apply right now aren't listed.
+                state.picked = pos?;
+                let mut rt = Runtime::new(
+                    state,
+                    launcher_view,
+                    (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+                    Env::new(true, 2.0),
+                );
+                rt.update(|s, tx| {
+                    if by_hotkey {
+                        s.trigger_command_by_shortcut(meta.id, tx);
+                    } else {
+                        execute_picked(s, tx, false);
+                    }
+                });
+                Some(rt.state.mode)
+            };
+            let picked = open(false);
+            if picked.is_some_and(|mode| mode != LauncherMode::Root) {
+                assert_eq!(open(true), picked, "{}", meta.id);
+                screens.push(meta.id);
+            }
+        }
+        for id in [
+            displays_view::COMMAND_ID,
+            "builtin:system-monitor",
+            "builtin:kill-process",
+            "builtin:open-ports",
+            "builtin:search-notes",
+        ] {
+            assert!(screens.contains(&id), "{id} wasn't checked: {screens:?}");
+        }
+    }
+
     #[test]
     fn rescan_command_is_searchable_and_reports_the_new_app_count() {
         let mut state = test_launcher(apps::sample_apps(), "rescan");
@@ -11622,6 +11715,30 @@ mod tests {
             Some(1.0),
             "the others stay as they were"
         );
+
+        // Only brightness shows until ⌘E brings in the rest, and the selection stays on its
+        // display either way: here the last one's brightness, past the others' settings.
+        let toggle = || KeyEvent {
+            key: Key::Text("e".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let row = |rt: &Runtime<Launcher>, i: usize| rt.find(&format!("display-row-{i}"));
+        assert!(row(&rt, 3).is_some() && row(&rt, 4).is_none());
+        rt.state.displays.picked = 3;
+        rt.key(toggle());
+        rt.frame(0.036);
+        assert!(rt.state.displays.model.show_all);
+        assert_eq!(rt.state.displays.picked, 9);
+        assert!(row(&rt, 9).is_some() && row(&rt, 10).is_none());
+        // From the second display's gamma back to its brightness.
+        rt.state.displays.picked = 7;
+        rt.key(toggle());
+        rt.frame(0.04);
+        assert_eq!(rt.state.displays.picked, 2);
+        rt.state.displays.picked = 1;
 
         // A typed value, for every display.
         rt.key(press(Key::Up));

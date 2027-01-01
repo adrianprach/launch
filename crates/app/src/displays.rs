@@ -237,9 +237,11 @@ pub(crate) struct Soft {
     pub(crate) shade: f32,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct SavedFile {
+    /// Whether the screen shows every setting rather than only brightness.
+    show_all: bool,
     displays: BTreeMap<String, Saved>,
 }
 
@@ -627,7 +629,10 @@ pub(crate) struct DisplaysModel {
     pub(crate) list: Vec<Display>,
     /// Whether the displays were looked up yet.
     pub(crate) listed: bool,
-    saved: BTreeMap<String, Saved>,
+    /// Whether the screen shows every setting; otherwise only brightness.
+    pub(crate) show_all: bool,
+    /// What `displays.json` holds.
+    saved: SavedFile,
     waker: Option<Waker>,
     jobs: Option<Sender<Job>>,
     events: Option<Receiver<Event>>,
@@ -641,7 +646,8 @@ impl DisplaysModel {
             return;
         }
         self.saved = load(data_dir);
-        if self.saved.values().any(Saved::adjusts) {
+        self.show_all = self.saved.show_all;
+        if self.saved.displays.values().any(Saved::adjusts) {
             self.send(Job::Changed);
         }
     }
@@ -681,6 +687,7 @@ impl DisplaysModel {
         let (event_sender, events) = channel();
         let soft = self
             .saved
+            .displays
             .iter()
             .filter(|(_, saved)| saved.adjusts())
             .map(|(key, saved)| (key.clone(), saved.soft()))
@@ -734,7 +741,7 @@ impl DisplaysModel {
                                 ..before.swap_remove(i)
                             },
                             None => {
-                                let saved = self.saved.get(&info.key).copied();
+                                let saved = self.saved.displays.get(&info.key).copied();
                                 Display::new(info, saved.unwrap_or_default())
                             }
                         });
@@ -812,33 +819,30 @@ impl DisplaysModel {
         }
     }
 
-    /// Writes the software adjustments and chosen methods to the data folder.
+    /// Writes the software adjustments, chosen methods and `show_all` to the data folder.
     pub(crate) fn save(&mut self, data_dir: &Path) -> std::io::Result<()> {
         let before = self.saved.clone();
+        self.saved.show_all = self.show_all;
         for d in &self.list {
             if d.saved == Saved::default() {
-                self.saved.remove(&d.info.key);
+                self.saved.displays.remove(&d.info.key);
             } else {
-                self.saved.insert(d.info.key.clone(), d.saved);
+                self.saved.displays.insert(d.info.key.clone(), d.saved);
             }
         }
         if self.saved == before {
             return Ok(());
         }
-        let file = SavedFile {
-            displays: self.saved.clone(),
-        };
-        let json = serde_json::to_vec_pretty(&file)?;
+        let json = serde_json::to_vec_pretty(&self.saved)?;
         launch_core::write_atomic(&data_dir.join(FILE), &json)
     }
 }
 
-fn load(data_dir: &Path) -> BTreeMap<String, Saved> {
+fn load(data_dir: &Path) -> SavedFile {
     std::fs::read(data_dir.join(FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<SavedFile>(&bytes).ok())
         .unwrap_or_default()
-        .displays
 }
 
 /// Made-up displays for tests and headless scenes: one that answers, one that can't be
@@ -1055,22 +1059,36 @@ mod tests {
         m.set(1, Setting::Temperature, 0.2);
         m.set_method(2, Method::Overlay);
         m.save(dir.path()).expect("save");
-        let loaded = load(dir.path());
+        let loaded = load(dir.path()).displays;
         assert_eq!(loaded.len(), 2, "untouched displays aren't written");
         assert_eq!(loaded["side"], m.list[1].saved);
         assert!(loaded["side"].adjusts() && !loaded["dock"].adjusts());
 
         m.reset(1);
         m.save(dir.path()).expect("save");
-        assert!(!load(dir.path()).contains_key("side"));
+        assert!(!load(dir.path()).displays.contains_key("side"));
 
         // A damaged or hand-edited file can't black out a screen.
         let file = r#"{"displays":{"side":{"brightness":-4,"shade":7,"kelvin":1}}}"#;
         std::fs::write(dir.path().join(FILE), file).expect("write");
-        let soft = load(dir.path())["side"].soft();
+        let soft = load(dir.path()).displays["side"].soft();
         assert_eq!(soft.tone.brightness, MIN_BRIGHTNESS);
         assert!(soft.shade <= 1.0 - MIN_BRIGHTNESS);
         std::fs::write(dir.path().join(FILE), "nonsense").expect("write");
-        assert!(load(dir.path()).is_empty());
+        assert_eq!(load(dir.path()), SavedFile::default());
+    }
+
+    #[test]
+    fn showing_every_setting_is_remembered() {
+        let dir = launch_core::test_support::TempDir::new("displays");
+        let mut m = sample();
+        for show_all in [true, false] {
+            m.show_all = show_all;
+            m.save(dir.path()).expect("save");
+            assert_eq!(load(dir.path()).show_all, show_all);
+        }
+        // Files from before the choice existed start with brightness only.
+        std::fs::write(dir.path().join(FILE), r#"{"displays":{}}"#).expect("write");
+        assert!(!load(dir.path()).show_all);
     }
 }
