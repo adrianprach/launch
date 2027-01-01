@@ -2990,6 +2990,15 @@ impl Launcher {
         });
     }
 
+    /// Shows the launcher on the screen that `enter` switches to.
+    fn open_screen_from_shortcut(&mut self, tx: &mut Tx, enter: fn(&mut Self, &mut Tx)) {
+        self.recheck_theme_on_show();
+        self.last_hidden_at = None;
+        enter(self, tx);
+        self.place_launcher();
+        self.open_me(tx);
+    }
+
     pub(crate) fn trigger_command_by_shortcut(&mut self, command_id: &str, tx: &mut Tx) {
         if !self.prefs.command_pref(command_id).enabled {
             return;
@@ -3081,6 +3090,43 @@ impl Launcher {
                 self.enter_ai_history_mode(Some(tx));
                 self.place_launcher();
                 self.open_me(tx);
+            }
+            "builtin:open-notes" => {
+                self.notes.open();
+                reset_and_close_for_own_window(self, tx);
+            }
+            "builtin:new-note" => self.new_note_from_launcher(tx),
+            "builtin:sleep-timer" => {
+                let minutes = i64::from(sleep_view::DEFAULT_TIMER_MINUTES);
+                self.start_sleep_timer(self.current_now_secs() + minutes * 60, tx);
+            }
+            "builtin:search-notes" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_notes_mode(Some(tx)));
+            }
+            "builtin:system-monitor" => self.open_screen_from_shortcut(tx, |s, tx| {
+                s.enter_process_mode(ProcessSort::Cpu, Some(tx));
+            }),
+            "builtin:kill-process" => self.open_screen_from_shortcut(tx, |s, tx| {
+                s.enter_process_mode(ProcessSort::Name, Some(tx));
+            }),
+            "builtin:open-ports" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_ports_mode(Some(tx)));
+            }
+            displays_view::COMMAND_ID => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_displays_mode(Some(tx)));
+            }
+            #[cfg(target_os = "macos")]
+            spaces_view::COMMAND_ID => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_spaces_mode(Some(tx)));
+            }
+            "builtin:define-word" => self.open_screen_from_shortcut(tx, |s, tx| {
+                s.enter_dictionary_mode(None, Some(tx));
+            }),
+            "builtin:my-schedule" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_schedule_mode(Some(tx)));
+            }
+            "builtin:sleep-schedule" => {
+                self.open_screen_from_shortcut(tx, |s, tx| s.enter_sleep_mode(Some(tx)));
             }
             "system:lock-screen" => {
                 self.run_system_command_from_shortcut(SystemCommand::LockScreen, tx);
@@ -10915,6 +10961,51 @@ mod tests {
         });
         assert!(rt.shell_request.is_none());
         assert!(rt.state.items.iter().all(|item| item.id.0 != id));
+    }
+
+    /// A command's hotkey shows the same screen as picking it in the launcher does.
+    #[test]
+    fn every_command_with_a_screen_opens_it_from_its_hotkey() {
+        let mut screens = Vec::new();
+        for meta in BUILTIN_COMMANDS {
+            let open = |by_hotkey: bool| {
+                let mut state = test_launcher(apps::sample_apps(), "");
+                state.query = TextEdit::new(meta.title);
+                state.recompute_filter_sync();
+                let pos = (0..state.list_len())
+                    .find(|&i| state.list_item(i).is_some_and(|item| item.id.0 == meta.id));
+                // Commands that don't apply right now aren't listed.
+                state.picked = pos?;
+                let mut rt = Runtime::new(
+                    state,
+                    launcher_view,
+                    (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+                    Env::new(true, 2.0),
+                );
+                rt.update(|s, tx| {
+                    if by_hotkey {
+                        s.trigger_command_by_shortcut(meta.id, tx);
+                    } else {
+                        execute_picked(s, tx, false);
+                    }
+                });
+                Some(rt.state.mode)
+            };
+            let picked = open(false);
+            if picked.is_some_and(|mode| mode != LauncherMode::Root) {
+                assert_eq!(open(true), picked, "{}", meta.id);
+                screens.push(meta.id);
+            }
+        }
+        for id in [
+            displays_view::COMMAND_ID,
+            "builtin:system-monitor",
+            "builtin:kill-process",
+            "builtin:open-ports",
+            "builtin:search-notes",
+        ] {
+            assert!(screens.contains(&id), "{id} wasn't checked: {screens:?}");
+        }
     }
 
     #[test]
