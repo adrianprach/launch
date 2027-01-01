@@ -6039,6 +6039,7 @@ enum PanelActionId {
     PortForceStop,
     PortReload,
     DisplayMethod(displays::Method),
+    DisplayToggleSettings,
     DisplayReset,
     DisplayReload,
     DictCopyDefinition,
@@ -6884,6 +6885,7 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
             ports_view::execute_ports_action(s, other, tx);
         }
         other @ (PanelActionId::DisplayMethod(_)
+        | PanelActionId::DisplayToggleSettings
         | PanelActionId::DisplayReset
         | PanelActionId::DisplayReload) => {
             displays_view::execute_displays_action(s, other, tx);
@@ -11662,6 +11664,30 @@ mod tests {
             Some(1.0),
             "the others stay as they were"
         );
+
+        // Only brightness shows until ⌘E brings in the rest, and the selection stays on its
+        // display either way: here the last one's brightness, past the others' settings.
+        let toggle = || KeyEvent {
+            key: Key::Text("e".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let row = |rt: &Runtime<Launcher>, i: usize| rt.find(&format!("display-row-{i}"));
+        assert!(row(&rt, 3).is_some() && row(&rt, 4).is_none());
+        rt.state.displays.picked = 3;
+        rt.key(toggle());
+        rt.frame(0.036);
+        assert!(rt.state.displays.model.show_all);
+        assert_eq!(rt.state.displays.picked, 9);
+        assert!(row(&rt, 9).is_some() && row(&rt, 10).is_none());
+        // From the second display's gamma back to its brightness.
+        rt.state.displays.picked = 7;
+        rt.key(toggle());
+        rt.frame(0.04);
+        assert_eq!(rt.state.displays.picked, 2);
+        rt.state.displays.picked = 1;
 
         // A typed value, for every display.
         rt.key(press(Key::Up));
