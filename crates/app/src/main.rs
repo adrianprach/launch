@@ -7352,7 +7352,7 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         root = root.child(overlay);
     }
     if s.in_normal_mode() {
-        root = root.child(nav_vim::render_badge(&p));
+        root = root.child(nav_vim::render_badge(s, &p));
     }
     root
 }

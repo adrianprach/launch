@@ -229,10 +229,16 @@ impl Launcher {
     }
 }
 
-/// Shown on the launcher while it is in Normal mode.
-pub(crate) fn render_badge(p: &Palette) -> El {
+/// Shown on the launcher while it is in Normal mode: a tab on the middle of its top edge, clear of
+/// the search text on the left and the hints on the right.
+pub(crate) fn render_badge(s: &Launcher, p: &Palette) -> El {
+    const WIDTH: f32 = 56.0;
+    let left = (s.target_launcher_size().0 - WIDTH) / 2.0;
     crate::notes_view::render_vim_badge("NORMAL", p)
-        .pin(Some(18.0), Some(0.0), None, None)
+        .w(WIDTH)
+        .h(15.0)
+        .center()
+        .pin(Some(left), Some(0.0), None, None)
         .paint_order(60)
 }
 
