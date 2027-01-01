@@ -330,6 +330,7 @@ impl SettingsSection {
             ],
             SettingsSection::Notes => &[
                 "notes", "note", "sticky", "floating", "hotkey", "font", "markdown", "storage",
+                "vim", "keys",
             ],
             SettingsSection::Ai => ai_section::KEYWORDS,
             SettingsSection::Notch => notch_section::KEYWORDS,
@@ -440,6 +441,7 @@ impl SettingsSection {
                 "Hotkey",
                 "Float above all windows",
                 "Font size",
+                "Vim keys",
                 "Location",
                 "Saved notes",
             ],
@@ -2191,7 +2193,22 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
         WindowPosition::Center => 1,
         WindowPosition::Top => 2,
     };
-    let nav_idx = usize::from(s.prefs.nav_style == NavStyle::Vim);
+    let (nav_idx, nav_hint) = match s.prefs.nav_style {
+        NavStyle::Arrows => (0, "Move through lists with the arrow keys"),
+        // Off macOS, Ctrl+K opens the actions menu.
+        NavStyle::Vim if cfg!(target_os = "macos") => (
+            1,
+            "⌃J / ⌃N and ⌃K / ⌃P move through lists, next to the arrow keys",
+        ),
+        NavStyle::Vim => (
+            1,
+            "Ctrl+J / Ctrl+N and Ctrl+P move through lists, next to the arrow keys",
+        ),
+        NavStyle::VimModes => (
+            2,
+            "Esc, then j k h l, gg, G and counts. i or / types again, Esc twice closes",
+        ),
+    };
 
     let behavior_card = settings_card(
         "general-behavior-card",
@@ -2299,18 +2316,18 @@ fn render_general_section(s: &SettingsState, p: &Palette) -> Vec<El> {
             ),
             setting_row(
                 "Navigation keys",
-                Some("Optionally enable ⌃J / ⌃K / ⌃N / ⌃P navigation".to_owned()),
+                Some(nav_hint.to_owned()),
                 segmented_control(
                     "seg-nav-keys",
-                    &["Arrows", "+ Vim"],
+                    &["Arrows", "+ Ctrl", "Vim"],
                     nav_idx,
                     true,
                     p,
                     |st, idx, tx| {
-                        st.prefs.nav_style = if idx == 1 {
-                            NavStyle::Vim
-                        } else {
-                            NavStyle::Arrows
+                        st.prefs.nav_style = match idx {
+                            1 => NavStyle::Vim,
+                            2 => NavStyle::VimModes,
+                            _ => NavStyle::Arrows,
                         };
                         sync_prefs_and_launcher(st, tx);
                     },
@@ -5705,6 +5722,20 @@ fn render_notes_section(s: &SettingsState, p: &Palette) -> Vec<El> {
                         let size = NOTES_FONT_SIZES[idx.min(NOTES_FONT_SIZES.len() - 1)];
                         update_notes_settings(st, |n| n.font_size = size);
                     },
+                ),
+                true,
+                p,
+            ),
+            setting_row(
+                "Vim keys",
+                Some("Edit notes in Normal, Insert and Visual mode. :q closes the note".to_owned()),
+                toggle_switch(
+                    "toggle-notes-vim",
+                    "Vim keys",
+                    settings.vim,
+                    true,
+                    p,
+                    |st, _| update_notes_settings(st, |n| n.vim = !n.vim),
                 ),
                 true,
                 p,

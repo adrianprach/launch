@@ -28,6 +28,7 @@ mod hypr_view;
 mod hyprland;
 mod icons;
 mod library;
+mod nav_vim;
 mod notch;
 mod notch_host;
 mod notes_view;
@@ -58,6 +59,7 @@ mod theme;
 mod tray_glyph;
 mod updates;
 mod url_open;
+mod vim;
 #[cfg(target_os = "windows")]
 mod windows_icons;
 #[cfg(target_os = "macos")]
@@ -717,6 +719,7 @@ pub struct Launcher {
     #[cfg(target_os = "linux")]
     hypr_show_cache: RefCell<Option<HyprShowSnapshot>>,
     pending_system_confirm: Option<SystemCommand>,
+    nav_vim: nav_vim::NavVim,
     /// An activation token forwarded by `launch --toggle` (Linux), used by the next show so
     /// compositors with focus-stealing prevention (GNOME) let the launcher take focus.
     pending_activation: Option<String>,
@@ -1667,13 +1670,13 @@ pub(crate) fn should_pop_to_root(
 
 pub(crate) fn is_nav_down(ev: &KeyEvent, style: NavStyle) -> bool {
     ev.key == Key::Down
-        || (style == NavStyle::Vim
+        || (style != NavStyle::Arrows
             && (is_ctrl_char(ev, 'j', "\u{000a}") || is_ctrl_char(ev, 'n', "\u{000e}")))
 }
 
 pub(crate) fn is_nav_up(ev: &KeyEvent, style: NavStyle) -> bool {
     ev.key == Key::Up
-        || (style == NavStyle::Vim
+        || (style != NavStyle::Arrows
             && (is_ctrl_char(ev, 'k', "\u{000b}") || is_ctrl_char(ev, 'p', "\u{0010}")))
 }
 
@@ -1846,6 +1849,7 @@ impl Launcher {
             #[cfg(target_os = "linux")]
             hypr_show_cache: RefCell::new(None),
             pending_system_confirm: None,
+            nav_vim: nav_vim::NavVim::default(),
             pending_activation: None,
             window: None,
             #[cfg(target_os = "linux")]
@@ -2231,6 +2235,7 @@ impl Launcher {
     }
 
     pub(crate) fn open_me(&mut self, tx: &Tx) {
+        self.nav_vim = nav_vim::NavVim::default();
         self.check_for_updates_if_due();
         // macOS can tie the panel to one desktop (Space); Rune's own reset on show doesn't free
         // it, so it would open there instead of on the desktop the user is on.
@@ -6422,7 +6427,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             group: 1,
                             label: if pinned { "Unpin" } else { "Pin" }.to_owned(),
                             keycaps: if !cfg!(target_os = "macos")
-                                && s.prefs.nav_style == NavStyle::Vim
+                                && s.prefs.nav_style != NavStyle::Arrows
                             {
                                 &[]
                             } else {
@@ -7104,6 +7109,7 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
                 Color::BLACK.alpha(if p.dark { 0.45 } else { 0.16 }),
             )
             .modal_tx(true, |s: &mut Launcher, tx| s.close_action_panel(Some(tx)))
+            .on_key_preview(Launcher::preview_key)
             .child(header)
             .child(el().h(1.0).w_full().fill(p.separator))
             .child(list_scroll)
@@ -7332,6 +7338,9 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
         .h_full()
         // Any spot no control takes moves the panel, not only the strip above the query.
         .window_drag()
+        .on_key_preview(Launcher::preview_key)
+        // Normal mode: no typing, pasting or input method reaches the search.
+        .read_only(s.in_normal_mode())
         .on_screen_layout(|s: &mut Launcher, rect| s.screen_rect.set(Some(rect)))
         .child(base);
     if !s.clip_zoom_active() {
@@ -7341,6 +7350,9 @@ fn launcher_view(s: &Launcher, cx: &mut Cx<Launcher>) -> El {
     }
     if let Some(overlay) = render_action_panel_overlay(s, &p) {
         root = root.child(overlay);
+    }
+    if s.in_normal_mode() {
+        root = root.child(nav_vim::render_badge(s, &p));
     }
     root
 }
@@ -7521,6 +7533,14 @@ impl Launcher {
     /// Window-level keyboard fallback so `Esc`, action-panel shortcuts, and view navigation work
     /// even when focus has moved away from a `text_input` (e.g. after clicking a button or pane).
     pub(crate) fn handle_window_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match self.nav_vim_key(ev, tx) {
+            Some(handled) => handled,
+            None => self.dispatch_key(ev, tx),
+        }
+    }
+
+    /// Gives `ev` to the open actions panel or the screen on show.
+    pub(crate) fn dispatch_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.action_panel.open {
             if is_nav_down(ev, self.prefs.nav_style) {
                 move_action_panel_selection(self, 1);
@@ -9583,7 +9603,7 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use launch_core::{CommandPref, ItemKind, TimeFormat, WeekStart};
     use rune::accesskit::Role;
@@ -9648,7 +9668,7 @@ mod tests {
         state
     }
 
-    fn test_launcher(items: Vec<SearchItem>, query_text: &str) -> Launcher {
+    pub(crate) fn test_launcher(items: Vec<SearchItem>, query_text: &str) -> Launcher {
         test_launcher_with_dirs(items, query_text, None)
     }
 
