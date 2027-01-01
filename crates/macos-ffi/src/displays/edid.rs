@@ -33,7 +33,7 @@ impl Edid {
     }
 
     /// The manufacturer's three letters ("GBT").
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn maker(&self) -> String {
         [10, 5, 0]
             .map(|shift| char::from(b'@' + ((self.vendor >> shift) & 0x1F) as u8))
@@ -42,7 +42,7 @@ impl Edid {
     }
 
     /// Identifies this monitor wherever it is plugged in, as long as it has a serial number.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn key(&self) -> String {
         let serial = match &self.serial_text {
             Some(text) => text.clone(),

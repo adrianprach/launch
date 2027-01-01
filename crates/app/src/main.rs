@@ -253,7 +253,6 @@ pub(crate) const BUILTIN_COMMANDS: &[BuiltinCommandMeta] = &[
         glyph: icons::Glyph::Globe,
         tile_idx: ports_view::PORTS_TILE,
     },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     BuiltinCommandMeta {
         id: displays_view::COMMAND_ID,
         title: "Displays",
@@ -8629,8 +8628,11 @@ fn main() {
     #[cfg(target_os = "windows")]
     let win_instance_holder = Arc::clone(&win_instance_slot);
 
-    #[cfg(target_os = "linux")]
-    rune::fast_exit(self_update::restart_if_asked);
+    rune::fast_exit(|| {
+        displays::restore();
+        #[cfg(target_os = "linux")]
+        self_update::restart_if_asked();
+    });
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         let root_items = catalog.items;
 
@@ -11544,9 +11546,6 @@ mod tests {
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
-            return;
-        }
         let press = |key| KeyEvent {
             key,
             mods: Mods::default(),

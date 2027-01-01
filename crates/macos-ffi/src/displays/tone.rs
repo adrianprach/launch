@@ -69,6 +69,9 @@ impl Tone {
     }
 }
 
+/// Red, green and blue curves, equally long, 0..=1.
+pub(crate) type Curves = [Vec<f32>; 3];
+
 /// How much of each channel a white of `kelvin` keeps, relative to [`NEUTRAL_KELVIN`]
 /// (Tanner Helland's approximation of black-body colour).
 fn white_point(kelvin: u32) -> [f32; 3] {
@@ -105,8 +108,7 @@ fn white_point(kelvin: u32) -> [f32; 3] {
 }
 
 /// `table` (a display's calibrated curves, equally long) seen through `tone`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn over(tone: &Tone, table: &[Vec<f32>; 3]) -> [Vec<f32>; 3] {
+pub(crate) fn over(tone: &Tone, table: &Curves) -> Curves {
     let wanted = curves(tone, table[0].len());
     [0, 1, 2].map(|c| wanted[c].iter().map(|v| sample(&table[c], *v)).collect())
 }
@@ -123,7 +125,7 @@ fn sample(curve: &[f32], at: f32) -> f32 {
 }
 
 /// Three curves of `size` entries (red, green, blue), 0..=1.
-pub(crate) fn curves(tone: &Tone, size: usize) -> [Vec<f32>; 3] {
+pub(crate) fn curves(tone: &Tone, size: usize) -> Curves {
     let last = size.saturating_sub(1).max(1) as f32;
     let mut out = [const { Vec::new() }; 3];
     for i in 0..size {
@@ -132,6 +134,59 @@ pub(crate) fn curves(tone: &Tone, size: usize) -> [Vec<f32>; 3] {
         }
     }
     out
+}
+
+/// The table that changes nothing.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn linear(size: usize) -> Curves {
+    curves(&Tone::default(), size)
+}
+
+/// Curves from and to the 16-bit tables Windows and GNOME use.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn from_words(table: &[&[u16]; 3]) -> Curves {
+    table.map(|c| {
+        c.iter()
+            .map(|v| f32::from(*v) / f32::from(u16::MAX))
+            .collect()
+    })
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn to_words(curves: &Curves) -> [Vec<u16>; 3] {
+    let word = |v: &f32| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
+    curves.each_ref().map(|c| c.iter().map(word).collect())
+}
+
+/// Whether two tables are the same but for a graphics card's rounding.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn close(a: &Curves, b: &Curves) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.012))
+}
+
+/// Whether `table` is what this adjustment gives by itself, so Launch set it earlier.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn is_ours(tone: &Tone, table: &Curves) -> bool {
+    let ours = curves(tone, table[0].len());
+    close(&ours, table) || close(&within_half(&ours), table)
+}
+
+/// The nearest table Windows accepts: no value further than half the range from the normal one.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn within_half(curves: &Curves) -> Curves {
+    curves.each_ref().map(|curve| {
+        let last = curve.len().saturating_sub(1).max(1) as f32;
+        curve
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let normal = i as f32 / last;
+                v.clamp((normal - 0.498).max(0.0), (normal + 0.498).min(1.0))
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -217,6 +272,61 @@ mod tests {
             (dimmed[2][255] - 0.4).abs() < 1e-3,
             "half of the blue it had"
         );
+    }
+
+    #[test]
+    fn sixteen_bit_tables_survive_the_trip() {
+        let t = Tone {
+            kelvin: 4000,
+            ..Tone::default()
+        };
+        let table = curves(&t, 256);
+        let words = to_words(&table);
+        assert_eq!(words[0][255], u16::MAX);
+        assert!(close(
+            &from_words(&words.each_ref().map(|c| &c[..])),
+            &table
+        ));
+        assert!(!close(&linear(256), &table));
+        assert!(!close(&linear(256), &linear(1024)));
+    }
+
+    #[test]
+    fn a_table_launch_left_behind_is_recognised() {
+        let warm = Tone {
+            kelvin: 3000,
+            ..Tone::default()
+        };
+        let left = curves(&warm, 256);
+        assert!(is_ours(&warm, &left));
+        assert!(is_ours(&warm, &within_half(&left)));
+        assert!(!is_ours(&warm, &linear(256)));
+    }
+
+    #[test]
+    fn windows_gets_tables_it_accepts() {
+        let dark = curves(
+            &Tone {
+                brightness: 0.1,
+                kelvin: MIN_KELVIN,
+                ..Tone::default()
+            },
+            256,
+        );
+        for curve in within_half(&dark) {
+            assert!(curve.is_sorted());
+            for (i, v) in curve.iter().enumerate() {
+                assert!((v - i as f32 / 255.0).abs() < 0.5);
+            }
+        }
+        let fine = curves(
+            &Tone {
+                brightness: 0.8,
+                ..Tone::default()
+            },
+            256,
+        );
+        assert_eq!(within_half(&fine), fine);
     }
 
     #[test]

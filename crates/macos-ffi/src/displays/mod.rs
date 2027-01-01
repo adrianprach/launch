@@ -1,14 +1,15 @@
 //! Connected displays and their picture settings: the monitor's own controls (DDC/CI, or a
 //! built-in panel's backlight), software adjustments through the graphics card's gamma table,
-//! and, on macOS, a dark overlay for displays that take neither.
+//! and, on macOS and Windows, a dark overlay for displays that take neither.
 //!
 //! [`Displays`] talks to hardware and may take a while (a DDC/CI exchange is about 50 ms), so
-//! it lives on a worker thread of the app's. Dropping it, or Launch ending for any reason,
-//! restores software adjustments; what a monitor was told over DDC/CI it remembers itself.
+//! it lives on a worker thread of the app's. Dropping it restores software adjustments, which
+//! Windows and GNOME would otherwise keep after Launch has quit. What a monitor was told over
+//! DDC/CI it remembers itself.
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+// Windows speaks DDC/CI itself.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 mod ddc;
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod edid;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -16,15 +17,18 @@ mod linux;
 mod macos;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod matching;
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg(target_os = "linux")]
+mod mutter;
 mod tone;
+#[cfg(target_os = "windows")]
+mod win32;
 
 #[cfg(target_os = "linux")]
 use linux as imp;
 #[cfg(target_os = "macos")]
 use macos as imp;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-use none as imp;
+#[cfg(target_os = "windows")]
+use win32 as imp;
 
 pub use tone::{
     MAX_GAMMA, MAX_KELVIN, MIN_BRIGHTNESS, MIN_GAMMA, MIN_KELVIN, NEUTRAL_KELVIN, Tone,
@@ -39,7 +43,6 @@ pub enum Control {
 
 impl Control {
     /// Its VCP code in the MCCS standard.
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     fn code(self) -> u8 {
         match self {
             Control::Brightness => 0x10,
@@ -85,8 +88,9 @@ impl Default for Displays {
 }
 
 impl Displays {
-    /// Whether this platform has display controls.
-    pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+    /// Whether software adjustments can dim as far as [`MIN_BRIGHTNESS`]. Windows stops them at
+    /// about half, so the overlay is the better way to dim there.
+    pub const RAMP_DIMS_FULLY: bool = !cfg!(target_os = "windows");
 
     pub fn new() -> Self {
         Self(imp::Backend::new())
@@ -130,34 +134,65 @@ pub fn watch_displays(f: impl Fn() + Send + 'static) -> bool {
     imp::watch(f)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-mod none {
-    use super::{Control, DisplayInfo, Tone};
+/// Where Windows keeps what it knows about the monitor with this device path
+/// (`\\\\?\\DISPLAY#GSM5B09#5&2a3b&0&UID4352#{…}`), below `HKEY_LOCAL_MACHINE`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn enum_key(device_path: &str) -> Option<String> {
+    let mut parts = device_path.strip_prefix(r"\\?\")?.split('#');
+    let (class, model, instance) = (parts.next()?, parts.next()?, parts.next()?);
+    let plain = [class, model, instance]
+        .iter()
+        .all(|p| !p.is_empty() && !p.contains(['\\', '/']));
+    plain.then(|| {
+        format!(r"SYSTEM\CurrentControlSet\Enum\{class}\{model}\{instance}\Device Parameters")
+    })
+}
 
-    pub(super) struct Backend;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    impl Backend {
-        pub(super) fn new() -> Self {
-            Self
-        }
-        pub(super) fn refresh(&mut self) -> Vec<DisplayInfo> {
-            Vec::new()
-        }
-        pub(super) fn read(&mut self, _: &str, _: Control) -> Option<f32> {
-            None
-        }
-        pub(super) fn write(&mut self, _: &str, _: Control, _: f32) -> bool {
-            false
-        }
-        pub(super) fn set_tone(&mut self, _: &str, _: &Tone) -> bool {
-            false
-        }
-        pub(super) fn set_shade(&mut self, _: &str, _: f32) -> bool {
-            false
+    #[test]
+    fn a_device_path_names_its_registry_entry() {
+        let path = r"\\?\DISPLAY#GSM5B09#5&2a3b4c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(
+            enum_key(path).as_deref(),
+            Some(
+                r"SYSTEM\CurrentControlSet\Enum\DISPLAY\GSM5B09\5&2a3b4c&0&UID4352\Device Parameters"
+            )
+        );
+        for bad in ["", r"\\?\", r"\\?\DISPLAY#GSM5B09", r"\\?\DISPLAY##x#y"] {
+            assert_eq!(enum_key(bad), None, "{bad}");
         }
     }
 
-    pub(super) fn watch(_: impl Fn() + Send + 'static) -> bool {
-        false
+    /// The system calls themselves, on whatever displays this machine has (CI's are virtual).
+    /// Changes nothing that lasts. Not on Linux, where tests often run in a live session.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn displays_can_be_listed_and_restored() {
+        let mut displays = Displays::new();
+        let found = displays.refresh();
+        println!("{found:#?}");
+        for d in &found {
+            assert!(displays.set_shade(&d.key, 0.0));
+            assert!(displays.set_tone(&d.key, &Tone::default()));
+        }
+        #[cfg(target_os = "windows")]
+        for d in &found {
+            assert!(displays.set_shade(&d.key, 0.2), "{d:?}");
+            assert!(displays.set_shade(&d.key, 0.0), "{d:?}");
+            let warm = Tone {
+                kelvin: 6000,
+                ..Tone::default()
+            };
+            println!(
+                "{}: gamma table {}",
+                d.name,
+                displays.set_tone(&d.key, &warm)
+            );
+            displays.set_tone(&d.key, &Tone::default());
+        }
+        assert_eq!(displays.refresh(), found);
     }
 }

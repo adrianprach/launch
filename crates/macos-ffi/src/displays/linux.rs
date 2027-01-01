@@ -1,7 +1,7 @@
 //! Linux displays: the monitors of the Wayland session, their own controls over DDC/CI
 //! (`/dev/i2c-N`, which the `i2c` group may open) or the laptop backlight (logind), and
 //! software adjustments through `wlr-gamma-control` (Hyprland, Sway and other wlroots-style
-//! compositors; GNOME and KDE don't offer it).
+//! compositors) or GNOME's own interface. KDE offers neither.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -19,6 +19,7 @@ use wayland_protocols_wlr::gamma_control::v1::client::{
 
 use super::ddc::{self, Reply, Value};
 use super::edid::Edid;
+use super::mutter::{Mutter, same_connector};
 use super::tone::{Tone, curves};
 use super::{Control, DisplayInfo, Hardware};
 
@@ -388,6 +389,7 @@ struct Display {
 #[derive(Default)]
 pub(super) struct Backend {
     wayland: Option<Wayland>,
+    mutter: Option<Mutter>,
     displays: Vec<Display>,
 }
 
@@ -404,22 +406,26 @@ impl Backend {
         if let Some(w) = &mut self.wayland {
             w.sync();
         }
+        let wlr = (self.wayland.as_ref()).is_some_and(|w| w.state.manager.is_some());
+        if self.mutter.is_none() && !wlr {
+            self.mutter = Mutter::connect();
+        }
         let connected = connectors(Path::new(DRM));
         // The session's own outputs, so a nested or headless output is never mistaken for a
-        // real monitor. Without Wayland, whatever is plugged in.
-        let names: Vec<String> = match &self.wayland {
-            Some(w) => w
-                .state
-                .outputs
-                .iter()
-                .filter_map(|o| o.name.clone())
-                .collect(),
-            None => connected.iter().map(|c| c.name.clone()).collect(),
+        // real monitor. Without Wayland, or from a compositor too old to name them, whatever is
+        // plugged in.
+        let named: Vec<String> = (self.wayland.iter())
+            .flat_map(|w| w.state.outputs.iter().filter_map(|o| o.name.clone()))
+            .collect();
+        let names = if named.is_empty() {
+            connected.iter().map(|c| c.name.clone()).collect()
+        } else {
+            named
         };
         self.displays.clear();
         let mut out: Vec<DisplayInfo> = Vec::new();
         for name in names {
-            let connector = connected.iter().find(|c| c.name == name);
+            let connector = connected.iter().find(|c| same_connector(&c.name, &name));
             let edid = connector.and_then(|c| c.edid.as_ref());
             let mut key = edid.map_or_else(|| name.clone(), Edid::key);
             if out.iter().any(|d| d.key == key) {
@@ -432,9 +438,10 @@ impl Backend {
                 Some(c) if !is_panel(&name) => open_bus(c.bus),
                 _ => (None, Hardware::None(None)),
             };
-            let ramp = match &mut self.wayland {
-                Some(w) => w.global(&name).is_some_and(|global| w.can_adjust(global)),
-                None => false,
+            let ramp = match (&mut self.wayland, &self.mutter) {
+                (_, Some(m)) => m.can_adjust(&name),
+                (Some(w), None) => w.global(&name).is_some_and(|global| w.can_adjust(global)),
+                (None, None) => false,
             };
             out.push(DisplayInfo {
                 key: key.clone(),
@@ -495,6 +502,9 @@ impl Backend {
         let Some(connector) = self.display(key).map(|d| d.connector.clone()) else {
             return false;
         };
+        if let Some(m) = &mut self.mutter {
+            return m.set(&connector, tone);
+        }
         let Some(w) = &mut self.wayland else {
             return tone.is_neutral();
         };

@@ -30,7 +30,8 @@
 //! - [`displays`]: brightness, contrast and colour of the connected displays. On macOS: gamma
 //!   tables, a click-through dimming window, `DisplayServices` for Apple panels and DDC/CI over
 //!   `IOAVService` (both private, looked up at run time). On Linux: DDC/CI over `/dev/i2c-*`,
-//!   the kernel backlight and `wlr-gamma-control`.
+//!   the kernel backlight, and `wlr-gamma-control` or Mutter's D-Bus interface. On Windows:
+//!   `dxva2` DDC/CI, WMI, `SetDeviceGammaRamp` and a click-through dimming window.
 //! - [`clipboard`] / [`foreground`] (Windows): the clipboard history listener
 //!   (`AddClipboardFormatListener` on a message-only window) and raw clipboard reads, and paste
 //!   into the previous app (`GetForegroundWindow` / `SetForegroundWindow`, token elevation,

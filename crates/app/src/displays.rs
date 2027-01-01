@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -152,7 +153,7 @@ pub(crate) enum Method {
     Monitor,
     /// The graphics card's gamma table.
     Software,
-    /// A dark window over the display (macOS).
+    /// A dark window over the display (macOS and Windows).
     Overlay,
 }
 
@@ -311,7 +312,12 @@ impl Display {
             }
         }
         let shade = self.info.shade && setting == Setting::Brightness;
-        if shade && (self.saved.method == Method::Overlay || !self.info.ramp) {
+        let overlay = match self.saved.method {
+            Method::Overlay => true,
+            Method::Software => false,
+            Method::Auto | Method::Monitor => !Displays::RAMP_DIMS_FULLY,
+        };
+        if shade && (overlay || !self.info.ramp) {
             Route::Shade
         } else if self.info.ramp {
             Route::Ramp
@@ -433,6 +439,28 @@ pub(crate) enum Job {
         key: String,
         soft: Soft,
     },
+    /// Launch is quitting: take the software adjustments back and say when that's done.
+    Quit,
+}
+
+/// The worker's queue, for [`restore`].
+static WORKER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+/// The signal that the worker has finished. Its sender is dropped with the worker.
+static FINISHED: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+/// Takes software adjustments back before Launch quits. Windows and GNOME would keep them; the
+/// others drop them with the process anyway.
+pub(crate) fn restore() {
+    let take = |job| {
+        let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        worker.send(job).ok()
+    };
+    if take(Job::Quit).is_some()
+        && let Some(finished) = FINISHED.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        // Returns as soon as the worker is gone.
+        let _ = finished.recv_timeout(Duration::from_secs(2));
+    }
 }
 
 #[derive(Debug)]
@@ -503,6 +531,7 @@ impl Worker {
             batch.extend(jobs.try_iter());
             for job in latest(batch) {
                 match job {
+                    Job::Quit => return,
                     Job::Refresh => {
                         let found = self.find();
                         self.ask(&found);
@@ -656,9 +685,12 @@ impl DisplaysModel {
             .filter(|(_, saved)| saved.adjusts())
             .map(|(key, saved)| (key.clone(), saved.soft()))
             .collect();
+        let (finished, when_finished) = channel::<()>();
         let started = std::thread::Builder::new()
             .name("launch-displays".to_owned())
             .spawn(move || {
+                // Dropped last, after the worker and the displays it holds.
+                let _finished = finished;
                 let worker = Worker {
                     displays: Displays::new(),
                     soft,
@@ -674,6 +706,8 @@ impl DisplaysModel {
         watch_displays(move || {
             let _ = on_change.send(Job::Changed);
         });
+        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(jobs.clone());
+        *FINISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(when_finished);
         self.jobs = Some(jobs);
         self.events = Some(events);
     }

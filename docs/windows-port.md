@@ -135,6 +135,11 @@ the current code.
   (`windows_display.rs`); now playing, thumbnails and transport from WinRT's
   `GlobalSystemMediaTransportControlsSessionManager`, whose change events refresh the card
   (`windows_media.rs`, `now_playing::Player::Session`).
+- Displays (`displays/win32.rs`): `QueryDisplayConfig` lists the monitors; their own controls go
+  over DDC/CI (`dxva2`), a laptop panel's over WMI. Gamma and colour temperature use
+  `SetDeviceGammaRamp`, which Windows limits to about half brightness, so software dimming uses a
+  click-through layered window instead. Windows keeps a gamma table after the program that set it
+  ends; Launch puts the old one back when it quits.
 - Apps: Start Menu shortcuts (`*.lnk` under `%ProgramData%` then `%APPDATA%`
   `\Microsoft\Windows\Start Menu\Programs`) plus the `shell:AppsFolder` list (Store/UWP apps)
   when a default Start Menu folder is searched. The walk, the `.lnk` target read (MS-SHLLINK, in
