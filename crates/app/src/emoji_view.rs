@@ -695,8 +695,7 @@ pub(crate) fn handle_emoji_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> 
         return true;
     }
     if ev.is_command(',') {
-        s.settings.open();
-        s.settings.focus();
+        s.show_settings();
         return true;
     }
     if ev.key == Key::Escape {

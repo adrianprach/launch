@@ -242,7 +242,7 @@ Pushing a `v*` tag runs the release workflow. It signs when these repo secrets a
 | `macos-ffi` | the only crate allowed `unsafe`, kept to a short, audited list of system calls |
 | `app` | the UI, Settings window, notch and menu-bar icon, and the yabai socket client behind Spaces (macOS) |
 
-Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` covers notch hover tracking, screen/Space notifications, output volume, read-only CPU/memory and socket counters, Dictionary Services, read-only EventKit, Accessibility tab titles, and display brightness and colour. Each `unsafe` block carries a `// SAFETY:` comment; [AGENTS.md](AGENTS.md) lists everything that's allowed and why.
+Every crate except `macos-ffi` forbids `unsafe`. `macos-ffi` covers notch hover tracking, screen/Space notifications, output volume, read-only CPU/memory and socket counters, Dictionary Services, read-only EventKit, Accessibility tab titles, display brightness and colour, and keeping focus on Hyprland. Each `unsafe` block carries a `// SAFETY:` comment; [AGENTS.md](AGENTS.md) lists everything that's allowed and why.
 
 ## Credits and acknowledgements
 

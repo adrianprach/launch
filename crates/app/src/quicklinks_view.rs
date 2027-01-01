@@ -1155,8 +1155,7 @@ pub(crate) fn handle_prompt_key(
         }
     }
     if ev.is_command(',') {
-        s.settings.open();
-        s.settings.focus();
+        s.show_settings();
         return true;
     }
     false
@@ -1209,8 +1208,7 @@ pub(crate) fn handle_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
         }
     }
     if ev.is_command(',') {
-        s.settings.open();
-        s.settings.focus();
+        s.show_settings();
         return true;
     }
     if ev.key == Key::Escape {
