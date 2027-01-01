@@ -248,6 +248,7 @@ fn render_filter_popover(current: SnippetFilter, scale: f32, p: &Palette) -> El 
             .hover(p.hover)
             .on_press_tx(move |s: &mut Launcher, tx| {
                 s.set_snippet_filter(filter);
+                s.reveal_selection(tx);
                 s.snippet_filter_open = false;
                 s.refocus_active_input(Some(tx));
             })
@@ -289,7 +290,10 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Search snippets, ;keywords, or tags…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.snippet_query)
-    .on_input_change(|s: &mut Launcher, _| s.recompute_snippet_filter())
+    .on_input_change(|s: &mut Launcher, tx| {
+        s.recompute_snippet_filter();
+        s.reveal_selection(tx);
+    })
     .on_input_key(crate::handle_snippet_browse_key)
     .on_submit(|s: &mut Launcher, tx| {
         let paste = crate::snippet_paste_on_enter(s, false);

@@ -82,6 +82,7 @@ pub(crate) struct AiUi {
     /// sent with the next prompt.
     pub(crate) pending_context: Option<String>,
     matcher: RefCell<Matcher>,
+    thread_scroll: crate::TextScroll,
 }
 
 impl Default for AiUi {
@@ -93,6 +94,11 @@ impl Default for AiUi {
 }
 
 impl AiUi {
+    #[cfg(test)]
+    pub(crate) fn scrolled(&self) -> f32 {
+        self.thread_scroll.0.get()
+    }
+
     pub(crate) fn new(store: Arc<Mutex<AiConversationStore>>) -> Self {
         let initial_filtered = {
             let guard = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,6 +118,7 @@ impl AiUi {
             flash: None,
             pending_context: None,
             matcher: RefCell::new(Matcher::new(Config::DEFAULT)),
+            thread_scroll: crate::TextScroll::default(),
         }
     }
 
@@ -947,6 +954,15 @@ fn handle_ai_chat_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_ai_settings();
         return true;
     }
+    // With nothing typed, the arrows have no cursor to move: they scroll the conversation.
+    if s.ai.input.text.is_empty()
+        && s.ai.active.is_some()
+        && s.ai
+            .thread_scroll
+            .handle_key("ai-thread-scroll", ev, s.prefs.nav_style, tx)
+    {
+        return true;
+    }
     if ev.key == Key::Escape {
         if s.ai.is_streaming() {
             s.stop_ai_stream();
@@ -962,13 +978,14 @@ fn handle_ai_chat_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn move_ai_history_selection(s: &mut Launcher, delta: isize) {
+fn move_ai_history_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
     let n = s.ai.history_filtered.len();
     if n == 0 {
         s.ai.history_picked = 0;
         return;
     }
     s.ai.history_picked = ((s.ai.history_picked as isize + delta).rem_euclid(n as isize)) as usize;
+    s.reveal_selection(tx);
 }
 
 fn handle_ai_history_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -977,15 +994,16 @@ fn handle_ai_history_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if is_nav_down(ev, s.prefs.nav_style) {
-        move_ai_history_selection(s, 1);
+        move_ai_history_selection(s, 1, tx);
         return true;
     }
     if is_nav_up(ev, s.prefs.nav_style) {
-        move_ai_history_selection(s, -1);
+        move_ai_history_selection(s, -1, tx);
         return true;
     }
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         s.set_ai_history_filter(s.ai.history_filter.next());
+        s.reveal_selection(tx);
         return true;
     }
     if is_cmd_char(ev, 'n') {
@@ -1507,13 +1525,15 @@ fn render_ai_chat_view(s: &Launcher, p: &Palette) -> El {
                 p,
             ));
         }
-        col()
-            .key("ai-thread-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(thread)
+        s.ai.thread_scroll.track(
+            col()
+                .key("ai-thread-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(thread),
+        )
     } else {
         let model = active_model_name(s);
         let (title, hint) = if s.prefs.ai.enabled {
@@ -1662,9 +1682,10 @@ fn render_ai_history_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Search AI conversations…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.ai.history_query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.ai.history_picked = 0;
         s.recompute_ai_history_filter();
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_ai_key)
     .on_submit(|s: &mut Launcher, tx| s.open_picked_ai_conversation(Some(tx)));

@@ -978,7 +978,7 @@ pub(crate) fn handle_sleep_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> 
         let n = visible(s).len();
         if n > 0 {
             s.bedtime.picked = (s.bedtime.picked as isize + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("sleep-row-{}", s.bedtime.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -1015,8 +1015,9 @@ pub(crate) fn render_sleep_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Sleep Schedule", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.bedtime.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.bedtime.picked = 0;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_sleep_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_sleep_action(tx));

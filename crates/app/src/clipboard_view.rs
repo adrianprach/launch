@@ -31,7 +31,10 @@ pub fn render_clipboard_view(s: &Launcher, _system_dark: bool, p: &Palette) -> E
     .color(p.text)
     .placeholder("Search copied text, links, images, files…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.clipboard_query)
-    .on_input_change(|s: &mut Launcher, _| s.recompute_clipboard_filter())
+    .on_input_change(|s: &mut Launcher, tx| {
+        s.recompute_clipboard_filter();
+        s.reveal_selection(tx);
+    })
     .on_input_key(crate::handle_clipboard_key)
     .on_submit(|s: &mut Launcher, tx| {
         let paste = crate::clipboard_paste_on_enter(s, false);
@@ -285,6 +288,7 @@ fn render_filter_popover(current: ClipboardFilter, scale: f32, p: &Palette) -> E
             .hover(p.hover)
             .on_press_tx(move |s: &mut Launcher, tx| {
                 s.set_clipboard_filter(filter);
+                s.reveal_selection(tx);
                 s.clipboard_filter_open = false;
                 s.refocus_active_input(Some(tx));
             })

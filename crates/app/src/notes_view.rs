@@ -466,6 +466,24 @@ impl NotesState {
         }
     }
 
+    /// Keeps the keyboard selection of the open popover (note switcher or ⌘K) on screen.
+    fn reveal_popover_selection(&self, tx: &mut Tx) {
+        let selected = if self.switcher_open {
+            crate::SelectedRow::indexed(
+                "notes-switcher-scroll",
+                "notes-switcher-row",
+                self.switcher_picked,
+            )
+        } else {
+            crate::SelectedRow::indexed(
+                "notes-action-scroll",
+                "notes-action-row",
+                self.action_panel.picked,
+            )
+        };
+        selected.reveal(tx);
+    }
+
     fn close_popovers(&mut self) {
         self.switcher_open = false;
         self.switcher_query.clear();
@@ -834,10 +852,12 @@ fn handle_switcher_key(s: &mut NotesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Down if n > 0 => {
             s.switcher_picked = (s.switcher_picked + 1) % n;
+            s.reveal_popover_selection(tx);
             true
         }
         Key::Up if n > 0 => {
             s.switcher_picked = (s.switcher_picked + n - 1) % n;
+            s.reveal_popover_selection(tx);
             true
         }
         _ if is_cmd_char(ev, 'o') => {
@@ -863,10 +883,12 @@ fn handle_action_key(s: &mut NotesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Down if n > 0 => {
             s.action_panel.picked = (s.action_panel.picked + 1) % n;
+            s.reveal_popover_selection(tx);
             true
         }
         Key::Up if n > 0 => {
             s.action_panel.picked = (s.action_panel.picked + n - 1) % n;
+            s.reveal_popover_selection(tx);
             true
         }
         _ if is_cmd_char(ev, 'k') => {
@@ -1323,7 +1345,10 @@ fn render_switcher(s: &NotesState, p: &Palette) -> El {
         .color(p.text)
         .placeholder("Search notes…", p.text_faint)
         .on_edit(|s: &mut NotesState| &mut s.switcher_query)
-        .on_input_change(|s: &mut NotesState, _| s.switcher_picked = 0)
+        .on_input_change(|s: &mut NotesState, tx| {
+            s.switcher_picked = 0;
+            s.reveal_popover_selection(tx);
+        })
         .on_input_key(handle_switcher_key)
         .on_submit(|s: &mut NotesState, tx| s.open_switcher_pick(tx));
 
@@ -1342,7 +1367,7 @@ fn render_switcher(s: &NotesState, p: &Palette) -> El {
         let current = s.editing_id.as_deref() == Some(id.as_str());
         let target = id.clone();
         let mut r = row()
-            .key(format!("notes-switcher-row-{id}"))
+            .key(format!("notes-switcher-row-{idx}"))
             .role("option")
             .label(title.clone())
             .h(32.0)
@@ -1476,7 +1501,10 @@ fn render_action_panel(s: &NotesState, p: &Palette) -> El {
         .color(p.text)
         .placeholder("Search for actions…", p.text_faint)
         .on_edit(|s: &mut NotesState| &mut s.action_panel.query)
-        .on_input_change(|s: &mut NotesState, _| s.action_panel.picked = 0)
+        .on_input_change(|s: &mut NotesState, tx| {
+            s.action_panel.picked = 0;
+            s.reveal_popover_selection(tx);
+        })
         .on_input_key(handle_action_key)
         .on_submit(|s: &mut NotesState, tx| execute_picked_action(s, tx));
 
@@ -1653,13 +1681,13 @@ pub(crate) fn handle_notes_search_key(s: &mut crate::Launcher, ev: &KeyEvent, tx
     if crate::is_nav_down(ev, s.prefs.nav_style) {
         if n > 0 {
             s.notes_search.picked = (s.notes_search.picked + 1).min(n - 1);
-            tx.scroll_into_view(format!("notes-search-row-{}", s.notes_search.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
     if crate::is_nav_up(ev, s.prefs.nav_style) {
         s.notes_search.picked = s.notes_search.picked.saturating_sub(1);
-        tx.scroll_into_view(format!("notes-search-row-{}", s.notes_search.picked));
+        s.reveal_selection(tx);
         return true;
     }
     if is_cmd_char(ev, 'n') {
@@ -1668,6 +1696,7 @@ pub(crate) fn handle_notes_search_key(s: &mut crate::Launcher, ev: &KeyEvent, tx
     }
     if is_cmd_char(ev, 'p') {
         s.toggle_pin_picked_note();
+        s.reveal_selection(tx);
         return true;
     }
     if is_cmd_shift_char(ev, 'c') {
@@ -1714,9 +1743,10 @@ pub(crate) fn render_notes_search_view(s: &crate::Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Search notes…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.notes_search.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.notes_search.picked = 0;
         s.recompute_notes_filter();
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_notes_search_key)
     .on_submit(|s: &mut Launcher, tx| s.open_picked_note(tx));
@@ -2462,6 +2492,42 @@ mod tests {
         let body = "text\n```\nopen";
         let (_, _, fills) = markdown_decorations(body, 14.0, &p);
         assert_eq!(fills.len(), 1);
+    }
+
+    #[test]
+    fn popover_selection_stays_on_screen() {
+        let mut store = NoteStore::in_memory(vec![]);
+        for i in 0..30 {
+            store.create(format!("Note {i}"), SCENE_NOW_SECS + i);
+        }
+        let mut rt = runtime_with(store);
+        let mut t = 0.016;
+        let mut settle = |rt: &mut Runtime<NotesState>| {
+            for _ in 0..10 {
+                t += 0.1;
+                rt.frame(t);
+            }
+        };
+        rt.update(|s, tx| s.toggle_switcher(tx));
+        settle(&mut rt);
+        // Down past the end and around to the top, then up to the last note, then a search.
+        let keys = std::iter::repeat_n(Key::Down, 30).chain([Key::Up, Key::Text("note".into())]);
+        for key in keys {
+            rt.key(KeyEvent {
+                key: key.clone(),
+                mods: Mods::default(),
+            });
+            settle(&mut rt);
+            let picked = rt.state.switcher_picked;
+            let (list, _) = rt.presented("notes-switcher-scroll").expect("list");
+            let (row, _) = rt
+                .presented(&format!("notes-switcher-row-{picked}"))
+                .expect("selected row");
+            assert!(
+                row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3],
+                "{key:?}: row {picked} at {row:?} is outside {list:?}"
+            );
+        }
     }
 
     #[test]

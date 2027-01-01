@@ -666,6 +666,7 @@ pub(crate) fn handle_emoji_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> 
             s.emoji.category.next()
         };
         s.set_emoji_category(next);
+        tx.scroll_to("emoji-scroll", 0.0, 0.0);
         return true;
     }
     if is_cmd_shift_char(ev, 't') {
@@ -736,9 +737,10 @@ pub(crate) fn render_emoji_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Search Emoji & Symbols…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.emoji.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.emoji.flash = None;
         s.rebuild_emoji_grid(true);
+        tx.scroll_to("emoji-scroll", 0.0, 0.0);
     })
     .on_input_key(handle_emoji_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_emoji_action(tx));

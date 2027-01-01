@@ -1823,7 +1823,10 @@ pub(crate) fn render_spaces_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Search windows and desktops…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.spaces.query)
-    .on_input_change(|s: &mut Launcher, _| s.spaces_query_changed())
+    .on_input_change(|s: &mut Launcher, tx| {
+        s.spaces_query_changed();
+        s.spaces_select(s.spaces.sel, tx);
+    })
     .on_input_key(handle_spaces_key)
     .on_submit(|s: &mut Launcher, tx| s.spaces_go(tx));
 

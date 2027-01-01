@@ -1053,7 +1053,7 @@ pub(crate) fn handle_hypr_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> b
         let n = visible_rows(s).len();
         if n > 0 {
             s.hypr.picked = (s.hypr.picked as isize + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("hypr-row-{}", s.hypr.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -1116,8 +1116,9 @@ pub(crate) fn render_hypr_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder(s.hypr.list.placeholder(), p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.hypr.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.hypr.picked = 0;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_hypr_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_hypr_action(tx));

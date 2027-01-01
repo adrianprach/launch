@@ -68,6 +68,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -2131,6 +2132,9 @@ impl Launcher {
     }
 
     pub(crate) fn sync_window_size(&self, tx: &mut Tx) {
+        // Every change of screen comes through here. A list keeps its scroll position while
+        // another screen covers it, but its selection starts over.
+        self.reveal_selection(tx);
         let (target_w, target_h) = self.target_launcher_size();
         let (last_w, last_h) = self.last_window_size.get();
         if (last_w - target_w).abs() > 0.5 || (last_h - target_h).abs() > 0.5 {
@@ -2292,14 +2296,16 @@ impl Launcher {
         if self.query.text.trim().is_empty() {
             self.recompute_filter_sync();
             self.select_root_item_by_id(&id);
-            if let Some(key) = self.current_scroll_key() {
-                tx.scroll_into_view(key);
-            }
+            self.reveal_selection(tx);
         }
     }
 
-    pub(crate) fn refocus_active_input(&mut self, tx: Option<&mut Tx>) {
+    pub(crate) fn refocus_active_input(&mut self, mut tx: Option<&mut Tx>) {
         self.clear_all_field_focus();
+        // Esc clears a search through here, which puts the selection back on the first row.
+        if let Some(tx) = tx.as_deref_mut() {
+            self.reveal_selection(tx);
+        }
         if self.action_panel.open {
             self.action_panel.query.focused = true;
             if let Some(tx) = tx {
@@ -4564,6 +4570,137 @@ impl Launcher {
     }
 }
 
+/// How far a page of text (a definition, an AI conversation) is scrolled, so that ↑ and ↓ can
+/// move it while the query field keeps the focus.
+#[derive(Clone, Default)]
+pub(crate) struct TextScroll(Rc<Cell<f32>>);
+
+impl TextScroll {
+    /// One press of an arrow key, as Rune scrolls a focused scroll view.
+    const LINE: f32 = 40.0;
+
+    /// Follows the scroll view `view`.
+    pub(crate) fn track(&self, view: El) -> El {
+        let offset = Rc::clone(&self.0);
+        view.on_scroll_offset(move |at| offset.set(at.offset[1]))
+    }
+
+    /// Scrolls the view keyed `key` when `ev` is ↑ or ↓ (or their Vim keys).
+    pub(crate) fn handle_key(
+        &self,
+        key: &str,
+        ev: &KeyEvent,
+        style: NavStyle,
+        tx: &mut Tx,
+    ) -> bool {
+        let by = if is_nav_down(ev, style) {
+            Self::LINE
+        } else if is_nav_up(ev, style) {
+            -Self::LINE
+        } else {
+            return false;
+        };
+        let to = (self.0.get() + by).max(0.0);
+        // Two presses can land before the next frame reports the offset.
+        self.0.set(to);
+        tx.scroll_to_y(key, to);
+        true
+    }
+}
+
+/// The list a screen's keyboard selection moves through.
+pub(crate) struct SelectedRow {
+    /// Key of the scroll view around the list.
+    list: &'static str,
+    /// Key of the selected row; `None` while the selection is above the list (an answer card).
+    row: Option<String>,
+    /// The first row: shown with whatever heads the list (padding, a section title).
+    first: bool,
+}
+
+impl SelectedRow {
+    pub(crate) fn indexed(list: &'static str, row: &str, picked: usize) -> Self {
+        Self {
+            list,
+            row: Some(format!("{row}-{picked}")),
+            first: picked == 0,
+        }
+    }
+
+    /// Scrolls the list just far enough to show the row.
+    pub(crate) fn reveal(self, tx: &mut Tx) {
+        match self.row {
+            Some(row) if !self.first => tx.scroll_into_view_in(self.list, row),
+            _ => tx.scroll_to(self.list, 0.0, 0.0),
+        }
+    }
+}
+
+impl Launcher {
+    /// The selected row of the list on screen, if this screen has one.
+    fn selected_row(&self) -> Option<SelectedRow> {
+        let indexed = SelectedRow::indexed;
+        if self.action_panel.open {
+            return Some(indexed(
+                "action-panel-scroll",
+                "action-panel-row",
+                self.action_panel.picked,
+            ));
+        }
+        Some(match self.mode {
+            LauncherMode::Root => SelectedRow {
+                list: "results-scroll",
+                row: self.current_scroll_key(),
+                first: self.picked <= self.answer_slots(),
+            },
+            LauncherMode::Clipboard => SelectedRow {
+                list: "clip-list-scroll",
+                row: Some(self.selected_clipboard_item()?.id),
+                first: self.clipboard_picked == 0,
+            },
+            LauncherMode::Snippets => SelectedRow {
+                list: "snip-list-scroll",
+                row: Some(self.selected_snippet()?.id),
+                first: self.snippet_picked == 0,
+            },
+            LauncherMode::Notes => indexed(
+                "notes-search-scroll",
+                "notes-search-row",
+                self.notes_search.picked,
+            ),
+            LauncherMode::Quicklinks => indexed("ql-scroll", "ql-row", self.ql.picked),
+            LauncherMode::Caffeinate => indexed("caff-scroll", "caff-row", self.caff.picked),
+            LauncherMode::Processes => indexed("proc-scroll", "proc-row", self.procs.picked),
+            LauncherMode::Ports => indexed("ports-scroll", "port-row", self.ports.picked),
+            LauncherMode::Displays => {
+                indexed("displays-scroll", "display-row", self.displays.picked)
+            }
+            LauncherMode::Schedule => {
+                indexed("schedule-scroll", "schedule-row", self.schedule.picked)
+            }
+            LauncherMode::Sleep => indexed("sleep-scroll", "sleep-row", self.bedtime.picked),
+            LauncherMode::CalcHistory => indexed("calc-scroll", "calc-row", self.calc.picked),
+            LauncherMode::QuickAi if self.ai.subview == AiSubview::History => indexed(
+                "ai-history-scroll",
+                "ai-history-row",
+                self.ai.history_picked,
+            ),
+            #[cfg(target_os = "linux")]
+            LauncherMode::Hypr => indexed("hypr-scroll", "hypr-row", self.hypr.picked),
+            // Emoji and Spaces lay out more than one item per row and scroll themselves.
+            _ => return None,
+        })
+    }
+
+    /// Keeps the keyboard selection on screen. Every handler that moves the selection or changes
+    /// what is listed calls this, so the mouse is never needed to find it.
+    pub(crate) fn reveal_selection(&self, tx: &mut Tx) {
+        if let Some(selected) = self.selected_row() {
+            selected.reveal(tx);
+        }
+    }
+}
+
 pub(crate) const MACOS_PREVIEW_BUNDLE_ID: &str = "com.apple.Preview";
 
 /// Raster formats Rune's image decoder handles (what Quick Look can draw for a file).
@@ -5537,9 +5674,7 @@ fn move_clipboard_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
         return;
     }
     s.clipboard_picked = ((s.clipboard_picked as isize + delta).rem_euclid(n as isize)) as usize;
-    if let Some(item) = s.selected_clipboard_item() {
-        tx.scroll_into_view(item.id);
-    }
+    s.reveal_selection(tx);
 }
 
 fn move_snippet_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
@@ -5548,9 +5683,7 @@ fn move_snippet_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
         return;
     }
     s.snippet_picked = ((s.snippet_picked as isize + delta).rem_euclid(n as isize)) as usize;
-    if let Some(item) = s.selected_snippet() {
-        tx.scroll_into_view(item.id);
-    }
+    s.reveal_selection(tx);
 }
 
 /// Text and link entries can be sent to Quick AI (images and files can't).
@@ -5593,6 +5726,7 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
     }
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         s.set_clipboard_filter(s.clipboard_filter.next());
+        s.reveal_selection(tx);
         return true;
     }
     if is_cmd_shift_char(ev, 't') {
@@ -5609,6 +5743,7 @@ pub(crate) fn handle_clipboard_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx)
     }
     if is_cmd_char(ev, 'p') {
         s.toggle_pin_selected_clipboard();
+        s.reveal_selection(tx);
         return true;
     }
     if is_cmd_shift_char(ev, 'a') {
@@ -5681,6 +5816,7 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
     }
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
         s.set_snippet_filter(s.snippet_filter.next());
+        s.reveal_selection(tx);
         return true;
     }
     if is_cmd_shift_char(ev, 't') {
@@ -5705,6 +5841,7 @@ pub(crate) fn handle_snippet_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mu
     }
     if is_cmd_char(ev, 'p') {
         s.toggle_pin_selected_snippet();
+        s.reveal_selection(tx);
         return true;
     }
     if (ev.key == Key::Backspace || ev.key == Key::Delete) && ev.mods.cmd {
@@ -5752,9 +5889,7 @@ fn move_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
         return;
     }
     s.picked = ((s.picked as isize + delta).rem_euclid(n as isize)) as usize;
-    if let Some(key) = s.current_scroll_key() {
-        tx.scroll_into_view(key);
-    }
+    s.reveal_selection(tx);
 }
 
 fn is_ctrl_char(ev: &KeyEvent, ch: char, ctrl_byte: &str) -> bool {
@@ -6709,7 +6844,7 @@ fn filtered_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
     (title, filtered)
 }
 
-fn move_action_panel_selection(s: &mut Launcher, delta: isize) {
+fn move_action_panel_selection(s: &mut Launcher, delta: isize, tx: &mut Tx) {
     let n = filtered_panel_actions(s).1.len();
     if n == 0 {
         s.action_panel.picked = 0;
@@ -6717,6 +6852,7 @@ fn move_action_panel_selection(s: &mut Launcher, delta: isize) {
     }
     s.action_panel.picked =
         ((s.action_panel.picked as isize + delta).rem_euclid(n as isize)) as usize;
+    s.reveal_selection(tx);
 }
 
 fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
@@ -7023,16 +7159,17 @@ fn render_action_panel_overlay(s: &Launcher, p: &Palette) -> Option<El> {
         .color(p.text)
         .placeholder("Search for actions…", p.text_faint)
         .on_edit(|s: &mut Launcher| &mut s.action_panel.query)
-        .on_input_change(|s: &mut Launcher, _| {
+        .on_input_change(|s: &mut Launcher, tx| {
             s.action_panel.picked = 0;
+            s.reveal_selection(tx);
         })
         .on_input_key(|s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx| {
             if is_nav_down(ev, s.prefs.nav_style) {
-                move_action_panel_selection(s, 1);
+                move_action_panel_selection(s, 1, tx);
                 return true;
             }
             if is_nav_up(ev, s.prefs.nav_style) {
-                move_action_panel_selection(s, -1);
+                move_action_panel_selection(s, -1, tx);
                 return true;
             }
             if ev.key == Key::Escape || is_cmd_char(ev, 'k') {
@@ -7523,11 +7660,11 @@ impl Launcher {
     pub(crate) fn handle_window_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.action_panel.open {
             if is_nav_down(ev, self.prefs.nav_style) {
-                move_action_panel_selection(self, 1);
+                move_action_panel_selection(self, 1, tx);
                 return true;
             }
             if is_nav_up(ev, self.prefs.nav_style) {
-                move_action_panel_selection(self, -1);
+                move_action_panel_selection(self, -1, tx);
                 return true;
             }
             if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
@@ -8784,6 +8921,9 @@ fn main() {
                     s.filtered = out.indices;
                     s.filter_version = s.filter_version.wrapping_add(1);
                     s.picked = 0;
+                    if s.mode == LauncherMode::Root {
+                        s.reveal_selection(tx);
+                    }
                     tx.instant();
                     changed = true;
                     let now = s.current_now();
@@ -11531,6 +11671,174 @@ mod tests {
                 force: true
             }]
         );
+    }
+
+    /// Whether the selected row is drawn inside its list.
+    #[track_caller]
+    fn assert_selection_visible(rt: &Runtime<Launcher>, when: &str) {
+        let selected = rt.state.selected_row().expect("a list");
+        let (list, _) = rt.presented(selected.list).expect("scroll view");
+        let row = selected.row.expect("a selected row");
+        let drawn = rt.presented(&format!("{}/{row}", selected.list));
+        let drawn = drawn.or_else(|| rt.presented(&row));
+        let Some((r, _)) = drawn else {
+            panic!("{when}: {row} isn't drawn");
+        };
+        assert!(
+            r[1] >= list[1] - 0.5 && r[1] + r[3] <= list[1] + list[3] + 0.5,
+            "{when}: {row} at {r:?} is outside {list:?}"
+        );
+    }
+
+    #[test]
+    fn keyboard_selection_stays_on_screen_in_every_list() {
+        type Open = fn(&mut Launcher);
+        let screens: &[(&str, &str, Open)] = &[
+            ("root", "s", |_| {}),
+            ("clipboard", "e", |s| s.enter_clipboard_mode(None)),
+            ("snippets", "e", |s| s.enter_snippets_mode(None)),
+            ("notes", "e", |s| s.enter_notes_mode(None)),
+            ("quicklinks", "g", |s| s.enter_quicklinks_mode(None)),
+            ("caffeinate", "", |s| s.enter_caffeinate_mode(None)),
+            ("processes", "e", process_view::load_kill_process_scene),
+            ("ports", "0", ports_view::load_ports_scene),
+            ("displays", "", displays_view::load_displays_scene),
+            ("schedule", "e", schedule_view::load_schedule_scene),
+            ("sleep", "", sleep_view::load_sleep_scene),
+            ("calc", "1", calc_history_view::load_calc_history_scene),
+            ("ai history", "e", ai_view::load_ai_history_scene),
+            #[cfg(target_os = "linux")]
+            ("hypr", "e", hypr_view::load_binds_scene),
+            ("actions", "", |s| s.action_panel.open = true),
+        ];
+        let run = |typed: &str, open: Open| {
+            let mut state = test_launcher(apps::sample_apps(), "");
+            open(&mut state);
+            state.refocus_active_input(None);
+            // Short enough that every screen's list overflows.
+            let mut rt = Runtime::new(
+                state,
+                launcher_view,
+                (LAUNCHER_WIDTH, 230.0),
+                Env::new(true, 2.0),
+            );
+            rt.on_key = Some(Launcher::handle_window_key);
+            let mut t = 0.0;
+            let mut press = |rt: &mut Runtime<Launcher>, key| press_and_settle(rt, &mut t, key);
+            rt.frame(0.0);
+            let first = rt.state.selected_row().expect("a list").row;
+            // Down the whole list and around to the top again.
+            let mut n = 0;
+            loop {
+                press(&mut rt, Key::Down);
+                n += 1;
+                assert_selection_visible(&rt, &format!("down {n}"));
+                if rt.state.selected_row().expect("a list").row == first || n == 60 {
+                    break;
+                }
+            }
+            assert!(n > 1, "only {n} row");
+            press(&mut rt, Key::Up);
+            assert_selection_visible(&rt, "up");
+            if !typed.is_empty() {
+                press(&mut rt, Key::Text(typed.into()));
+                assert_selection_visible(&rt, "typed");
+                press(&mut rt, Key::Up);
+                press(&mut rt, Key::Escape);
+                assert_selection_visible(&rt, "cleared");
+            }
+        };
+        std::thread::scope(|scope| {
+            for &(name, typed, open) in screens {
+                let screen = std::thread::Builder::new().name(name.to_owned());
+                screen
+                    .spawn_scoped(scope, move || run(typed, open))
+                    .expect("thread");
+            }
+        });
+    }
+
+    /// Presses `key`, then draws until everything has settled.
+    fn press_and_settle(rt: &mut Runtime<Launcher>, t: &mut f64, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        for _ in 0..10 {
+            *t += 0.1;
+            rt.frame(*t);
+        }
+    }
+
+    #[test]
+    fn leaving_a_screen_shows_the_first_root_result() {
+        let state = test_launcher(apps::sample_apps(), "s");
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, 230.0),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.frame(0.0);
+        let mut t = 0.0;
+        for _ in 0..8 {
+            press_and_settle(&mut rt, &mut t, Key::Down);
+        }
+        rt.update(|s, tx| s.enter_clipboard_mode(Some(tx)));
+        press_and_settle(&mut rt, &mut t, Key::Escape);
+        assert_eq!(rt.state.mode, LauncherMode::Root);
+        assert_selection_visible(&rt, "back from Clipboard History");
+
+        // Closing the launcher clears the search, for the next time it opens.
+        for _ in 0..8 {
+            press_and_settle(&mut rt, &mut t, Key::Down);
+        }
+        rt.update(reset_and_close);
+        press_and_settle(&mut rt, &mut t, Key::Escape);
+        assert_selection_visible(&rt, "opened again");
+    }
+
+    #[test]
+    fn arrows_scroll_a_definition_and_an_ai_conversation() {
+        launch_search::dictionary::set_lookup(Some(dictionary_view::sample_lookup));
+        type Open = fn(&mut Launcher);
+        let pages: [(&str, &str, Open); 2] = [
+            ("dict-scroll", "dict", |s| {
+                s.enter_dictionary_mode(Some("run"), None);
+            }),
+            ("ai-thread-scroll", "ai", ai_view::load_ai_markdown_scene),
+        ];
+        for (key, name, open) in pages {
+            let mut state = test_launcher(apps::sample_apps(), "");
+            open(&mut state);
+            state.refocus_active_input(None);
+            let mut rt = Runtime::new(
+                state,
+                launcher_view,
+                (LAUNCHER_WIDTH, 230.0),
+                Env::new(true, 2.0),
+            );
+            rt.on_key = Some(Launcher::handle_window_key);
+            rt.frame(0.0);
+            let mut t = 0.0;
+            let at = |rt: &Runtime<Launcher>| {
+                if name == "dict" {
+                    rt.state.dict.scrolled()
+                } else {
+                    rt.state.ai.scrolled()
+                }
+            };
+            // A conversation opens at its end, a definition at its start.
+            for _ in 0..60 {
+                press_and_settle(&mut rt, &mut t, Key::Up);
+            }
+            assert_eq!(at(&rt), 0.0, "{key}");
+            press_and_settle(&mut rt, &mut t, Key::Down);
+            assert_eq!(at(&rt), TextScroll::LINE, "{key}");
+            press_and_settle(&mut rt, &mut t, Key::Up);
+            assert_eq!(at(&rt), 0.0, "{key}");
+        }
     }
 
     #[test]

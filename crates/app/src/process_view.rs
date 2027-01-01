@@ -356,7 +356,7 @@ pub(crate) fn handle_process_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -
     }
     if is_cmd_char(ev, 's') {
         s.cycle_process_sort();
-        tx.scroll_into_view(format!("proc-row-{}", s.procs.picked));
+        s.reveal_selection(tx);
         return true;
     }
     let step = if crate::is_nav_down(ev, s.prefs.nav_style) {
@@ -370,7 +370,7 @@ pub(crate) fn handle_process_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -
         let n = visible_rows(s).len();
         if n > 0 {
             s.procs.picked = (s.procs.picked as isize + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("proc-row-{}", s.procs.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -512,8 +512,9 @@ pub(crate) fn render_process_view(s: &Launcher, p: &Palette) -> El {
         p.text_faint,
     )
     .on_edit(|s: &mut Launcher| &mut s.procs.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.procs.picked = 0;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_process_key)
     .on_submit(|s: &mut Launcher, _| s.kill_picked_process(false));
