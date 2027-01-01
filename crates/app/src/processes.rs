@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// One running application.
@@ -48,6 +48,28 @@ pub(crate) fn is_protected(bundle_id: Option<&str>) -> bool {
 
 fn simulated() -> bool {
     cfg!(test) || rune::is_headless()
+}
+
+/// The running app at `path` (an `.app`, a `.desktop` file or an `.exe`), when it has windows:
+/// one entry per process. On Linux that needs Hyprland, which knows the windows.
+pub(crate) fn running_at(path: &Path) -> Vec<ProcessEntry> {
+    let mut entries = if simulated() {
+        sample_entries()
+    } else {
+        platform::list_windowed()
+    };
+    entries.retain(|e| {
+        !e.background
+            && !is_protected(e.bundle_id.as_deref())
+            && e.bundle_path.as_deref().is_some_and(|p| {
+                if cfg!(target_os = "windows") {
+                    p.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
+                } else {
+                    p == path
+                }
+            })
+    });
+    entries
 }
 
 /// Running applications other than Launch itself, foreground apps first, each group sorted by
@@ -318,6 +340,10 @@ mod platform {
 
     use super::ProcessEntry;
 
+    pub(super) fn list_windowed() -> Vec<ProcessEntry> {
+        list()
+    }
+
     pub(super) fn list() -> Vec<ProcessEntry> {
         autoreleasepool(|_| {
             let current_pid = NSRunningApplication::currentApplication().processIdentifier();
@@ -418,7 +444,8 @@ mod platform {
         apps
     }
 
-    pub(super) fn list() -> Vec<ProcessEntry> {
+    /// The apps with windows on Hyprland; none elsewhere.
+    pub(super) fn list_windowed() -> Vec<ProcessEntry> {
         let me = std::process::id() as i32;
         let apps = installed();
         let mut seen = HashSet::new();
@@ -443,6 +470,14 @@ mod platform {
                 background: false,
             });
         }
+        out
+    }
+
+    pub(super) fn list() -> Vec<ProcessEntry> {
+        let me = std::process::id() as i32;
+        let apps = installed();
+        let mut out = list_windowed();
+        let mut seen: HashSet<i32> = out.iter().map(|e| e.pid).collect();
 
         // Off Hyprland (GNOME) there's no window list, so every matched process is listed as
         // an app rather than as a background one.
@@ -529,6 +564,10 @@ mod platform {
             .is_some_and(|n| n.eq_ignore_ascii_case(FRAME_HOST))
     }
 
+    pub(super) fn list_windowed() -> Vec<ProcessEntry> {
+        list()
+    }
+
     pub(super) fn list() -> Vec<ProcessEntry> {
         let me = std::process::id() as i32;
         let mut seen = HashSet::new();
@@ -584,6 +623,10 @@ mod platform {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     use super::ProcessEntry;
+
+    pub(super) fn list_windowed() -> Vec<ProcessEntry> {
+        Vec::new()
+    }
 
     pub(super) fn list() -> Vec<ProcessEntry> {
         Vec::new()

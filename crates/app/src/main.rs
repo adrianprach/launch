@@ -8,6 +8,7 @@
 
 mod ai_view;
 mod answer_card;
+mod app_actions;
 #[cfg(target_os = "macos")]
 mod betterdisplay;
 mod caffeinate;
@@ -597,6 +598,8 @@ pub(crate) struct ActionPanelState {
     pub(crate) query: TextEdit,
     pub(crate) picked: usize,
     pub(crate) anchor: Option<[f32; 2]>,
+    /// The app the menu opened on and its own entries, read once when it opens.
+    app: Option<(PathBuf, Vec<app_actions::AppAction>)>,
 }
 
 impl ActionPanelState {
@@ -606,6 +609,7 @@ impl ActionPanelState {
         self.query.focused = false;
         self.picked = 0;
         self.anchor = None;
+        self.app = None;
     }
 }
 
@@ -2666,6 +2670,12 @@ impl Launcher {
         self.action_panel.query.clear();
         self.action_panel.query.focused = true;
         self.action_panel.picked = 0;
+        self.action_panel.app = match self.picked_app_item().and_then(|i| i.actions.first()) {
+            Some(Action::OpenPath(path)) if self.mode == LauncherMode::Root => {
+                Some((path.clone(), app_actions::for_app(path)))
+            }
+            _ => None,
+        };
         self.sync_window_size(tx);
         tx.focus_when_shown("action-panel-query", false);
     }
@@ -5940,6 +5950,7 @@ enum PanelActionId {
     RootExecutePicked {
         alt: bool,
     },
+    RootAppAction(app_actions::AppActionRun),
     RootRevealInFinder(PathBuf),
     RootCopyPath(PathBuf),
     RootTogglePin,
@@ -6239,6 +6250,28 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             keycaps: &["↵"],
                             destructive: false,
                         });
+                        let extras = match &s.action_panel.app {
+                            Some((app, extras)) if app == path => extras.as_slice(),
+                            _ => &[],
+                        };
+                        let (quit, extras): (Vec<_>, Vec<_>) = extras
+                            .iter()
+                            .map(|extra| PanelActionItem {
+                                id: PanelActionId::RootAppAction(extra.run.clone()),
+                                group: 0,
+                                label: extra.label.clone(),
+                                keycaps: &[],
+                                destructive: false,
+                            })
+                            .partition(|item| {
+                                matches!(
+                                    item.id,
+                                    PanelActionId::RootAppAction(app_actions::AppActionRun::Quit(
+                                        _
+                                    ))
+                                )
+                            });
+                        actions.extend(extras);
                         // A Windows Store app has no file to show or copy.
                         if !is_apps_folder_app(path) {
                             actions.push(PanelActionItem {
@@ -6284,6 +6317,7 @@ fn build_panel_actions(s: &Launcher) -> (String, Vec<PanelActionItem>) {
                             keycaps: &["⌘", ","],
                             destructive: false,
                         });
+                        actions.extend(quit.into_iter().map(|q| PanelActionItem { group: 2, ..q }));
                     }
                     Some(Action::RunSnippet(_)) => {
                         actions.push(PanelActionItem {
@@ -6729,6 +6763,10 @@ fn execute_panel_action(s: &mut Launcher, action: PanelActionId, tx: &mut Tx) {
             execute_picked(s, tx, alt);
         }
         PanelActionId::RootTogglePin => s.toggle_root_pin(tx),
+        PanelActionId::RootAppAction(run) => match app_actions::run(&run) {
+            Ok(()) => reset_and_close_launching(s, tx),
+            Err(err) => s.root_flash = Some(err),
+        },
         PanelActionId::RootRevealInFinder(path) => {
             let _ = tx.reveal_path(&path);
             reset_and_close_launching(s, tx);
@@ -11001,6 +11039,83 @@ mod tests {
         assert!(!rt.state.action_panel.open);
         assert!(rt.state.filtered.is_empty());
         assert!(rt.presented("Pinned").is_none());
+    }
+
+    fn menu_runtime(state: Launcher) -> Runtime<Launcher> {
+        let mut rt = Runtime::new(
+            state,
+            launcher_view,
+            (LAUNCHER_WIDTH, LAUNCHER_HEIGHT),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(Launcher::handle_window_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn press_key(rt: &mut Runtime<Launcher>, key: Key) {
+        let cmd = matches!(key, Key::Command(_));
+        rt.key(KeyEvent {
+            key,
+            mods: Mods {
+                cmd,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0);
+    }
+
+    #[test]
+    fn the_app_menu_quits_a_running_app() {
+        let state = test_launcher(apps::sample_apps(), "safari");
+        let mut rt = menu_runtime(state);
+        press_key(&mut rt, Key::Command('k'));
+        let (title, actions) = build_panel_actions(&rt.state);
+        assert_eq!(title, "Safari");
+        assert_eq!(actions.last().map(|a| a.label.as_str()), Some("Quit"));
+        processes::take_requests();
+        press_key(&mut rt, Key::Text("quit".into()));
+        press_key(&mut rt, Key::Enter);
+        let quit = processes::take_requests();
+        assert_eq!(
+            quit.iter().map(|r| (r.pid, r.force)).collect::<Vec<_>>(),
+            [(612, false)]
+        );
+        assert!(!rt.state.action_panel.open);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_app_menu_lists_the_apps_own_actions_after_open() {
+        let tmp = launch_core::test_support::TempDir::new("app-menu");
+        let path = tmp.path().join("browser.desktop");
+        std::fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=Browser\nExec=browser\nActions=new;private;\n\
+             [Desktop Action new]\nName=New Window\nExec=browser --new\n\
+             [Desktop Action private]\nName=New Private Window\nExec=browser --private\n",
+        )
+        .unwrap();
+        let items = launch_search::desktop_entries::discover(&[tmp.path().to_path_buf()], &[], &[]);
+        let state = test_launcher(items, "browser");
+        let mut rt = menu_runtime(state);
+        press_key(&mut rt, Key::Command('k'));
+        let labels: Vec<String> = build_panel_actions(&rt.state)
+            .1
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(
+            labels[..4],
+            [
+                "Open Application",
+                "New Window",
+                "New Private Window",
+                "Show in Files"
+            ]
+        );
+        press_key(&mut rt, Key::Escape);
+        assert!(rt.state.action_panel.app.is_none());
     }
 
     #[test]

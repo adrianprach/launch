@@ -119,11 +119,17 @@ pub(crate) fn lua_long_string(s: &str) -> String {
 }
 
 /// The shell command for a `.desktop` file: its `Exec` line, wrapped in a terminal for
-/// `Terminal=true` entries.
-pub fn desktop_command(path: &Path) -> Result<String, String> {
+/// `Terminal=true` entries. With `action`, that action's `Exec` line instead.
+pub fn desktop_command(path: &Path, action: Option<&str>) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let entry = DesktopEntry::parse(&text, &locale_fallbacks())
         .ok_or_else(|| format!("{}: not a desktop entry", path.display()))?;
+    let entry = match action {
+        Some(id) => entry
+            .for_action(id)
+            .ok_or_else(|| format!("{}: no action {id}", entry.name))?,
+        None => entry,
+    };
     let command = entry
         .command_line()
         .ok_or_else(|| format!("{}: no Exec line", entry.name))?;
