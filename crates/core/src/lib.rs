@@ -689,7 +689,10 @@ impl WindowPosition {
 pub enum NavStyle {
     #[default]
     Arrows,
+    /// Ctrl+J/N and Ctrl+K/P move the selection too.
     Vim,
+    /// Those, and a Normal mode (Escape) where letters move the selection.
+    VimModes,
 }
 
 impl NavStyle {
@@ -697,6 +700,7 @@ impl NavStyle {
         match self {
             NavStyle::Arrows => "arrows",
             NavStyle::Vim => "vim",
+            NavStyle::VimModes => "vim_modes",
         }
     }
 
@@ -704,6 +708,7 @@ impl NavStyle {
         match raw.trim().to_ascii_lowercase().as_str() {
             "arrows" => Some(NavStyle::Arrows),
             "vim" => Some(NavStyle::Vim),
+            "vim_modes" => Some(NavStyle::VimModes),
             _ => None,
         }
     }
@@ -1961,7 +1966,7 @@ mod prefs_tests {
             panel_opacity: Some(85),
             desktop_font: false,
             pop_to_root_secs: 300,
-            nav_style: NavStyle::Vim,
+            nav_style: NavStyle::VimModes,
             clipboard_primary: ClipboardPrimaryAction::Copy,
             clipboard_bump_on_use: false,
             clipboard_skip_concealed: false,

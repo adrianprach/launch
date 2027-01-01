@@ -63,6 +63,8 @@ pub struct NotesSettings {
     pub float_on_top: bool,
     /// Editor font size in points.
     pub font_size: f32,
+    /// Edit with Vim keys.
+    pub vim: bool,
 }
 
 impl Default for NotesSettings {
@@ -71,6 +73,7 @@ impl Default for NotesSettings {
             shortcut: DEFAULT_SHORTCUT.to_owned(),
             float_on_top: true,
             font_size: DEFAULT_FONT_SIZE,
+            vim: false,
         }
     }
 }
@@ -989,6 +992,7 @@ mod tests {
                 shortcut: "cmd+shift+j".into(),
                 float_on_top: false,
                 font_size: 16.0,
+                vim: true,
             });
             store.set_current(&a);
             assert!(store.flush().is_ok());

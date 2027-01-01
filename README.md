@@ -23,7 +23,8 @@ Hit `Option+Space` and start typing.
 - **Clipboard history** (`Option+Shift+V`): the last 500 items, searchable and pinnable. Password managers are skipped. Enter pastes straight into the app you were using.
 - **Snippets**: text with placeholders like `{date}` and `{clipboard}`, plus optional keyword expansion and hotkeys.
 - **Quicklinks**: saved URL templates and `!bang` web searches.
-- **Notes**: a floating sticky note on a hotkey.
+- **Notes**: a floating sticky note on a hotkey, with optional Vim editing (Settings → Notes → Vim keys).
+- **Vim navigation**: Settings → General → Navigation keys → Vim. `Esc` leaves the search field, then `j` `k` `h` `l`, `gg`, `G`, counts, `Ctrl+D` and `Ctrl+U` move through every list; `i` or `/` goes back to typing.
 - **System Monitor / Kill Process / Open Ports**: see what's using CPU and memory, quit apps, and find and stop whatever is listening on a port.
 - **Spaces** (with [yabai](https://github.com/koekeishiya/yabai)): your desktops and their windows at a glance, grouped by display. Go to a window or a desktop, send windows between desktops with `Ctrl+1`–`9` or by dragging, and rearrange a desktop's tiling: drag windows beside or onto each other, drag split lines, and rotate, flip or balance.
 - **Caffeinate**: keep the Mac awake for a while.

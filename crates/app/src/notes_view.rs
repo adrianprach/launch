@@ -24,6 +24,7 @@ use rune::{
 
 use crate::icons::{Glyph, render_glyph};
 use crate::theme::{Palette, ThemeCache};
+use crate::vim::{self, Vim};
 use crate::{ActionPanelState, is_cmd_char, is_cmd_key, is_cmd_shift_char, render_keycap};
 
 pub(crate) const NOTES_WIDTH: f32 = WindowFrame::DEFAULT_WIDTH;
@@ -136,6 +137,9 @@ pub struct NotesState {
     pub(crate) settings_window: Option<AppHandle<crate::settings::SettingsState>>,
     pub(crate) editor: TextEdit,
     pub(crate) editing_id: Option<String>,
+    /// Vim keys, and whether Settings → Notes has them on.
+    vim: Vim,
+    vim_on: bool,
     autosave: Autosave,
     pub(crate) switcher_open: bool,
     pub(crate) switcher_query: TextEdit,
@@ -169,6 +173,8 @@ impl NotesState {
             settings_window,
             editor: TextEdit::default(),
             editing_id: None,
+            vim: Vim::default(),
+            vim_on: false,
             autosave: Autosave::default(),
             switcher_open: false,
             switcher_query: TextEdit::default(),
@@ -184,6 +190,7 @@ impl NotesState {
             applied_on_top: None,
             matcher: RefCell::new(Matcher::new(Config::DEFAULT)),
         };
+        state.vim_on = state.settings().vim;
         state.load_current();
         state
     }
@@ -214,9 +221,40 @@ impl NotesState {
             self.editor = TextEdit::new(body.clone());
             self.editor.set_caret(body.len());
             self.editor.focused = focused;
+            self.reset_vim();
         }
         self.editing_id = Some(id);
         self.confirm_delete = false;
+    }
+
+    /// Back to Normal mode (Insert on an empty note) when Vim keys are on.
+    fn reset_vim(&mut self) {
+        if self.vim_on {
+            self.vim.reset(&mut self.editor);
+        }
+    }
+
+    /// Offers a key to the Vim editor; `false` leaves it to the note's own shortcuts and field.
+    fn vim_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.vim_on || (self.confirm_delete && ev.key == Key::Escape) {
+            return false;
+        }
+        let effect = self.vim.key(&mut self.editor, ev);
+        if effect == vim::Effect::Ignored {
+            return false;
+        }
+        self.on_body_changed(tx);
+        match effect {
+            vim::Effect::Copy(text) => tx.copy(text),
+            vim::Effect::Paste => tx.read_clipboard(|s: &mut Self, content, tx| {
+                s.vim.paste(&mut s.editor, content.text());
+                s.on_body_changed(tx);
+            }),
+            vim::Effect::Save => self.flush(),
+            vim::Effect::Close => hide_notes(self, tx),
+            vim::Effect::Handled | vim::Effect::Ignored => {}
+        }
+        true
     }
 
     /// Writes pending edits now (hide, switch, quit, blur).
@@ -364,6 +402,10 @@ impl NotesState {
         {
             handle.set_always_on_top(settings.float_on_top);
             self.applied_on_top = Some(settings.float_on_top);
+        }
+        if self.vim_on != settings.vim {
+            self.vim_on = settings.vim;
+            self.reset_vim();
         }
     }
 
@@ -644,6 +686,9 @@ pub fn show_notes(s: &mut NotesState, tx: &mut Tx) {
     s.load_current();
     let settings = s.settings();
     s.apply_settings(&settings);
+    if !s.me.is_visible() {
+        s.reset_vim();
+    }
     s.restore_frame(tx);
     // The window lives on one desktop (Space). Let this show move it to the desktop the user
     // is on; the flag comes off again once it has focus, so it can still be dragged elsewhere.
@@ -769,6 +814,9 @@ fn filtered_actions(s: &NotesState) -> (String, Vec<NotesActionItem>) {
 
 /// Editor key handling (returns true when consumed).
 fn handle_editor_key(s: &mut NotesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.vim_key(ev, tx) {
+        return true;
+    }
     if ev.key == Key::Escape {
         if s.confirm_delete {
             s.confirm_delete = false;
@@ -1131,15 +1179,64 @@ pub(crate) fn markdown_decorations(body: &str, font_size: f32, p: &Palette) -> D
     (spans, strikes, fills)
 }
 
+/// Draws Vim's block cursor over `at`: the character in `ink` on `paper`, whatever style it has.
+fn with_block_cursor(
+    spans: Vec<Span>,
+    at: std::ops::Range<usize>,
+    ink: Color,
+    paper: Color,
+) -> Vec<Span> {
+    let (from, to) = (at.start as u32, at.end as u32);
+    let mut under = Span::new(at.start, at.end);
+    let mut out = Vec::with_capacity(spans.len() + 3);
+    for span in spans {
+        if span.end <= from || span.start >= to {
+            out.push(span);
+            continue;
+        }
+        if span.start < from {
+            out.push(Span {
+                end: from,
+                ..span.clone()
+            });
+        }
+        if span.end > to {
+            out.push(Span {
+                start: to,
+                ..span.clone()
+            });
+        }
+        under = Span {
+            start: from,
+            end: to,
+            ..span
+        };
+    }
+    out.push(under.color(ink).bg(paper, 0.0));
+    out.sort_by_key(|span| span.start);
+    out
+}
+
 fn render_editor(s: &NotesState, font_size: f32, p: &Palette) -> El {
     let body_style = TextStyle::new(font_size, 400.0).lh((font_size * 1.55).round());
-    let (spans, strikes, fills) = markdown_decorations(&s.editor.text, font_size, p);
+    let (mut spans, strikes, fills) = markdown_decorations(&s.editor.text, font_size, p);
+    let commanding = s.vim_on && s.vim.mode() != vim::Mode::Insert;
+    let mut caret = p.accent;
+    if commanding
+        && s.editor.focused
+        && let Some(at) = s.vim.block(&s.editor)
+    {
+        spans = with_block_cursor(spans, at, p.bg, p.accent);
+        caret = Color::TRANSPARENT;
+    }
     let field = text_input(&s.editor, body_style)
         .key("note-editor")
         .label("Note")
         .w_full()
         .color(p.text)
-        .caret(p.accent, p.hover)
+        .caret(caret, p.hover)
+        // Outside Insert mode nothing but a Vim command changes the text, input methods included.
+        .read_only(commanding)
         .placeholder("Start writing…", p.text_faint)
         .spans(spans)
         .strikes(strikes)
@@ -1190,6 +1287,19 @@ fn footer_hint(
     chip
 }
 
+/// The Vim mode, in the note's footer and on the launcher.
+pub(crate) fn render_vim_badge(mode: &'static str, p: &Palette) -> El {
+    row()
+        .key("vim-mode")
+        .label(format!("Vim mode: {mode}"))
+        .px(6.0)
+        .h(18.0)
+        .radius(4.0)
+        .center_y()
+        .fill(p.accent)
+        .child(text(mode).font(TextStyle::new(10.0, 700.0)).color(p.bg))
+}
+
 fn render_footer(s: &NotesState, p: &Palette) -> El {
     let words = s
         .editing_id
@@ -1231,11 +1341,32 @@ fn render_footer(s: &NotesState, p: &Palette) -> El {
                 p,
                 |s: &mut NotesState, tx| s.delete_current(tx),
             ));
+    } else if let Some(line) = s.vim.status_line().filter(|_| s.vim_on) {
+        let shown = if s.vim.prompting() {
+            format!("{line}▏")
+        } else {
+            line
+        };
+        bar = bar.child(
+            text(shown)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(p.text)
+                .truncate(),
+        );
     } else {
+        if s.vim_on {
+            bar = bar.child(render_vim_badge(s.vim.mode().label(), p));
+        }
         let context = if words == 1 {
             "1 word".to_owned()
         } else {
             format!("{words} words")
+        };
+        let pending = s.vim.pending();
+        let context = if s.vim_on && !pending.is_empty() {
+            pending
+        } else {
+            context
         };
         bar = bar
             .child(
@@ -2608,5 +2739,98 @@ mod tests {
             });
         });
         assert_eq!(rt.state.applied_on_top, None);
+    }
+
+    fn vim_runtime(body: &str) -> Runtime<NotesState> {
+        let mut rt = runtime_with(NoteStore::in_memory(Vec::new()));
+        rt.on_key = Some(handle_notes_window_key);
+        set_text(&mut rt, body, 0);
+        rt.update(|s, _| {
+            let settings = NotesSettings {
+                vim: true,
+                ..s.settings()
+            };
+            s.apply_settings(&settings);
+        });
+        rt.frame(0.01);
+        rt
+    }
+
+    fn press(rt: &mut Runtime<NotesState>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.02);
+    }
+
+    fn type_keys(rt: &mut Runtime<NotesState>, keys: &str) {
+        for c in keys.chars() {
+            press(rt, Key::Text(c.to_string()));
+        }
+    }
+
+    #[test]
+    fn vim_keys_edit_and_save_the_note() {
+        let mut rt = vim_runtime("one two\n- [ ] a");
+        type_keys(&mut rt, "dw");
+        assert_eq!(rt.state.editor.text, "two\n- [ ] a");
+        let id = rt.state.editing_id.clone().unwrap();
+        assert_eq!(rt.state.lock().get(&id).unwrap().body, "two\n- [ ] a");
+        type_keys(&mut rt, "jAb");
+        press(&mut rt, Key::Enter);
+        type_keys(&mut rt, "c");
+        press(&mut rt, Key::Escape);
+        assert_eq!(
+            rt.state.editor.text, "two\n- [ ] ab\n- [ ] c",
+            "Insert mode is the usual editor, lists included"
+        );
+        type_keys(&mut rt, "u");
+        assert_eq!(rt.state.editor.text, "two\n- [ ] a");
+        // Typing by another route than the key handler: an input method.
+        rt.ime(rune::Ime::Commit("x".into()));
+        assert_eq!(rt.state.editor.text, "two\n- [ ] a");
+    }
+
+    #[test]
+    fn vim_keeps_note_shortcuts_and_turns_off() {
+        let mut rt = vim_runtime("one");
+        rt.key(cmd(Key::Command('k')));
+        rt.frame(0.02);
+        assert!(rt.state.action_panel.open);
+        rt.update(|s, _| s.close_popovers());
+        rt.update(|s, tx| {
+            s.confirm_delete = true;
+            handle_editor_key(
+                s,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                },
+                tx,
+            );
+        });
+        assert!(!rt.state.confirm_delete);
+        rt.update(|s, tx| s.new_note(tx));
+        assert_eq!(rt.state.vim.mode(), vim::Mode::Insert, "a new note");
+        rt.update(|s, tx| {
+            s.apply_settings(&NotesSettings::default());
+            s.focus_editor(tx);
+        });
+        rt.frame(0.1);
+        type_keys(&mut rt, "x");
+        assert_eq!(rt.state.editor.text, "x");
+    }
+
+    #[test]
+    fn block_cursor_keeps_the_style_around_it() {
+        let spans = vec![Span::new(0, 5).mono(), Span::new(6, 8).bold()];
+        let out = with_block_cursor(spans, 2..3, Color::BLACK, Color::WHITE);
+        let ranges: Vec<_> = out.iter().map(|s| (s.start, s.end, s.mono)).collect();
+        assert_eq!(
+            ranges,
+            [(0, 2, true), (2, 3, true), (3, 5, true), (6, 8, false)]
+        );
+        assert_eq!(out[1].bg, Some(Color::WHITE));
     }
 }
