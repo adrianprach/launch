@@ -1385,31 +1385,35 @@ fn render_footer(s: &NotesState, p: &Palette) -> El {
                 p.text_muted,
                 p,
                 |s: &mut NotesState, tx| s.toggle_action_panel(tx),
-            ))
-            .child(footer_hint(
-                "notes-hint-new",
-                "New",
-                &["⌘N"],
-                p.text_muted,
-                p,
-                |s: &mut NotesState, tx| s.new_note(tx),
-            ))
-            .child(footer_hint(
-                "notes-hint-pin",
-                "Pin",
-                &["⌘P"],
-                p.text_muted,
-                p,
-                |s: &mut NotesState, _| s.toggle_pin(),
-            ))
-            .child(footer_hint(
-                "notes-hint-delete",
-                "Delete",
-                &["⌘⌫"],
-                p.text_muted,
-                p,
-                |s: &mut NotesState, _| s.confirm_delete = true,
             ));
+        // The mode and the keys typed so far need the room. Actions lists the rest.
+        if !s.vim_on {
+            bar = bar
+                .child(footer_hint(
+                    "notes-hint-new",
+                    "New",
+                    &["⌘N"],
+                    p.text_muted,
+                    p,
+                    |s: &mut NotesState, tx| s.new_note(tx),
+                ))
+                .child(footer_hint(
+                    "notes-hint-pin",
+                    "Pin",
+                    &["⌘P"],
+                    p.text_muted,
+                    p,
+                    |s: &mut NotesState, _| s.toggle_pin(),
+                ))
+                .child(footer_hint(
+                    "notes-hint-delete",
+                    "Delete",
+                    &["⌘⌫"],
+                    p.text_muted,
+                    p,
+                    |s: &mut NotesState, _| s.confirm_delete = true,
+                ));
+        }
     }
 
     col()
