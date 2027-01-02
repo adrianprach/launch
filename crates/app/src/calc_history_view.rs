@@ -441,7 +441,7 @@ pub(crate) fn handle_calc_history_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut 
         let n = visible(s).len();
         if n > 0 {
             s.calc.picked = (s.calc.picked as isize + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("calc-row-{}", s.calc.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -478,9 +478,10 @@ pub(crate) fn render_calc_history_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Filter calculations…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.calc.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.calc.picked = 0;
         s.calc.flash = None;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_calc_history_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_calc_history_action(tx));

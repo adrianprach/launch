@@ -407,7 +407,7 @@ pub(crate) fn handle_caffeinate_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx
         let n = caffeinate_options(s).len();
         if n > 0 {
             s.caff.picked = (s.caff.picked + 1) % n;
-            tx.scroll_into_view(format!("caff-row-{}", s.caff.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -415,7 +415,7 @@ pub(crate) fn handle_caffeinate_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx
         let n = caffeinate_options(s).len();
         if n > 0 {
             s.caff.picked = (s.caff.picked + n - 1) % n;
-            tx.scroll_into_view(format!("caff-row-{}", s.caff.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -467,8 +467,9 @@ pub(crate) fn render_caffeinate_view(s: &Launcher, p: &Palette) -> El {
         p.text_faint,
     )
     .on_edit(|s: &mut Launcher| &mut s.caff.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.caff.picked = 0;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_caffeinate_key)
     .on_submit(|s: &mut Launcher, tx| s.execute_picked_caffeinate_option(tx));

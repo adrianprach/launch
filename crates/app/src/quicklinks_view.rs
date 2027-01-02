@@ -1170,14 +1170,14 @@ pub(crate) fn handle_browse_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) ->
     if crate::is_nav_down(ev, s.prefs.nav_style) {
         if n > 0 {
             s.ql.picked = (s.ql.picked + 1) % n;
-            tx.scroll_into_view(format!("ql-row-{}", s.ql.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
     if crate::is_nav_up(ev, s.prefs.nav_style) {
         if n > 0 {
             s.ql.picked = (s.ql.picked + n - 1) % n;
-            tx.scroll_into_view(format!("ql-row-{}", s.ql.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -1516,9 +1516,10 @@ fn render_browse(s: &Launcher, scale: f32, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Search quicklinks…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.ql.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.ql.picked = 0;
         s.recompute_quicklinks_filter();
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_browse_key)
     .on_submit(|s: &mut Launcher, tx| s.open_picked_browse_quicklink(tx));

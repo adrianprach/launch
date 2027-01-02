@@ -336,7 +336,7 @@ pub(crate) fn handle_displays_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) 
         if n > 0 {
             let now = s.displays.picked.min(n - 1) as isize;
             s.displays.picked = (now + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("display-row-{}", s.displays.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -628,6 +628,8 @@ pub(crate) fn render_displays_view(s: &Launcher, p: &Palette) -> El {
         }
         col()
             .key("displays-scroll")
+            // Keeps the name of the display above the selected slider in view.
+            .scroll_margin(crate::ROW_HEIGHT * scale)
             .w_full()
             .grow(1.0)
             .min_h(0.0)

@@ -473,7 +473,7 @@ pub(crate) fn handle_schedule_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) 
         let n = visible(s).len();
         if n > 0 {
             s.schedule.picked = (s.schedule.picked as isize + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("schedule-row-{}", s.schedule.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -510,8 +510,9 @@ pub(crate) fn render_schedule_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Filter by title, calendar or place…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.schedule.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.schedule.picked = 0;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_schedule_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_schedule_action(tx));
@@ -725,6 +726,8 @@ fn render_event_list(s: &Launcher, scale: f32, row_h: f32, tile_size: f32, p: &P
 
     col()
         .key("schedule-scroll")
+        // Keeps the day above the selected event in view.
+        .scroll_margin(crate::ROW_HEIGHT * scale)
         .w_full()
         .grow(1.0)
         .min_h(0.0)

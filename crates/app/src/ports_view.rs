@@ -370,7 +370,7 @@ pub(crate) fn handle_ports_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx) -> 
         let n = visible_rows(s).len();
         if n > 0 {
             s.ports.picked = (s.ports.picked as isize + step).rem_euclid(n as isize) as usize;
-            tx.scroll_into_view(format!("port-row-{}", s.ports.picked));
+            s.reveal_selection(tx);
         }
         return true;
     }
@@ -437,8 +437,9 @@ pub(crate) fn render_ports_view(s: &Launcher, p: &Palette) -> El {
     .color(p.text)
     .placeholder("Filter by port, process or address…", p.text_faint)
     .on_edit(|s: &mut Launcher| &mut s.ports.query)
-    .on_input_change(|s: &mut Launcher, _| {
+    .on_input_change(|s: &mut Launcher, tx| {
         s.ports.picked = 0;
+        s.reveal_selection(tx);
     })
     .on_input_key(handle_ports_key)
     .on_submit(|s: &mut Launcher, tx| s.primary_port_action(tx));

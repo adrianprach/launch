@@ -42,9 +42,15 @@ pub(crate) struct DictionaryUi {
     lookups: Latest<LookupResult>,
     /// Footer message after an action.
     pub(crate) flash: Option<String>,
+    scroll: crate::TextScroll,
 }
 
 impl DictionaryUi {
+    #[cfg(test)]
+    pub(crate) fn scrolled(&self) -> f32 {
+        self.scroll.0.get()
+    }
+
     pub(crate) fn reset(&mut self) {
         self.lookups.cancel();
         self.query = TextEdit::default();
@@ -385,6 +391,13 @@ pub(crate) fn handle_dictionary_key(s: &mut Launcher, ev: &KeyEvent, tx: &mut Tx
         s.copy_dictionary(CopyWhat::Word, tx);
         return true;
     }
+    if s.dict.entry().is_some()
+        && s.dict
+            .scroll
+            .handle_key("dict-scroll", ev, s.prefs.nav_style, tx)
+    {
+        return true;
+    }
     if ev.key == Key::Escape {
         if s.dict.query.text.is_empty() {
             s.exit_dictionary_mode(Some(tx));
@@ -667,15 +680,17 @@ pub(crate) fn render_dictionary_view(s: &Launcher, p: &Palette) -> El {
 
     let term = s.dict.term();
     let body = if let Some(entry) = s.dict.entry() {
-        col()
-            .key("dict-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(entry_view(entry, scale, p))
+        s.dict.scroll.track(
+            col()
+                .key("dict-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(entry_view(entry, scale, p)),
+        )
     } else if term.is_empty() {
         centered_message(
             "dict-empty",
