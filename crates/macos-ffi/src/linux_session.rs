@@ -78,6 +78,21 @@ pub fn activate_application(app_id: &str, token: Option<&str>) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+/// Runs one of a `DBusActivatable` app's own actions (a `[Desktop Action …]` id) over the bus,
+/// with no parameters.
+pub fn activate_application_action(app_id: &str, action: &str) -> Result<(), String> {
+    if !is_bus_name(app_id) {
+        return Err(format!("{app_id} isn't a D-Bus name"));
+    }
+    let conn = session()?;
+    let path = application_object_path(app_id);
+    let app = proxy(&conn, app_id, &path, "org.freedesktop.Application")?;
+    let parameters: Vec<zbus::zvariant::Value<'_>> = Vec::new();
+    app.call_method("ActivateAction", &(action, parameters, platform_data(None)))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// A systemd unit-name-safe form of `s` (systemd's `unit_name_escape` rules: ASCII letters,
 /// digits, `:`, `_` and `.` stay; everything else becomes `\xNN`), cut to keep the name short.
 fn escape_unit_part(s: &str) -> String {

@@ -15,6 +15,16 @@ use launch_core::{Action, IconRef, ItemId, ItemKind, SearchItem};
 /// Launch's own entry (`packaging/linux/dev.launch.app.desktop`), never listed.
 pub const SELF_DESKTOP_ID: &str = "dev.launch.app.desktop";
 
+/// One of an entry's extra actions (`[Desktop Action new-private-window]`): what docks and app
+/// menus show when the app is right-clicked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopAction {
+    pub id: String,
+    pub name: String,
+    /// Optional only for `DBusActivatable` apps, which take the action over the bus.
+    pub exec: Option<String>,
+}
+
 /// The parts of a `[Desktop Entry]` a launcher uses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopEntry {
@@ -37,41 +47,56 @@ pub struct DesktopEntry {
     /// `DBusActivatable=true`: the app is started with `org.freedesktop.Application.Activate`
     /// on the bus name of its desktop-file ID rather than its `Exec` line.
     pub dbus_activatable: bool,
+    /// Its runnable actions, in the order of the `Actions` key.
+    pub actions: Vec<DesktopAction>,
 }
 
 impl DesktopEntry {
-    /// Parses the `[Desktop Entry]` group. `locales` are tried in order for localized keys
+    /// Parses the `[Desktop Entry]` group and the `[Desktop Action …]` groups it lists. `locales` are tried in order for localized keys
     /// (`Name[de_DE]`, then `Name[de]`), before the plain key.
     pub fn parse(text: &str, locales: &[String]) -> Option<Self> {
-        let mut in_main = false;
-        let mut raw: HashMap<&str, &str> = HashMap::new();
+        let mut groups: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+        let mut group = "";
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if line.starts_with('[') {
-                in_main = line == "[Desktop Entry]";
-                continue;
-            }
-            if !in_main {
+                group = line;
                 continue;
             }
             if let Some((key, value)) = line.split_once('=') {
-                raw.entry(key.trim()).or_insert(value.trim());
+                groups
+                    .entry(group)
+                    .or_default()
+                    .entry(key.trim())
+                    .or_insert(value.trim());
             }
         }
-        let get = |key: &str| -> Option<String> {
+        let raw = groups.get("[Desktop Entry]")?;
+        let get_in = |raw: &HashMap<&str, &str>, key: &str| -> Option<String> {
             locales
                 .iter()
                 .find_map(|l| raw.get(format!("{key}[{l}]").as_str()))
                 .or_else(|| raw.get(key))
                 .map(|v| unescape(v))
         };
+        let get = |key: &str| get_in(raw, key);
         let flag = |key: &str| get(key).is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let list = |key: &str| get(key).map(|v| split_list(&v)).unwrap_or_default();
 
         let name = get("Name").filter(|n| !n.is_empty())?;
+        let dbus_activatable = flag("DBusActivatable");
+        let actions = list("Actions")
+            .into_iter()
+            .filter_map(|id| {
+                let raw = groups.get(format!("[Desktop Action {id}]").as_str())?;
+                let name = get_in(raw, "Name").filter(|n| !n.is_empty())?;
+                let exec = get_in(raw, "Exec").filter(|e| !e.is_empty());
+                (exec.is_some() || dbus_activatable).then_some(DesktopAction { id, name, exec })
+            })
+            .collect();
         Some(Self {
             name,
             generic_name: get("GenericName").filter(|s| !s.is_empty()),
@@ -88,7 +113,17 @@ impl DesktopEntry {
             not_show_in: list("NotShowIn"),
             is_application: raw.get("Type").is_some_and(|t| *t == "Application"),
             startup_wm_class: get("StartupWMClass").filter(|s| !s.is_empty()),
-            dbus_activatable: flag("DBusActivatable"),
+            dbus_activatable,
+            actions,
+        })
+    }
+
+    /// The entry as its action `id` runs it: the same app with the action's `Exec` line.
+    pub fn for_action(&self, id: &str) -> Option<Self> {
+        let action = self.actions.iter().find(|a| a.id == id)?;
+        Some(Self {
+            exec: action.exec.clone(),
+            ..self.clone()
         })
     }
 
@@ -487,6 +522,39 @@ fn split_list_on(v: &str, sep: char) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_keep_their_order_and_run_their_own_exec() {
+        let text = "[Desktop Entry]\nType=Application\nName=Browser\nExec=browser %U\n\
+            Actions=private;new;missing;no-exec;\n\
+            [Desktop Action new]\nName=New Window\nExec=browser --new-window %u\n\
+            [Desktop Action private]\nName=New Private Window\n\
+            Name[de]=Neues privates Fenster\nExec=browser --private-window %u\n\
+            [Desktop Action no-exec]\nName=Broken\n\
+            [Desktop Action unlisted]\nName=Unlisted\nExec=browser --unlisted\n";
+        let names = |entry: &DesktopEntry| -> Vec<String> {
+            entry.actions.iter().map(|a| a.name.clone()).collect()
+        };
+        let entry = DesktopEntry::parse(text, &[]).unwrap();
+        assert_eq!(names(&entry), ["New Private Window", "New Window"]);
+        // The action groups don't leak into the entry itself.
+        assert_eq!(entry.name, "Browser");
+        assert_eq!(entry.command_line().as_deref(), Some("browser"));
+        let private = entry.for_action("private").unwrap();
+        assert_eq!(
+            private.command_line().as_deref(),
+            Some("browser --private-window")
+        );
+        assert_eq!(entry.for_action("unlisted"), None);
+
+        let german = DesktopEntry::parse(text, &["de".to_owned()]).unwrap();
+        assert_eq!(names(&german), ["Neues privates Fenster", "New Window"]);
+
+        // A D-Bus app's actions need no Exec line.
+        let dbus = text.replace("Exec=browser %U", "Exec=browser %U\nDBusActivatable=true");
+        let dbus = DesktopEntry::parse(&dbus, &[]).unwrap();
+        assert_eq!(names(&dbus), ["New Private Window", "New Window", "Broken"]);
+    }
 
     #[test]
     fn installed_apps_match_window_classes_and_executables() {
